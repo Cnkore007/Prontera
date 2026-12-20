@@ -1,13 +1,13 @@
 # 脚本化副本剩余清单
 
-更新时间：2026-12-15。范围仅服务端；客户端逻辑与素材不在本清单内。
+更新时间：2026-12-21。范围仅服务端；客户端逻辑与素材不在本清单内。
 
 ## 当前目录状态
 
 `crates/ro3-world/src/scripted_scenes.json` 共 12 个重建场景：
 
-- 已进入脚本目录：8 个；其中 1022001 仍会在实际 actor 准入阶段因 companion 失败关闭。
-- 目录解析失败关闭：4 个。
+- 已进入脚本目录：9 个；其中 1022001 仍会在实际 actor 准入阶段因 companion 失败关闭。
+- 目录解析失败关闭：3 个。
 - 已进入目录不等于无条件可玩；实际进入仍由 `validate_scripted_scene` 校验地图、NPC、交互、技能、聊天和 actor 数据。
 
 | 场景 | 名称 | 状态 | 剩余阻塞 |
@@ -23,23 +23,24 @@
 | 3120402 | Culvert: Louie's game | 已接入 | 无 |
 | 3120702 | Pharaoh: Relic and Pharaoh | 已接入 | 无；shelter 已接线 |
 | 3120703 | Pharaoh: Louie's shell game | 已接入 | 无 |
-| 3120802 | Moonlight Flower: hide-and-seek | 失败关闭 | seek 多轮计时、搜索点、全体玩家判定与聊天 |
+| 3120802 | Moonlight Flower: hide-and-seek | 已接入 | 无；seek 多轮计时、搜索点、全体玩家判定与聊天已接线 |
 
 ## 剩余实现切片
 
-### P1：seek — 3120802
+### P1（已完成）：seek — 3120802
 
 上游入口：`ScriptedDungeonService.HideAndSeek.cs`。
 
-需要补齐：
+已补齐：
 
-- `rounds`、`searchedRadius`、`opening`、`round`、`countdown`、`longer`、`won`、`found` 的严格解析与引用校验。
-- 多轮状态机：开场 → 倒数 → 搜索 → 找到/超时 → 下一轮或结算。
-- 以搜索点为中心的半径判定，而不是普通 point trigger。
-- 全体已加载存活成员的共同完成/失败语义。
-- 聊天广播、重复触发幂等、步骤清理与离场取消。
+- [x] `rounds`、`searchedRadius`、`opening`、`round`、`countdown`、`longer`、`won`、`found` 的严格解析与引用校验。
+- [x] 多轮状态机：开场 → 倒数 → 搜索 → 找到/超时 → 下一轮或结算。
+- [x] 以搜索点为中心的半径判定，而不是普通 point trigger。
+- [x] 全体已加载存活成员的共同完成/失败语义。
+- [x] 聊天广播、重复触发幂等、步骤清理与离场取消。
+- [x] 单元与 LoopState 集成测试覆盖找到重置、重复地点、全体成员、取消和两地点胜利。
 
-依赖：现有 tick、场景广播、point/region 几何、30403 结算。无新增战斗或载具依赖，适合作为下一项。
+依赖：现有 tick、场景广播、point/region 几何、30403 结算。无新增战斗或载具依赖。
 
 ### P2：guides — 1000401 / 1000301
 
@@ -103,9 +104,8 @@
 
 ## 建议顺序
 
-1. seek：最小、无新战斗依赖，可直接解锁 3120802。
-2. guides：解析并下发路线，解锁 1000401，同时为 1000301 铺路。
-3. cannon：复用现有战斗/AOI 经验，解锁 1000501。
-4. companions：新建 AI 与归属体系，解锁 1022001。
-5. ride/drive + continuesTo：在 guides 基础上补载具与续关，解锁 1000301。
-6. raid trial / tower：作为独立系统重新切片，不混入上述场景修补。
+1. guides：解析并下发路线，解锁 1000401，同时为 1000301 铺路。
+2. cannon：复用现有战斗/AOI 经验，解锁 1000501。
+3. companions：新建 AI 与归属体系，解锁 1022001。
+4. ride/drive + continuesTo：在 guides 基础上补载具与续关，解锁 1000301。
+5. raid trial / tower：作为独立系统重新切片，不混入上述场景修补。

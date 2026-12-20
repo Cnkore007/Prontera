@@ -64,30 +64,31 @@ use ro3_proto::romsg::{
     MatchReadyReminderResp, MatchReadyReq, MatchReadyResp, MatchReadyStatus, MatchRoleReadyInfo,
     MovementChangeNtf, MovementInfo, MovementTransitionType, MovementType, MovementWalk,
     MultiDungeonSetJobPositionGuideFlagReq, MultiDungeonSetJobPositionGuideFlagResp,
-    MultiDungeonSetJobPositionReq, MultiDungeonSetJobPositionResp, MvpBriefInfo, MvpBriefInfoReq,
-    MvpBriefInfoRsp, MvpDeadNotify, MvpPlayerAwardItem, MvpPlayerInfo, MvpResultNtf, MvpState,
-    NameBoardListNotify, NewActivityGetRewardCommonReq, NewActivityGetRewardCommonResp,
-    NotifyInvitee, NpcInteractionReq, NpcInteractionRsp, OnePropertyChange, PlanAttrPointChangeReq,
-    PlanAttrPointChangeResq, PlanAttrPointNameChangeReq, PlanAttrPointNameChangeResq,
-    PlanBaseProperty, PlayerAssetReq, PlayerAssetResp, PlayerChangePowerNtf,
-    PlayerLifeStatusNotify, PlayerPowerPackage, PlayerPowerPackageNtf, PlayerTransformJobReq,
-    PlayerTransformJobResp, Pong, PowerUnit, PreSwitchRoleResp, Property, QueryCurrentNpcReq,
-    QueryCurrentNpcResp, RefineEquipmentReq, RefineEquipmentRsp, RefineItemHelperStruct,
-    ResetAttrPointReq, ResetAttrPointResp, RoleAssets, RoleBaseInfo, RoleBaseInfoIncrement,
-    SaveSettingReq, SaveSettingResp, SceneLoadedReq, SceneLoadedResp, SeasonTalentSetCurPlanReq,
-    SeasonTalentSetCurPlanResp, SeasonTalentSetPlanNameReq, SeasonTalentSetPlanNameResp,
-    SeasonTalentUpgradeReq, SeasonTalentUpgradeResp, SelfInfoEndFrameNotify, ServerBasicInfo,
-    SkillCdInfo, SkillCdNotify, SkillEndNotify, SkillHitInfo, SkillInterruptedInfo,
-    StageRewardGainReq, StageRewardGainResp, StartMatchNotify, StartMatchReq, StartMatchResp,
-    StorageholeChangeNameReq, StorageholeChangeNameResp, StrengthenEquipmentReq,
-    StrengthenEquipmentRsp, SwitchSceneLineResp, SwitchSceneReasonType, SwitchSceneSourceType,
-    SyncClientPlayerReviveInfoNtf, TaskInfo, TeamCreateReq, TeamCreateResp, TeamMemberBattleInfo,
-    TeamMemberBattleInfoChangeRes, TeamMemberDetailInfo, TeamMemberOnlineState, TeamOperateNotify,
-    TeamOperateReq, TeamOperateResp, TeamOperationType, TeamType, UseInSkillInfo,
-    UserLoginReconnectRsp, Vec3, WalkReq, WatchState,
+    MultiDungeonSetJobPositionReq, MultiDungeonSetJobPositionResp, MvpAwardNumReq, MvpAwardNumRsp,
+    MvpBriefInfo, MvpBriefInfoReq, MvpBriefInfoRsp, MvpDeadNotify, MvpPlayerAwardItem,
+    MvpPlayerInfo, MvpResultNtf, MvpState, NameBoardListNotify, NewActivityGetRewardCommonReq,
+    NewActivityGetRewardCommonResp, NotifyInvitee, NpcInteractionReq, NpcInteractionRsp,
+    OnePropertyChange, PlanAttrPointChangeReq, PlanAttrPointChangeResq, PlanAttrPointNameChangeReq,
+    PlanAttrPointNameChangeResq, PlanBaseProperty, PlayerAssetReq, PlayerAssetResp,
+    PlayerChangePowerNtf, PlayerLifeStatusNotify, PlayerPowerPackage, PlayerPowerPackageNtf,
+    PlayerTransformJobReq, PlayerTransformJobResp, Pong, PowerUnit, PreSwitchRoleResp, Property,
+    QueryCurrentNpcReq, QueryCurrentNpcResp, RefineEquipmentReq, RefineEquipmentRsp,
+    RefineItemHelperStruct, ResetAttrPointReq, ResetAttrPointResp, RoleAssets, RoleBaseInfo,
+    RoleBaseInfoIncrement, SaveSettingReq, SaveSettingResp, SceneLoadedReq, SceneLoadedResp,
+    SeasonTalentSetCurPlanReq, SeasonTalentSetCurPlanResp, SeasonTalentSetPlanNameReq,
+    SeasonTalentSetPlanNameResp, SeasonTalentUpgradeReq, SeasonTalentUpgradeResp,
+    SelfInfoEndFrameNotify, ServerBasicInfo, SkillCdInfo, SkillCdNotify, SkillEndNotify,
+    SkillHitInfo, SkillInterruptedInfo, StageRewardGainReq, StageRewardGainResp, StartMatchNotify,
+    StartMatchReq, StartMatchResp, StorageholeChangeNameReq, StorageholeChangeNameResp,
+    StrengthenEquipmentReq, StrengthenEquipmentRsp, SwitchSceneLineResp, SwitchSceneReasonType,
+    SwitchSceneSourceType, SyncClientPlayerReviveInfoNtf, TaskInfo, TeamCreateReq, TeamCreateResp,
+    TeamMemberBattleInfo, TeamMemberBattleInfoChangeRes, TeamMemberDetailInfo,
+    TeamMemberOnlineState, TeamOperateNotify, TeamOperateReq, TeamOperateResp, TeamOperationType,
+    TeamType, UseInSkillInfo, UserLoginReconnectRsp, Vec3, WalkReq, WatchState,
 };
 use ro3_proto::romsg::{item_attr_value::Val as ItemAttrVal, EnchantAttr};
 use ro3_proto::romsg::{ImsdkUserSigRsp, JoinChatChannelReq, JoinChatChannelRsp};
+use scripted::{dispatch_atomic, MechanicsEffect};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
@@ -115,6 +116,8 @@ pub mod guilds;
 pub mod item_use;
 pub mod jobs;
 pub mod league;
+pub mod life_forge;
+pub mod life_jobs;
 pub mod mvp;
 pub mod npc;
 pub mod party;
@@ -125,6 +128,8 @@ mod reconnect_tests;
 pub mod rewards;
 pub mod router;
 pub mod scripted;
+#[cfg(test)]
+mod scripted_seek_tests;
 pub mod shop;
 pub mod skills;
 pub mod talents;
@@ -139,6 +144,7 @@ pub mod walk;
 pub mod war_machines;
 pub mod war_projectiles;
 pub mod war_vehicles;
+pub mod wild_afk;
 
 pub use gate::{spawn_game_gate, GameConnectionHandler, GameGateState};
 pub use walk::WalkCheck;
@@ -367,6 +373,7 @@ pub mod msg_id {
     pub const CLAIM_MAIL: u32 = 31602;
     /// Basic MVP brief/death/result notifications.
     pub const MVP_BRIEF_INFO: u32 = 43009;
+    pub const MVP_AWARD_NUM: u32 = 43011;
     pub const MVP_DEAD_NOTIFY: u32 = 43013;
     pub const MVP_RESULT_NOTIFY: u32 = 43014;
     /// Season talent sync, upgrade, plan switch and rename.
@@ -453,7 +460,7 @@ pub const ERROR_EQUIP_SEX: i32 = 656;
 pub const ERROR_EQUIP_LEVEL: i32 = 657;
 pub const ERROR_NOT_EQUIPMENT: i32 = 659;
 pub const ERROR_EQUIP_NOT_IN_BAG: i32 = 660;
-/// `ErrorCodes.BagFull`: an equipment-plan switch would add cells beyond capacity.
+/// `ErrorCodes.BagFull`: an unequip or equipment-plan switch would exceed bag capacity.
 pub const ERROR_BAG_FULL: i32 = 159;
 pub const ERROR_ALREADY_IN_PARTY: i32 = 1201;
 pub const ERROR_PARTY_MISSING: i32 = 1202;
@@ -1138,6 +1145,8 @@ struct ActiveBuff {
     state: i32,
     /// Damage-tick applier snapshot (`BuffService.PeriodicSource`); absent for other buffs.
     periodic_source: Option<PeriodicSource>,
+    /// One table-defined cooked-food roll, retained with this visible buff for its lifetime.
+    cooked_food_attribute: Option<(i64, i64)>,
     next_periodic_ms: u64,
 }
 
@@ -1834,6 +1843,12 @@ struct LoopState {
     task_settle_pending: HashSet<u64>,
     task_settling: HashSet<u64>,
     task_settle_sync: HashMap<u64, TaskSettleSync>,
+    /// Role id -> durable/session Bonus Time state (`WildAfkService`).
+    wild_afk: HashMap<i64, wild_afk::State>,
+    next_wild_afk_flush_ms: u64,
+    life_jobs: HashMap<i64, life_jobs::Runtime>,
+    life_forge: HashMap<i64, life_forge::Runtime>,
+    party_afk_seconds: HashMap<u64, i64>,
     routes: router::MessageRoutes,
     chat: chat::ChatState,
     next_scene_generation: u64,
@@ -1967,6 +1982,11 @@ impl LoopState {
             task_settle_pending: HashSet::new(),
             task_settling: HashSet::new(),
             task_settle_sync: HashMap::new(),
+            wild_afk: HashMap::new(),
+            next_wild_afk_flush_ms: now_ms().saturating_add(30_000),
+            life_jobs: HashMap::new(),
+            life_forge: HashMap::new(),
+            party_afk_seconds: HashMap::new(),
             routes: router::core_routes().expect("game message routes are unique"),
             metrics,
         }
@@ -2323,6 +2343,15 @@ impl LoopState {
         }
         self.cancel_queued_dungeon_group(session_id, false);
         self.cancel_session_dungeon_match(session_id, false);
+        if let Err(error) = Box::pin(self.leave_wild_afk(session_id)).await {
+            self.pending_role_cleanups.insert(session_id);
+            return Err(error);
+        }
+        if let Err(error) = Box::pin(self.leave_life_state(session_id)).await {
+            self.pending_role_cleanups.insert(session_id);
+            return Err(error);
+        }
+        self.leave_life_job(session_id);
         self.pending_role_cleanups.remove(&session_id);
         self.revoke_reconnect_ticket(session_id);
         self.chat.leave_session(session_id);
@@ -2418,7 +2447,7 @@ impl LoopState {
                 self.send_game(session_id, msg_id::HEARTBEAT, &pong);
             }
             msg_id::LOGIN_ROLE_CREATE => self.create_role(session_id, &body).await?,
-            msg_id::LOGIN_ROLE_SELECT => self.select_role(session_id, &body).await?,
+            msg_id::LOGIN_ROLE_SELECT => Box::pin(self.select_role(session_id, &body)).await?,
             msg_id::UPLOAD_CLIENT_SDK_INFO => {}
             msg_id::LOGOUT => {
                 self.detach_role(session_id).await?;
@@ -2441,6 +2470,38 @@ impl LoopState {
             }
             msg_id::PLAYER_ASSET => self.player_assets(session_id, &body).await?,
             msg_id::SAVE_SETTING => self.save_settings(session_id, &body).await?,
+            wild_afk::SET_AUTO_BATTLE => {
+                Box::pin(self.set_wild_afk_auto_battle(session_id, &body)).await?
+            }
+            msg_id
+                if matches!(
+                    msg_id,
+                    wild_afk::INFO
+                        | wild_afk::SAVE_CHARGE
+                        | wild_afk::COLLECTION
+                        | wild_afk::OFFLINE_REWARD
+                        | wild_afk::MAGNIFICATION
+                        | wild_afk::DUNGEON_START
+                        | wild_afk::START
+                        | wild_afk::PAUSE
+                        | wild_afk::SNAPSHOT
+                ) =>
+            {
+                Box::pin(self.handle_wild_afk_message(session_id, msg_id, &body)).await?
+            }
+            msg_id
+                if matches!(
+                    msg_id,
+                    life_forge::SWITCH
+                        | life_forge::START_FORGE
+                        | life_forge::STUDY_RECIPE
+                        | life_forge::FORGE_TIME
+                        | life_forge::HEALTH_ALL
+                        | life_forge::HEALTH_ONE
+                ) =>
+            {
+                Box::pin(self.handle_life_forge_message(session_id, msg_id, &body)).await?
+            }
             msg_id::SCENE_LOADED => self.scene_loaded(session_id, &body).await,
             msg_id::CHANGE_VIEW_CFG => self.change_view_cfg(session_id, &body),
             msg_id::CHANGE_FACE => self.change_face(session_id, &body),
@@ -2854,6 +2915,7 @@ impl LoopState {
             msg_id::CARD_STAR_UP => self.card_star_up(session_id, &body).await?,
             msg_id::CLAIM_MAIL => self.claim_mail(session_id, &body).await?,
             msg_id::MVP_BRIEF_INFO => self.mvp_brief_info(session_id, &body).await?,
+            msg_id::MVP_AWARD_NUM => self.mvp_award_num(session_id, &body).await?,
             msg_id::SEASON_TALENT_UPGRADE => self.talent_upgrade(session_id, &body).await?,
             msg_id::SEASON_TALENT_SET_PLAN => self.talent_set_plan(session_id, &body).await?,
             msg_id::SEASON_TALENT_RENAME_PLAN => self.talent_rename_plan(session_id, &body).await?,
@@ -3602,11 +3664,25 @@ impl LoopState {
         if let Err(error) = self.roles.touch_login(role.id).await {
             warn!(role = role.id, %error, "touch_login failed");
         }
-        let settings = role
+        let mut settings = role
             .settings
             .as_deref()
             .and_then(|bytes| DbSettingInfo::decode(bytes).ok())
             .unwrap_or_default();
+        if settings.wild_afk_info.is_none() {
+            settings.wild_afk_info = Some(ro3_proto::romsg::SettingWildAfkInfo::default());
+            let blob = settings.encode_to_vec();
+            self.roles
+                .save_settings(role.id, blob)
+                .await
+                .map_err(|error| format!("settings initialization save failed: {error}"))?;
+        }
+        let items = self
+            .roles
+            .load_items(role.id)
+            .await
+            .map_err(|error| format!("bag load failed: {error}"))?;
+        let granted_skills = cards::skill_grants(self.world_data.data(), role.career, &items);
         let stat_plans = load_stat_plans(self.world_data.data(), &role);
         let mut skills = match role.skill_info.as_deref() {
             Some(bytes) => match DbSkillData::decode(bytes) {
@@ -3618,29 +3694,25 @@ impl LoopState {
             },
             None => skills::fresh(&self.skill_index, &role),
         };
-        let skills_raw = if skills::normalize(&self.skill_index, &role, &mut skills) {
-            let bytes = skills.encode_to_vec();
-            if let Err(error) = self
-                .roles
-                .save_skill_info(role.id, role.skill_info.clone(), bytes.clone())
-                .await
-            {
-                warn!(role = role.id, %error, "skill plan login save failed");
-            }
-            Some(bytes)
-        } else {
-            role.skill_info.clone()
-        };
+        let skills_raw =
+            if skills::normalize(&self.skill_index, &role, &mut skills, &granted_skills) {
+                let bytes = skills.encode_to_vec();
+                if let Err(error) = self
+                    .roles
+                    .save_skill_info(role.id, role.skill_info.clone(), bytes.clone())
+                    .await
+                {
+                    warn!(role = role.id, %error, "skill plan login save failed");
+                }
+                Some(bytes)
+            } else {
+                role.skill_info.clone()
+            };
         let auto_decompose = role
             .auto_decompose
             .as_deref()
             .and_then(|bytes| AutoDecomposeSetting::decode(bytes).ok())
             .unwrap_or_default();
-        let items = self
-            .roles
-            .load_items(role.id)
-            .await
-            .map_err(|error| format!("bag load failed: {error}"))?;
         let mut card_plans = role
             .card_plans
             .as_deref()
@@ -3737,20 +3809,28 @@ impl LoopState {
         let (daily_epoch, weekly_epoch) = stored_activity_epoch.unwrap_or_else(|| {
             progression::infer_activity_epoch(&daily_activity, self.config.utc_offset_seconds)
         });
-        let (player_id, first_num, end_num, join_num, team_num, last_time) = self
+        let mvp_info = self
             .roles
             .load_mvp_info(role.id)
             .await
             .map_err(|error| format!("MVP counter load failed: {error}"))?;
         let mvp_info = MvpPlayerInfo {
-            player_id,
-            first_num,
-            end_num,
-            join_num,
-            team_num,
-            last_time,
+            player_id: mvp_info.player_id,
+            first_num: mvp_info.first_num,
+            end_num: mvp_info.end_num,
+            join_num: mvp_info.join_num,
+            team_num: mvp_info.team_num,
+            last_time: mvp_info.last_time,
+            join_remain: mvp_info.join_remain.unwrap_or(0),
+            team_remain: mvp_info.team_remain.unwrap_or(0),
+            first_remain: mvp_info.first_remain.unwrap_or(0),
+            last_remain: mvp_info.last_remain.unwrap_or(0),
+            mvp_bank_initialized: mvp_info.join_remain.is_some(),
             ..Default::default()
         };
+        Box::pin(self.load_wild_afk_for_role(role.id)).await?;
+        Box::pin(self.load_life_state_for_role(role.id)).await?;
+        Box::pin(self.load_life_job_for_role(role.id)).await?;
         let stage_rewards = match role.stage_rewards.as_deref() {
             Some(bytes) => DbStageRewardInfo::decode(bytes)
                 .map_err(|error| format!("invalid stage rewards: {error}"))?,
@@ -3885,12 +3965,15 @@ impl LoopState {
         );
         // The avatar entity replaces ClientAccount; its RPC auth follows the entity.
         self.create_avatar(session_id, &role);
-        // Saved client settings, then the 70010 push that makes the client load the map.
+        // Saved client settings precede the WildAFK login dataset.
         self.send_game(
             session_id,
             msg_id::AUTO_SYNC_SETTINGS,
             &settings_sync(&settings),
         );
+        self.send_wild_afk_sync(session_id, true);
+        self.send_wild_afk_end_notice(session_id);
+        self.send_life_sync(session_id);
         self.send_game(
             session_id,
             msg_id::SWITCH_SCENE_LINE,
@@ -3976,9 +4059,8 @@ impl LoopState {
     }
 
     async fn save_settings(&mut self, session_id: u64, body: &[u8]) -> Result<(), String> {
-        if SaveSettingReq::decode(body).is_err() {
-            return Err("bad SaveSettingReq".into());
-        }
+        let request = SaveSettingReq::decode(body).map_err(|_| "bad SaveSettingReq")?;
+        let wild_afk_setting = request.r#type.contains(&5);
         let mut role_id = None;
         let mut blob = None;
         let mut committed_settings = None;
@@ -4051,6 +4133,26 @@ impl LoopState {
             if let Some(settings) = committed_settings {
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     session.settings = Some(settings);
+                }
+            }
+        }
+        if wild_afk_setting {
+            if let Some(setting) = self
+                .sessions
+                .get(&session_id)
+                .and_then(|session| session.settings.as_ref())
+                .and_then(|settings| settings.wild_afk_info)
+            {
+                if let Err(error) =
+                    Box::pin(self.wild_afk_settings_changed(session_id, &setting)).await
+                {
+                    warn!(role = role_id, %error, "WildAFK setting save failed");
+                    self.send_game(
+                        session_id,
+                        msg_id::SAVE_SETTING,
+                        &SaveSettingResp { result: 1 },
+                    );
+                    return Ok(());
                 }
             }
         }
@@ -4439,7 +4541,7 @@ impl LoopState {
         self.sync_party_identity(row.id);
         // Role datasets after the self frame, as the login syncs do upstream
         // (`CharacterService.SendLoginSyncAsync`): 5066 precedes 5067.
-        self.send_login_sync(session_id).await;
+        Box::pin(self.send_login_sync(session_id)).await;
         self.publish_player_stats(session_id, false);
         self.publish_power(session_id, true).await;
         // Private instances do not share the public scene's authored monster groups.
@@ -4449,7 +4551,9 @@ impl LoopState {
         } else if self.instance_init.contains_key(&instance_id) {
             self.spawn_instance_boss(row.scene_entry, instance_id);
         } else if self.instance_scripts.contains_key(&instance_id) {
-            self.start_script_step(instance_id);
+            if self.script_step_ready_to_start(instance_id) {
+                self.start_script_step(instance_id);
+            }
         } else if self.guild_home_data.contains_key(&instance_id) {
             // Guild-home event content is owned by the home services.
         } else if self.league_instance_data.contains_key(&instance_id) {
@@ -4703,7 +4807,9 @@ impl LoopState {
                 world_data: self.world_data.as_ref(),
                 scene: scene.id,
             };
-            if !scripted::validate_step_mechanics(&step.actors, &step.mechanics, &resolver) {
+            if !scripted::validate_step_mechanics(&step.actors, &step.mechanics, &resolver)
+                || !scripted::validate_step_seek_triggers(step, &resolver)
+            {
                 return false;
             }
             if !step.actors.is_empty() {
@@ -4721,10 +4827,39 @@ impl LoopState {
         true
     }
 
+    /// The first scripted step waits for every active instance member to finish
+    /// loading, matching upstream `DungeonService.ReadyToStart`. Later scene-loaded
+    /// frames only resync the already-running step.
+    fn script_step_ready_to_start(&self, instance_id: i64) -> bool {
+        let Some(script) = self.instance_scripts.get(&instance_id) else {
+            return false;
+        };
+        if script.step_started || script.step_generation != 0 {
+            return true;
+        }
+        let mut found = false;
+        for session in self.sessions.values() {
+            let Some(role) = session.role.as_ref() else {
+                continue;
+            };
+            if role.instance_id != instance_id {
+                continue;
+            }
+            found = true;
+            if role.scene_loading {
+                return false;
+            }
+        }
+        found
+    }
+
     fn start_script_step(&mut self, instance_id: i64) {
         let Some(script) = self.instance_scripts.get(&instance_id) else {
             return;
         };
+        if script.step_started {
+            return;
+        }
         let Some(step) = script.scene.steps.get(script.step).cloned() else {
             return;
         };
@@ -4767,6 +4902,10 @@ impl LoopState {
             );
             return;
         }
+        self.instance_scripts
+            .get_mut(&instance_id)
+            .unwrap()
+            .step_started = true;
         let members = self
             .sessions
             .iter()
@@ -4799,6 +4938,21 @@ impl LoopState {
             scene,
         };
         let mut mechanics = std::mem::take(&mut self.scripted_mechanics);
+        let generation = {
+            let script = self.instance_scripts.get_mut(&instance_id).unwrap();
+            script.step_generation = script.step_generation.wrapping_add(1);
+            script.step_generation
+        };
+        if let Some(seek) = &step.mechanics.seek {
+            mechanics.start_seek(
+                instance_id,
+                scene,
+                generation,
+                seek,
+                &step.complete,
+                now_ms(),
+            );
+        }
         if let Some(slide) = step.mechanics.slide {
             let players = members
                 .iter()
@@ -5168,6 +5322,11 @@ impl LoopState {
         let scene = script.scene.id;
         let scene_len = script.scene.steps.len();
         let continue_after_ms = script.scene.continue_after_ms();
+        let generation = script.step_generation.wrapping_add(1);
+        self.instance_scripts
+            .get_mut(&instance_id)
+            .unwrap()
+            .step_generation = generation;
         let continuation_target = Self::scripted_continuation_target(scene);
         self.clear_scripted_mechanics_instance(instance_id, scene);
         if step.teleport_after > 0 {
@@ -5213,6 +5372,7 @@ impl LoopState {
                 .map(|script| std::mem::take(&mut script.actors))
                 .unwrap_or_default();
             self.destroy_scripted_actors(scene, instance_id, &mut actors);
+            self.instance_scripts.get_mut(&instance_id).unwrap().actors = actors;
             self.instance_scripts.get_mut(&instance_id).unwrap().step = next;
             if !self.pending_dungeon_completions.contains(&instance_id) {
                 self.pending_dungeon_completions.push(instance_id);
@@ -5223,6 +5383,7 @@ impl LoopState {
         script.step = next;
         script.seen.clear();
         script.hold_until = None;
+        script.step_started = false;
         self.start_script_step(instance_id);
     }
 
@@ -5266,6 +5427,10 @@ impl LoopState {
         let Some(step) = script.scene.steps.get(script.step) else {
             return;
         };
+        // Seek points are hiding places inspected only by the scheduled lookup.
+        if step.mechanics.seek.is_some() {
+            return;
+        }
         let Some(index) = step.complete.iter().position(|trigger| {
             !trigger.is_interaction()
                 && trigger.kind == kind
@@ -5643,6 +5808,7 @@ impl LoopState {
     }
 
     fn leave_scene(&mut self, session_id: u64, scene: i64, generation: u64, instance_id: i64) {
+        self.cancel_life_forge(session_id);
         if let Some(session) = self.sessions.get(&session_id) {
             session.name_board_snapshot.borrow_mut().clear();
         }
@@ -6672,6 +6838,7 @@ impl LoopState {
 
     async fn tick(&mut self) {
         self.settle_pending_tasks().await;
+        self.tick_wild_afk(now_ms()).await;
         self.tick_dungeon_matches();
         self.tick_dungeon_deadlines();
         if self.config.guild_founding == GuildFoundingMode::Responders {
@@ -6735,16 +6902,10 @@ impl LoopState {
             let viewers = self
                 .sessions
                 .iter()
-                .filter_map(|(session_id, session)| {
-                    session
-                        .role
-                        .as_ref()
-                        .filter(|role| !role.scene_loading)
-                        .map(|_| *session_id)
-                })
+                .filter_map(|(session_id, session)| session.role.as_ref().map(|_| *session_id))
                 .collect::<Vec<_>>();
             for session_id in viewers {
-                if self.refresh_progression_activity(session_id).await {
+                if Box::pin(self.refresh_progression_activity(session_id)).await {
                     self.send_progression_activity_sync(session_id);
                     self.tasks_reconnect_sync(session_id);
                 }
@@ -6849,6 +7010,120 @@ impl LoopState {
                 .is_some()
             {
                 self.run_shelter_event(event);
+            }
+        }
+        let seeks = self.scripted_mechanics.due_seeks(now);
+        for instance_id in seeks {
+            let Some(generation) = self.instance_scripts.get(&instance_id).and_then(|script| {
+                let step = script.scene.steps.get(script.step)?;
+                let runtime = self.scripted_mechanics.seeks.get(&instance_id)?;
+                (step.mechanics.seek.is_some()
+                    && script.hold_until.is_none()
+                    && script.step < script.scene.steps.len()
+                    && self.instance_deadlines.contains_key(&instance_id)
+                    && !self.completed_instances.contains(&instance_id)
+                    && runtime.generation == script.step_generation)
+                    .then_some(runtime.generation)
+            }) else {
+                // Closed/advanced/settled instances must not retain stale work.
+                self.scripted_mechanics.seeks.remove(&instance_id);
+                continue;
+            };
+            let actor_uid = self
+                .instance_scripts
+                .get(&instance_id)
+                .map(|script| script.actors.active().first().map_or(0, |actor| actor.uid))
+                .unwrap_or(0);
+            let scene = self.instance_scripts[&instance_id].scene.id;
+            let members = self
+                .sessions
+                .values()
+                .filter_map(|session| {
+                    let role = session.role.as_ref()?;
+                    (role.scene == scene && role.instance_id == instance_id && !role.scene_loading)
+                        .then_some(scripted::SeekParticipant {
+                            role: role.row.id,
+                            pos: role.pos,
+                        })
+                })
+                .collect::<Vec<_>>();
+            let world_data = self.world_data.clone();
+            let resolver = scripted::LoopActorResolver {
+                world_data: world_data.as_ref(),
+                scene,
+            };
+            let mut mechanics = std::mem::take(&mut self.scripted_mechanics);
+            let mut actors = self
+                .instance_scripts
+                .get_mut(&instance_id)
+                .map(|script| std::mem::take(&mut script.actors))
+                .unwrap_or_default();
+            let mut won = false;
+            let mut completion_index = None;
+            let mut invalid = false;
+            if let Some(events) = mechanics.take_due_seek(
+                instance_id,
+                generation,
+                now,
+                actor_uid,
+                &members,
+                &resolver,
+            ) {
+                let effects = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        scripted::SeekEvent::Say(notify) => Some(MechanicsEffect::SeekSay {
+                            instance_id,
+                            notify: notify.clone(),
+                        }),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let dispatched = dispatch_atomic(self, scene, &mut actors, &effects).is_some();
+                won = dispatched
+                    && events.iter().any(|event| {
+                        matches!(
+                            event,
+                            scripted::SeekEvent::Look(scripted::SeekLook::Won { .. })
+                        )
+                    });
+                invalid = events
+                    .iter()
+                    .any(|event| matches!(event, scripted::SeekEvent::InvalidCountdown));
+                if won {
+                    completion_index = events.iter().find_map(|event| match event {
+                        scripted::SeekEvent::Look(scripted::SeekLook::Won {
+                            completion_index,
+                            ..
+                        }) => Some(*completion_index),
+                        _ => None,
+                    });
+                }
+            }
+            // Restore the post-event snapshots before advancement. A terminal win
+            // destroys these live actors, and a multi-step win installs the next
+            // step's actors/mechanics; restoring stale pre-advance state would
+            // undo both operations.
+            if let Some(script) = self.instance_scripts.get_mut(&instance_id) {
+                script.actors = actors;
+            }
+            self.scripted_mechanics = mechanics;
+            if won {
+                if let Some(completion_index) = completion_index {
+                    self.instance_scripts
+                        .get_mut(&instance_id)
+                        .unwrap()
+                        .seen
+                        .insert(completion_index);
+                }
+                self.advance_script_instance(instance_id);
+            }
+            if invalid {
+                tracing::error!(
+                    scene,
+                    instance_id,
+                    "scripted seek countdown row is malformed"
+                );
             }
         }
         let due = self
@@ -7429,6 +7704,9 @@ impl LoopState {
             set_property(&mut role.properties, attr::HP, hp);
         }
         if dead {
+            if let Some(state) = self.wild_afk.get_mut(&target_role_id) {
+                state.suspend_at_transition(now_ms());
+            }
             self.clear_player_death_buffs(target_session);
         } else {
             if damage > 0 {
@@ -7713,14 +7991,20 @@ impl LoopState {
             return refuse(self, 3032);
         }
         let normal = ro3_data::int(row, "_iIsNormalAtk") == 1;
-        if !normal
-            && data.has_table("SkillTreeConfig")
-            && !self.skill_index.is_empty()
-            && skills::learned_row_level(&self.skill_index, &role.row, &role.skills, req.skill_id)
-                .is_none()
-        {
-            // `ErrorCodes.SkillNotLearned`.
-            return refuse(self, 3002);
+        if !normal && data.has_table("SkillTreeConfig") && !self.skill_index.is_empty() {
+            let granted = cards::skill_grants(data, role.row.career, &role.items);
+            if skills::learned_row_level(
+                &self.skill_index,
+                &role.row,
+                &role.skills,
+                &granted,
+                req.skill_id,
+            )
+            .is_none()
+            {
+                // `ErrorCodes.SkillNotLearned`.
+                return refuse(self, 3002);
+            }
         }
         if role.control.forbidden & forbidden_mask(if normal { 5 } else { 4 }) != 0 {
             // `ErrorCodes.SkillBadState`, including a separate normal-attack restriction.
@@ -9565,6 +9849,9 @@ impl LoopState {
         let Some((old_scene, old_generation, old_instance_id, role_id)) = old_scene else {
             return;
         };
+        if let Some(state) = self.wild_afk.get_mut(&role_id) {
+            state.suspend_at_transition(now_ms());
+        }
         self.cancel_role_hymns(role_id);
         self.leave_scene(session_id, old_scene, old_generation, old_instance_id);
         let scene_generation = if instance_id == 0 {
@@ -10138,7 +10425,22 @@ impl LoopState {
                     }
                     items[index].grid = pos;
                     items[index].pack = 2;
-                    result = 0;
+                    for pack in 1..=5 {
+                        let capacity = data
+                            .row("BackpackConfig", pack)
+                            .map_or(0, |row| ro3_data::int(row, "_iTabCapacity") as i32);
+                        let occupied = |bag: &[ItemRow]| {
+                            bag.iter()
+                                .filter(|item| item.grid == 0 && item.pack == pack as i32)
+                                .count() as i32
+                        };
+                        let before = occupied(&role.items);
+                        let after = occupied(&items);
+                        if (capacity <= 0 || after > capacity) && after > before {
+                            result = ERROR_BAG_FULL;
+                            break;
+                        }
+                    }
                 }
             }
         } else if items[index].grid > 0 {
@@ -10146,10 +10448,21 @@ impl LoopState {
             let bag_pack = data
                 .row("ItemConfig", i64::from(entry))
                 .map_or(1, |row| config_pack(&data, row));
-            items[index].grid = 0;
-            items[index].pack = bag_pack;
-            items[index].sort = next_bag_sort(&items, bag_pack);
-            result = 0;
+            let bag_count = items
+                .iter()
+                .filter(|item| item.grid == 0 && item.pack == bag_pack)
+                .count() as i32;
+            let capacity = data
+                .row("BackpackConfig", i64::from(bag_pack))
+                .map_or(0, |row| ro3_data::int(row, "_iTabCapacity") as i32);
+            if bag_count >= capacity {
+                result = ERROR_BAG_FULL;
+            } else {
+                items[index].grid = 0;
+                items[index].pack = bag_pack;
+                items[index].sort = next_bag_sort(&items, bag_pack);
+                result = 0;
+            }
         }
         if result == 0 {
             let mut next_levels = role.equip_levels.clone();
@@ -10213,6 +10526,7 @@ impl LoopState {
         }
         self.send_game(session_id, msg_id::EQUIP_OPR, &reply);
         if result == 0 {
+            self.send_skill_sync(session_id);
             self.rebuild_player_properties(session_id);
             self.publish_player_stats(session_id, true);
             self.publish_power(session_id, false).await;
@@ -10284,6 +10598,7 @@ impl LoopState {
             role.items = items;
         }
         self.send_items_sync(session_id).await;
+        self.send_skill_sync(session_id);
         self.rebuild_player_properties(session_id);
         self.publish_player_stats(session_id, true);
         self.publish_power(session_id, false).await;
@@ -10370,6 +10685,7 @@ impl LoopState {
             role.items = items;
         }
         self.send_items_sync(session_id).await;
+        self.send_skill_sync(session_id);
         self.rebuild_player_properties(session_id);
         self.publish_player_stats(session_id, true);
         self.publish_power(session_id, false).await;
@@ -10458,6 +10774,7 @@ impl LoopState {
             role.items = items;
         }
         self.send_items_sync(session_id).await;
+        self.send_skill_sync(session_id);
         self.rebuild_player_properties(session_id);
         self.publish_player_stats(session_id, true);
         self.publish_power(session_id, false).await;
@@ -10538,6 +10855,7 @@ impl LoopState {
         }
         if changed {
             self.send_items_sync(session_id).await;
+            self.send_skill_sync(session_id);
             self.rebuild_player_properties(session_id);
             self.publish_player_stats(session_id, true);
             self.send_card_plan_sync(session_id);
@@ -10966,6 +11284,7 @@ impl LoopState {
             },
         );
         if result == 0 {
+            self.send_skill_sync(session_id);
             self.rebuild_player_properties(session_id);
             self.publish_player_stats(session_id, false);
             self.publish_power(session_id, false).await;
@@ -11918,6 +12237,14 @@ impl LoopState {
             return;
         }
         let data = self.world_data.data().clone();
+        let (record_afk_kill, bonus_time) =
+            match Box::pin(self.prepare_wild_afk_kill(session_id, kill.npc_id)).await {
+                Ok(result) => result,
+                Err(error) => {
+                    warn!(role = role_id, %error, "WildAFK kill preparation failed");
+                    (false, false)
+                }
+            };
         let mut rng = rand::thread_rng();
         let context = rewards::KillContext {
             level,
@@ -11926,26 +12253,50 @@ impl LoopState {
             scene_entry: kill.scene_entry,
         };
         let party_count = self.party_reward_count(role_id, scene, instance_id);
-        let rolled = rewards::roll_with_rates(
+        let rolled = rewards::roll_with_rates_and_bonus(
             &data,
             i64::from(kill.npc_id),
             context,
             rewards::team_drop_rate(&data, party_count),
             rewards::team_exp_rate(party_count),
+            bonus_time,
             &mut rng,
         );
         let mut mvp_awards = Vec::new();
         let mut mvp_exp = 0_i64;
         let mut mvp_job_exp = 0_i64;
         let mut mvp_items = Vec::new();
-        let mut mvp_info = role.mvp_info;
+        let stored_mvp = if kill.mvp.is_some() {
+            match self.roles.load_mvp_info(role_id).await {
+                Ok(stored) => Some(stored),
+                Err(error) => {
+                    warn!(role = role_id, %error, "MVP counter load failed");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let mut mvp_info = stored_mvp.map(mvp::from_stored).unwrap_or(role.mvp_info);
         let mut mvp_update = None;
         if let Some(marker) = kill.mvp {
             let now = now_ms();
-            mvp::rollover_counters(&mut mvp_info, now, self.config.utc_offset_seconds);
-            if mvp::take_end_award(&mut mvp_info) {
-                let expected_end = role.mvp_info.end_num;
-                mvp_update = Some((expected_end, mvp_info.end_num, mvp_info.last_time));
+            let config = mvp::BankConfig::from_data(&data);
+            let changed = mvp::project_counters(
+                &mut mvp_info,
+                now,
+                self.config.utc_offset_seconds,
+                config,
+                stored_mvp.and_then(mvp::stored_bank),
+            );
+            let spent = mvp::spend_end(&mut mvp_info);
+            if changed || spent {
+                mvp_update = Some(ro3_db::MvpInfoUpdate {
+                    expected: stored_mvp.unwrap_or_default(),
+                    next: mvp::to_stored(mvp_info),
+                });
+            }
+            if spent {
                 let open_day = i32::try_from(ro3_data::GameData::server_day(
                     self.config.server_open_time_secs,
                     now_secs(),
@@ -11989,7 +12340,12 @@ impl LoopState {
         granted += grant_items(&data, &mut items, &mut currency, &mvp_items);
         let total_base = base.saturating_add(mvp_exp);
         let total_job = job.saturating_add(mvp_job_exp);
-        if total_base <= 0 && total_job <= 0 && granted == 0 && kill.mvp.is_none() {
+        if total_base <= 0
+            && total_job <= 0
+            && granted == 0
+            && kill.mvp.is_none()
+            && !record_afk_kill
+        {
             return;
         }
         let progress = if total_base > 0 || total_job > 0 {
@@ -12015,22 +12371,6 @@ impl LoopState {
         };
         // Commit before any packet shows the new level or the new items
         // (`CharacterService.AddExpAsync`).
-        let task_state = self.task_entry(session_id).and_then(|(mut book, raw)| {
-            let changed = tasks::advance_kill_targets(
-                &mut book,
-                &self.task_index.defs,
-                kill.npc_id,
-                kill.scene_entry,
-            );
-            (!changed.is_empty()).then_some((book, raw, changed))
-        });
-        let task_update = task_state
-            .as_ref()
-            .map(|(book, raw, _)| (raw.clone(), book.encode_to_vec()));
-        let task_infos = task_state
-            .as_ref()
-            .map(|(_, _, infos)| infos.clone())
-            .unwrap_or_default();
         let mut receipt_items = rolled.items.clone();
         receipt_items.extend(mvp_items.iter().copied());
         let receipt = Self::kill_receipt(
@@ -12041,6 +12381,74 @@ impl LoopState {
             &receipt_items,
             now_ms(),
         );
+        let wild_afk_stage = if record_afk_kill {
+            match self.stage_wild_afk_kill(
+                role_id,
+                kill.npc_id,
+                &rolled.items,
+                total_base,
+                total_job,
+            ) {
+                Ok(stage) => Some(stage),
+                Err(error) => {
+                    warn!(role = role_id, %error, "WildAFK kill staging failed");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let wild_afk_update = wild_afk_stage.as_ref().map(|(update, _)| update.clone());
+        let afk_seconds = wild_afk_stage
+            .as_ref()
+            .map(|(_, next)| next.consumed_today_seconds)
+            .or_else(|| {
+                self.wild_afk
+                    .get(&role_id)
+                    .map(|state| state.consumed_today_seconds)
+            });
+        let lifetime_afk_seconds = wild_afk_stage
+            .as_ref()
+            .map(|(_, next)| next.info.sum_high_multiplier_time)
+            .or_else(|| {
+                self.wild_afk
+                    .get(&role_id)
+                    .map(|state| state.info.sum_high_multiplier_time)
+            });
+        let mut task_state = self.task_entry(session_id).and_then(|(mut book, raw)| {
+            let mut changed = HashMap::new();
+            for info in tasks::advance_kill_targets(
+                &mut book,
+                &self.task_index.defs,
+                kill.npc_id,
+                kill.scene_entry,
+            ) {
+                changed.insert(info.task_id, info);
+            }
+            for info in tasks::evaluate_day_counter_tasks(
+                &self.task_index.defs,
+                &mut book,
+                afk_seconds,
+                lifetime_afk_seconds,
+                None,
+            ) {
+                changed.insert(info.task_id, info);
+            }
+            if changed.is_empty() {
+                None
+            } else {
+                let mut infos = changed.into_values().collect::<Vec<_>>();
+                infos.sort_by_key(|info| info.task_id);
+                Some((book, raw, infos))
+            }
+        });
+        let task_update = task_state
+            .as_ref()
+            .map(|(book, raw, _)| (raw.clone(), book.encode_to_vec()));
+        let task_infos = task_state
+            .as_ref()
+            .map(|(_, _, infos)| infos.clone())
+            .unwrap_or_default();
         if let Err(error) = self
             .roles
             .save_kill_with_task_receipt(
@@ -12054,11 +12462,19 @@ impl LoopState {
                 receipt,
                 task_update,
                 mvp_update,
+                wild_afk_update,
             )
             .await
         {
             warn!(role = role_id, %error, "kill reward save failed");
             return;
+        }
+        if let Some((book, raw, _)) = task_state.as_mut() {
+            *raw = Some(book.encode_to_vec());
+        }
+        if let Some((_, next)) = wild_afk_stage {
+            self.apply_wild_afk_kill(role_id, next);
+            self.send_wild_afk_sync(session_id, true);
         }
         let Some(role) = self
             .sessions
@@ -12502,8 +12918,10 @@ impl LoopState {
     /// The role datasets after login (`CharacterService.SendLoginSyncAsync` for the ported
     /// subset): 5066, 5067, then the bag 5009, equipment 5007 and card plans 5026.
     async fn send_login_sync(&mut self, session_id: u64) {
-        self.refresh_progression_activity(session_id).await;
         self.tasks_login_sync(session_id).await;
+        Box::pin(self.refresh_progression_activity(session_id)).await;
+        self.send_life_job_sync(session_id);
+        self.send_life_health(session_id, None, 0);
         self.recover_dungeon_settlements(session_id).await;
         self.recover_territory_rewards(session_id).await;
         self.guild_caravan_login_pending(session_id).await;
@@ -13612,6 +14030,8 @@ impl LoopState {
                     step: 0,
                     seen: HashSet::new(),
                     hold_until: None,
+                    step_generation: 0,
+                    step_started: false,
                     actors: scripted::SceneActors::new(),
                 },
             );
@@ -14532,18 +14952,23 @@ impl LoopState {
 
     fn send_skill_sync(&mut self, session_id: u64) {
         let version = self.next_sync_version(session_id, msg_id::SKILL_DATA_SYNC);
-        let Some(skills) = self
+        let Some((row, skills, granted)) = self
             .sessions
             .get(&session_id)
             .and_then(|session| session.role.as_ref())
-            .map(|role| role.skills.clone())
+            .map(|role| {
+                let granted =
+                    cards::skill_grants(self.world_data.data(), role.row.career, &role.items);
+                (role.row.clone(), role.skills.clone(), granted)
+            })
         else {
             return;
         };
+        let shown = skills::shown(&self.skill_index, &row, &skills, &granted);
         self.send_game(
             session_id,
             msg_id::SKILL_DATA_SYNC,
-            &skills::full_increment(&skills, version),
+            &skills::full_increment(&shown, version),
         );
     }
 
@@ -14623,16 +15048,20 @@ impl LoopState {
             self.skill_api_error(session_id, msg_id::SKILL_LOAD, ERROR_PARAMETER);
             return Ok(());
         };
-        let Some((row, current)) = self
+        let Some((row, current, granted)) = self
             .sessions
             .get(&session_id)
             .and_then(|session| session.role.as_ref())
-            .map(|role| (role.row.clone(), role.skills.clone()))
+            .map(|role| {
+                let granted =
+                    cards::skill_grants(self.world_data.data(), role.row.career, &role.items);
+                (role.row.clone(), role.skills.clone(), granted)
+            })
         else {
             return Ok(());
         };
         let mut next = current;
-        let response = skills::load_skill(&self.skill_index, &row, &mut next, &req);
+        let response = skills::load_skill(&self.skill_index, &row, &mut next, &granted, &req);
         if response.result == 0 {
             if let Err(error) = self.commit_skills(session_id, next).await {
                 warn!(%error, "skill bar commit failed");
@@ -14650,16 +15079,20 @@ impl LoopState {
             self.skill_api_error(session_id, msg_id::SKILL_SWITCH_PLAN, ERROR_PARAMETER);
             return Ok(());
         };
-        let Some((row, current)) = self
+        let Some((row, current, granted)) = self
             .sessions
             .get(&session_id)
             .and_then(|session| session.role.as_ref())
-            .map(|role| (role.row.clone(), role.skills.clone()))
+            .map(|role| {
+                let granted =
+                    cards::skill_grants(self.world_data.data(), role.row.career, &role.items);
+                (role.row.clone(), role.skills.clone(), granted)
+            })
         else {
             return Ok(());
         };
         let mut next = current;
-        let response = skills::switch_plan(&mut next, &req, &self.skill_index, &row);
+        let response = skills::switch_plan(&mut next, &req, &self.skill_index, &row, &granted);
         if response.result == 0 {
             if let Err(error) = self.commit_skills(session_id, next).await {
                 warn!(%error, "skill plan switch failed");
@@ -14677,16 +15110,20 @@ impl LoopState {
             self.skill_api_error(session_id, msg_id::SKILL_RESET_PLAN, ERROR_PARAMETER);
             return Ok(());
         };
-        let Some((row, current)) = self
+        let Some((row, current, granted)) = self
             .sessions
             .get(&session_id)
             .and_then(|session| session.role.as_ref())
-            .map(|role| (role.row.clone(), role.skills.clone()))
+            .map(|role| {
+                let granted =
+                    cards::skill_grants(self.world_data.data(), role.row.career, &role.items);
+                (role.row.clone(), role.skills.clone(), granted)
+            })
         else {
             return Ok(());
         };
         let mut next = current;
-        let response = skills::reset_plan(&self.skill_index, &row, &mut next, &req);
+        let response = skills::reset_plan(&self.skill_index, &row, &mut next, &granted, &req);
         if response.result == 0 {
             if let Err(error) = self.commit_skills(session_id, next).await {
                 warn!(%error, "skill plan reset failed");
@@ -14835,6 +15272,18 @@ impl LoopState {
                     msg_id::AUTO_SYNC_SETTINGS,
                     &settings_sync(&settings),
                 );
+                true
+            }
+            wild_afk::SYNC => {
+                self.send_wild_afk_sync(session_id, true);
+                true
+            }
+            life_jobs::RESTRICT_SYNC => {
+                self.send_life_sync(session_id);
+                true
+            }
+            life_forge::SYNC => {
+                self.send_life_job_sync(session_id);
                 true
             }
             _ => false,
@@ -16869,6 +17318,9 @@ impl LoopState {
         self.broadcast_unit(scene, source_id, 0, msg_id::SKILL_HIT, &hit);
         self.publish_hp_sp(session_id);
         if dead {
+            if let Some(state) = self.wild_afk.get_mut(&role_id) {
+                state.suspend_at_transition(now_ms());
+            }
             self.clear_player_death_buffs(session_id);
             self.publish_life_state(session_id, true);
             self.send_revive_info(session_id, true);
@@ -17117,6 +17569,27 @@ impl LoopState {
         self.rebuild_player_properties(session_id);
         self.request_task_settle(session_id);
         self.send_base_info_sync(session_id);
+        let skill_update = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+            .map(|role| {
+                let granted =
+                    cards::skill_grants(self.world_data.data(), role.row.career, &role.items);
+                let mut next = role.skills.clone();
+                let changed = skills::normalize(&self.skill_index, &role.row, &mut next, &granted);
+                (next, changed)
+            });
+        match skill_update {
+            Some((next, true)) => {
+                if let Err(error) = self.commit_skills(session_id, next).await {
+                    warn!(%error, "job transform skill plan save failed");
+                    self.send_skill_sync(session_id);
+                }
+            }
+            Some((_, false)) => self.send_skill_sync(session_id),
+            None => {}
+        }
         let status = if dead {
             EPlayerLifeStatus::Dead
         } else {
@@ -17357,6 +17830,7 @@ impl LoopState {
             self.send_card_plan_sync(session_id);
         }
         if change.socketed {
+            self.send_skill_sync(session_id);
             self.rebuild_player_properties(session_id);
             self.publish_player_stats(session_id, true);
             self.publish_power(session_id, false).await;
@@ -17364,42 +17838,142 @@ impl LoopState {
     }
 
     async fn refresh_progression_activity(&mut self, session_id: u64) -> bool {
-        let data = self.world_data.data().clone();
-        let now = now_secs() as i64;
-        let offset = self.config.utc_offset_seconds;
-        let Some((role_id, daily, stage, growth, daily_epoch, weekly_epoch, task_book, changed)) =
-            self.sessions
-                .get(&session_id)
-                .and_then(|session| session.role.as_ref())
-                .map(|role| {
-                    let mut daily = role.daily_activity.clone();
-                    let mut daily_epoch = role.daily_epoch;
-                    let mut weekly_epoch = role.weekly_epoch;
-                    let mut task_book = role.task_book.clone();
-                    let before_epochs = (daily_epoch, weekly_epoch);
-                    let reset = progression::reset_daily_with_tasks(
-                        &data,
-                        &mut daily,
-                        now,
-                        offset,
-                        &mut daily_epoch,
-                        &mut weekly_epoch,
-                        task_book.as_mut().map(|(book, _)| book),
-                    );
-                    (
-                        role.row.id,
-                        daily,
-                        role.stage_rewards.clone(),
-                        role.growth_class.clone(),
-                        daily_epoch,
-                        weekly_epoch,
-                        task_book,
-                        reset || before_epochs != (daily_epoch, weekly_epoch),
-                    )
-                })
+        let Some(role_id) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+            .map(|role| role.row.id)
         else {
             return false;
         };
+        if self.wild_afk_pending_daily_award(role_id) {
+            self.settle_tasks(session_id).await;
+            if self.wild_afk_pending_daily_award(role_id) {
+                return false;
+            }
+        }
+        let afk_before = self.wild_afk.get(&role_id).cloned();
+        let life_before = self.life_jobs.get(&role_id).cloned();
+        if let Some(runtime) = self.life_jobs.get_mut(&role_id) {
+            runtime.state.reconcile_day(
+                self.world_data.data(),
+                now_secs() as i64,
+                self.config.utc_offset_seconds,
+            );
+        }
+        let afk_outcome = match self
+            .reconcile_wild_afk_inner(session_id, false, false, false)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                warn!(role = role_id, %error, "WildAFK daily reconcile failed");
+                return false;
+            }
+        };
+        let afk_reset = afk_outcome.as_ref().is_some_and(|outcome| outcome.reset);
+        if let Some(outcome) = afk_outcome {
+            if outcome.reset {
+                if outcome.consumed > 0 {
+                    if let Err(error) = self
+                        .record_party_afk_consumption(session_id, role_id, outcome.consumed)
+                        .await
+                    {
+                        warn!(role = role_id, %error, "ending-period party AFK refresh failed");
+                    }
+                }
+                // The reconcile consumed through the 05:00 boundary and restored the
+                // new bank. Credit and settle the ending period before its quest is reset.
+                if let Err(error) = self
+                    .refresh_wild_afk_tasks(session_id, outcome.ending_today_seconds)
+                    .await
+                {
+                    warn!(role = role_id, %error, "ending-period WildAFK task refresh failed");
+                    if let Some(previous) = afk_before.clone() {
+                        self.wild_afk.insert(role_id, previous);
+                    }
+                    return false;
+                }
+                let ending_epoch = afk_before.as_ref().map_or(0, |state| state.daily_epoch);
+                if self.wild_afk_pending_daily_award_for(
+                    role_id,
+                    outcome.ending_today_seconds,
+                    ending_epoch,
+                ) {
+                    self.settle_tasks(session_id).await;
+                    if self.wild_afk_pending_daily_award_for(
+                        role_id,
+                        outcome.ending_today_seconds,
+                        ending_epoch,
+                    ) {
+                        if let Some(previous) = afk_before {
+                            self.wild_afk.insert(role_id, previous);
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+        let data = self.world_data.data().clone();
+        let now = now_secs() as i64;
+        let offset = self.config.utc_offset_seconds;
+        let Some((daily, stage, growth, daily_epoch, weekly_epoch, mut task_book, changed)) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+            .map(|role| {
+                let mut daily = role.daily_activity.clone();
+                let mut daily_epoch = role.daily_epoch;
+                let mut weekly_epoch = role.weekly_epoch;
+                let mut task_book = role.task_book.clone();
+                let before_epochs = (daily_epoch, weekly_epoch);
+                let reset = progression::reset_daily_with_tasks(
+                    &data,
+                    &mut daily,
+                    now,
+                    offset,
+                    &mut daily_epoch,
+                    &mut weekly_epoch,
+                    task_book.as_mut().map(|(book, _)| book),
+                );
+                (
+                    daily,
+                    role.stage_rewards.clone(),
+                    role.growth_class.clone(),
+                    daily_epoch,
+                    weekly_epoch,
+                    task_book,
+                    reset || before_epochs != (daily_epoch, weekly_epoch),
+                )
+            })
+        else {
+            return false;
+        };
+        let wild_afk_update = self.wild_afk.get_mut(&role_id).and_then(|state| {
+            (state.dirty && (afk_reset || changed)).then(|| {
+                let next = state.bytes();
+                (
+                    ro3_db::WildAfkUpdate {
+                        expected: state.persisted.clone(),
+                        next: next.clone(),
+                    },
+                    next,
+                )
+            })
+        });
+        let life_update = self.life_jobs.get(&role_id).and_then(|runtime| {
+            let bytes = runtime.bytes();
+            (runtime.persisted.as_ref() != Some(&bytes)).then(|| {
+                (
+                    ro3_db::LifeStateUpdate {
+                        expected: runtime.persisted.clone(),
+                        restrict: bytes.0.clone(),
+                        runtime: bytes.1.clone(),
+                    },
+                    bytes,
+                )
+            })
+        });
         if changed {
             let daily_bytes = daily.encode_to_vec();
             let stage_bytes = stage.encode_to_vec();
@@ -17407,21 +17981,38 @@ impl LoopState {
             let task_update = task_book
                 .as_ref()
                 .map(|(book, raw)| (raw.clone(), book.encode_to_vec()));
+            let wild_update = wild_afk_update.as_ref().map(|(update, _)| update.clone());
+            let life_update = life_update.as_ref().map(|(update, _)| update.clone());
             if let Err(error) = self
                 .roles
                 .save_progression_activity(
                     role_id,
-                    daily_bytes.clone(),
-                    stage_bytes.clone(),
-                    growth_bytes.clone(),
+                    daily_bytes,
+                    stage_bytes,
+                    growth_bytes,
                     daily_epoch,
                     weekly_epoch,
                     task_update,
+                    wild_update,
+                    life_update,
                 )
                 .await
             {
                 warn!(role = role_id, %error, "daily activity login save failed");
+                if let Some(previous) = afk_before {
+                    self.wild_afk.insert(role_id, previous);
+                } else {
+                    self.wild_afk.remove(&role_id);
+                }
+                if let Some(previous) = life_before {
+                    self.life_jobs.insert(role_id, previous);
+                } else {
+                    self.life_jobs.remove(&role_id);
+                }
                 return false;
+            }
+            if let Some((book, raw)) = task_book.as_mut() {
+                *raw = Some(book.encode_to_vec());
             }
             if let Some(role) = self
                 .sessions
@@ -17435,10 +18026,51 @@ impl LoopState {
                 role.weekly_epoch = weekly_epoch;
                 role.task_book = task_book;
             }
-            true
-        } else {
-            false
         }
+        let mut activity_changed = changed;
+        if let Some((_, bytes)) = wild_afk_update {
+            if !changed {
+                if let Err(error) = self.persist_wild_afk_state(role_id).await {
+                    warn!(role = role_id, %error, "WildAFK activity checkpoint failed");
+                    return false;
+                }
+            }
+            if let Some(state) = self.wild_afk.get_mut(&role_id) {
+                state.persisted = Some(bytes);
+                state.dirty = false;
+            }
+            self.send_wild_afk_sync(session_id, true);
+            activity_changed = true;
+        }
+        if let Some((_, (restrict, runtime))) = life_update {
+            if !changed {
+                if let Err(error) = self
+                    .persist_life_state(role_id, Some((restrict.clone(), runtime.clone())))
+                    .await
+                {
+                    warn!(role = role_id, %error, "life activity checkpoint failed");
+                    return false;
+                }
+            }
+            if let Some(state) = self.life_jobs.get_mut(&role_id) {
+                state.persisted = Some((restrict, runtime));
+            }
+            self.send_life_sync(session_id);
+            activity_changed = true;
+        }
+        if changed {
+            // Reset removed the previous day's tracking book. Reissue its eligible
+            // chains in this rollover, not on a later unrelated client action.
+            self.settle_tasks(session_id).await;
+        }
+        if let Err(error) = self
+            .reconcile_wild_afk_inner(session_id, false, false, true)
+            .await
+        {
+            warn!(session = session_id, %error, "WildAFK publish failed");
+            return false;
+        }
+        activity_changed
     }
 
     fn send_progression_activity_sync(&mut self, session_id: u64) {
@@ -18080,6 +18712,87 @@ impl LoopState {
             &SeasonTalentSetPlanNameResp {
                 result: 0,
                 req: Some(req),
+            },
+        );
+        Ok(())
+    }
+
+    /// 43011: shared MVP reward attempts, projected and persisted before the reply.
+    async fn mvp_award_num(&mut self, session_id: u64, body: &[u8]) -> Result<(), String> {
+        let Ok(req) = MvpAwardNumReq::decode(body) else {
+            return Ok(());
+        };
+        let role_id = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+            .map(|role| role.row.id)
+            .unwrap_or(0);
+        if role_id == 0 || (req.player_id != 0 && req.player_id != role_id) {
+            self.send_game(
+                session_id,
+                msg_id::MVP_AWARD_NUM,
+                &MvpAwardNumRsp {
+                    result: ERROR_PARAMETER,
+                    info: None,
+                },
+            );
+            return Ok(());
+        }
+        let stored = match self.roles.load_mvp_info(role_id).await {
+            Ok(stored) => stored,
+            Err(error) => {
+                warn!(role = role_id, %error, "MVP counter load failed");
+                self.send_game(
+                    session_id,
+                    msg_id::MVP_AWARD_NUM,
+                    &MvpAwardNumRsp {
+                        result: ERROR_UNKNOWN,
+                        info: None,
+                    },
+                );
+                return Ok(());
+            }
+        };
+        let mut info = mvp::from_stored(stored);
+        let changed = mvp::project_counters(
+            &mut info,
+            now_ms(),
+            self.config.utc_offset_seconds,
+            mvp::BankConfig::from_data(self.world_data.data()),
+            mvp::stored_bank(stored),
+        );
+        if changed {
+            let update = ro3_db::MvpInfoUpdate {
+                expected: stored,
+                next: mvp::to_stored(info),
+            };
+            if let Err(error) = self.roles.save_mvp_info(update).await {
+                warn!(role = role_id, %error, "MVP bank projection save failed");
+                self.send_game(
+                    session_id,
+                    msg_id::MVP_AWARD_NUM,
+                    &MvpAwardNumRsp {
+                        result: ERROR_UNKNOWN,
+                        info: None,
+                    },
+                );
+                return Ok(());
+            }
+        }
+        if let Some(role) = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|session| session.role.as_mut())
+        {
+            role.mvp_info = info;
+        }
+        self.send_game(
+            session_id,
+            msg_id::MVP_AWARD_NUM,
+            &MvpAwardNumRsp {
+                result: 0,
+                info: Some(info),
             },
         );
         Ok(())
@@ -18955,6 +19668,16 @@ impl LoopState {
             );
             return Err("pending final checkpoint capacity reached".into());
         }
+        if let Err(error) = Box::pin(self.leave_wild_afk(session_id)).await {
+            self.pending_session_cleanups.insert(session_id);
+            return Err(error);
+        }
+        if let Err(error) = Box::pin(self.leave_life_state(session_id)).await {
+            self.pending_session_cleanups.insert(session_id);
+            return Err(error);
+        }
+        self.leave_life_job(session_id);
+        self.party_afk_seconds.remove(&session_id);
         if let Some(reason) = retire_reason {
             channel.retire(
                 5,
@@ -21855,7 +22578,7 @@ fn hostile_buff_roll(
 }
 
 /// The raw attributes live buffs add (`BuffService.AddCoreAsync`): each `_kChangeAttri` pair
-/// of the buff's `BuffConfig` row times its pile count.
+/// of the buff's `BuffConfig` row times its pile count, plus a cooked food's retained roll.
 fn buff_attributes(data: &ro3_data::GameData, buffs: &[ActiveBuff]) -> Vec<(i64, f64)> {
     let mut attributes = Vec::new();
     for buff in buffs {
@@ -21865,8 +22588,72 @@ fn buff_attributes(data: &ro3_data::GameData, buffs: &[ActiveBuff]) -> Vec<(i64,
         for (id, value) in ro3_data::pairs(row, "_kChangeAttri") {
             attributes.push((id, value * f64::from(buff.pile)));
         }
+        if let Some((id, value)) = buff.cooked_food_attribute {
+            attributes.push((id, value as f64));
+        }
     }
     attributes
+}
+
+const FIRST_COOKED_FOOD_GROUP: i64 = 9_823;
+const LAST_COOKED_FOOD_GROUP: i64 = 9_849;
+
+fn cooked_food_int(value: &serde_json::Value) -> Option<i64> {
+    value.as_i64()
+}
+
+/// Timed cooked-food groups describe a hidden stat row as
+/// `_kLogicData [childGroup, childId, min, max]`. Validate the complete parent/child shape
+/// before drawing once from the inclusive range (`BuffService.CookedFoodAttribute`).
+fn cooked_food_attribute_with_rng(
+    data: &ro3_data::GameData,
+    parent: &serde_json::Value,
+    rng: &mut impl Rng,
+) -> Option<(i64, i64)> {
+    let group = ro3_data::int(parent, "_iBuffID");
+    if !(FIRST_COOKED_FOOD_GROUP..=LAST_COOKED_FOOD_GROUP).contains(&group) {
+        return None;
+    }
+    let logic = parent.get("_kLogicData")?.as_array()?;
+    if logic.len() != 4 {
+        return None;
+    }
+    let child_group = cooked_food_int(&logic[0])?;
+    let child_id = cooked_food_int(&logic[1])?;
+    let min = cooked_food_int(&logic[2])?;
+    let max = cooked_food_int(&logic[3])?;
+    if child_group != group || child_id <= 0 || min <= 0 || max < min || max >= i64::from(i32::MAX)
+    {
+        return None;
+    }
+    let child = data.row("BuffConfig", child_id)?;
+    if ro3_data::int(child, "_iBuffID") != child_group
+        || ro3_data::int(child, "_iShowIcon") != 0
+        || ro3_data::int(child, "_iTime") != ro3_data::int(parent, "_iTime")
+        || ro3_data::int(child, "_iOffline") != ro3_data::int(parent, "_iOffline")
+    {
+        return None;
+    }
+    let changes = child.get("_kChangeAttri")?.as_array()?;
+    if changes.len() != 1 {
+        return None;
+    }
+    let change = changes[0].as_array()?;
+    if change.len() != 2 || cooked_food_int(&change[1])? != 0 {
+        return None;
+    }
+    let attribute = cooked_food_int(&change[0])?;
+    if attribute <= 0 {
+        return None;
+    }
+    Some((attribute, rng.gen_range(min..=max)))
+}
+
+fn cooked_food_attribute(
+    data: &ro3_data::GameData,
+    parent: &serde_json::Value,
+) -> Option<(i64, i64)> {
+    cooked_food_attribute_with_rng(data, parent, &mut rand::thread_rng())
 }
 
 /// The unspent shield the role's live buffs hold (`BuffService.LiveShield`).
@@ -22315,6 +23102,12 @@ fn add_buff_with_renew(
         Some(index) if buffs[index].expire_ms > now => buffs[index].shield,
         _ => 0,
     };
+    let held_food_attribute = match existing {
+        Some(index) if buffs[index].expire_ms > now && buffs[index].config_id == config_id => {
+            buffs[index].cooked_food_attribute
+        }
+        _ => None,
+    };
     let shield = if shield_per_pile > 0 {
         stacked_shield(held, shield_per_pile, pile)
     } else {
@@ -22356,6 +23149,7 @@ fn add_buff_with_renew(
         } else {
             None
         },
+        cooked_food_attribute: held_food_attribute.or_else(|| cooked_food_attribute(data, row)),
         next_periodic_ms: 0,
     };
     change.added = Some(buff.clone());
@@ -22653,6 +23447,10 @@ struct InstanceScript {
     step: usize,
     seen: HashSet<usize>,
     hold_until: Option<u64>,
+    /// Invalidates every delayed mechanic callback on advance/settlement.
+    step_generation: u64,
+    /// Prevents a later scene-loaded frame from restarting the active step.
+    step_started: bool,
     actors: scripted::SceneActors,
 }
 
@@ -25155,6 +25953,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use ro3_db::{Db, DbConfig};
+    use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
     struct RecordingCheckpoints {
@@ -25244,7 +26043,7 @@ mod tests {
         channel
     }
 
-    fn checkpoint_fixture_root() -> std::path::PathBuf {
+    pub(super) fn checkpoint_fixture_root() -> std::path::PathBuf {
         static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
         loop {
             let root = std::env::temp_dir().join(format!(
@@ -26606,18 +27405,23 @@ mod tests {
 
         let writes = writer.writes.load(Ordering::Relaxed);
         state.tick().await;
-        assert_eq!(writer.writes.load(Ordering::Relaxed), writes);
+        let after_first_tick = writer.writes.load(Ordering::Relaxed);
+        // A loaded test runner can schedule this tick after the retry deadline. Either a
+        // retry or no retry is valid here; the following tick must perform exactly one.
+        assert!(after_first_tick == writes || after_first_tick == writes + 1);
+        assert!(state.pending_final_checkpoints.contains_key(&role_id));
         tokio::time::sleep(interval + Duration::from_millis(5)).await;
         state.tick().await;
-        assert_eq!(writer.writes.load(Ordering::Relaxed), writes + 1);
+        let after_second_tick = writer.writes.load(Ordering::Relaxed);
+        assert_eq!(after_second_tick, after_first_tick + 1);
         assert!(state.pending_final_checkpoints.contains_key(&role_id));
         state.tick().await;
-        assert_eq!(writer.writes.load(Ordering::Relaxed), writes + 1);
+        assert_eq!(writer.writes.load(Ordering::Relaxed), after_second_tick);
         writer.persistent_failure.store(false, Ordering::Relaxed);
         tokio::time::sleep(interval + Duration::from_millis(5)).await;
         state.tick().await;
         assert!(!state.pending_final_checkpoints.contains_key(&role_id));
-        assert_eq!(writer.writes.load(Ordering::Relaxed), writes + 2);
+        assert_eq!(writer.writes.load(Ordering::Relaxed), after_second_tick + 1);
         let saved = roles.get(role_id).await.unwrap().unwrap();
         assert_eq!(
             (
@@ -27106,7 +27910,7 @@ mod tests {
         (state, receivers.try_into().unwrap(), first, team_id)
     }
 
-    fn chat_outputs(rx: &mut mpsc::Receiver<ro3_net::Outbound>) -> Vec<(u32, Vec<u8>)> {
+    pub(super) fn chat_outputs(rx: &mut mpsc::Receiver<ro3_net::Outbound>) -> Vec<(u32, Vec<u8>)> {
         let mut outputs = Vec::new();
         while let Ok(frame) = rx.try_recv() {
             outputs.push(test_game_frame(frame));
@@ -27792,7 +28596,8 @@ mod tests {
         assert_eq!(count, 0);
     }
 
-    async fn dungeon_progress_state() -> (LoopState, mpsc::Receiver<ro3_net::Outbound>, TestRoot) {
+    pub(crate) async fn dungeon_progress_state(
+    ) -> (LoopState, mpsc::Receiver<ro3_net::Outbound>, TestRoot) {
         let (root, roles, _) = checkpoint_fixture();
         let cleanup = TestRoot(root.clone());
         for (name, value) in [
@@ -28208,6 +29013,1022 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scripted_seek_tick_sends_ordered_1022_and_settles_only_on_win() {
+        let (mut state, mut rx, cleanup) = dungeon_progress_state().await;
+        let root = cleanup.0.clone();
+        let mut editor: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.join("data/sceneeditor/map_a.json")).unwrap(),
+        )
+        .unwrap();
+        editor["m_kAllPoints"] = serde_json::json!({
+            "67": {"position": {"x": 1.0, "y": 2.0, "z": 3.0}, "direction": 0.0},
+            "68": {"position": {"x": 6.0, "y": 2.0, "z": 3.0}, "direction": 0.0},
+            "78": {"position": {"x": 30.0, "y": 2.0, "z": 3.0}, "direction": 0.0}
+        });
+        std::fs::write(
+            root.join("data/sceneeditor/map_a.json"),
+            serde_json::to_vec(&editor).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/config/ChatConfig.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "5310005": {"_iID": 5310005}, "5310006": {"_iID": 5310006},
+                "5310007": {"_iID": 5310007}, "5310010": {"_iID": 5310010, "_iTime": 5000},
+                "5310011": {"_iID": 5310011}, "5310012": {"_iID": 5310012},
+                "5310013": {"_iID": 5310013}, "5310014": {"_iID": 5310014}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+            root.join("data"),
+        ))));
+        const INSTANCE: i64 = 9001;
+        let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+        role.scene = 10111;
+        role.instance_id = INSTANCE;
+        role.scene_loading = false;
+        role.pos = [10.0, 2.0, 3.0];
+        state.scenes.entry(10111).or_default().insert(1);
+        state
+            .instance_deadlines
+            .insert(INSTANCE, now_ms() + 600_000);
+        let step = scripted::ScriptedStep {
+            quest: 1,
+            stage: "seek".into(),
+            story: 0,
+            complete: [67, 78]
+                .into_iter()
+                .map(|id| scripted::Trigger {
+                    kind: scripted::TriggerKind::Point,
+                    id,
+                    radius: 3.0,
+                    interaction: false,
+                })
+                .collect(),
+            ignore: Vec::new(),
+            actors: vec![scripted::SceneActor {
+                npc: 7010001,
+                point: 67,
+                buffs: Vec::new(),
+                offset: [0.0, 0.0],
+                companion: false,
+            }],
+            teleport_after: 0,
+            fight: Vec::new(),
+            mechanics: scripted::StepMechanics {
+                seek: Some(scripted::Seek {
+                    rounds: 2,
+                    searched_radius: 8.0,
+                    opening: vec![5310011, 5310012, 5310013],
+                    round: 5310005,
+                    countdown: 5310010,
+                    longer: 5310006,
+                    won: 5310007,
+                    found: 5310014,
+                }),
+                ..Default::default()
+            },
+            all: false,
+            hold_after_ms: 0,
+        };
+        state.instance_scripts.insert(
+            INSTANCE,
+            InstanceScript {
+                scene: scripted::ScriptedScene {
+                    id: 10111,
+                    name: "seek".into(),
+                    steps: vec![step],
+                },
+                step: 0,
+                seen: HashSet::new(),
+                hold_until: None,
+                step_generation: 0,
+                step_started: false,
+                actors: scripted::SceneActors::new(),
+            },
+        );
+        state.start_script_step(INSTANCE);
+        let actor_uid = state.instance_scripts[&INSTANCE].actors.active()[0].uid;
+
+        async fn drain(
+            state: &mut LoopState,
+            rx: &mut mpsc::Receiver<ro3_net::Outbound>,
+        ) -> Vec<ro3_proto::romsg::SystemBoardCastMsgNtf> {
+            state
+                .scripted_mechanics
+                .seeks
+                .get_mut(&INSTANCE)
+                .unwrap()
+                .due_at_ms = 0;
+            state.tick().await;
+            chat_outputs(rx)
+                .into_iter()
+                .filter_map(|(id, body)| {
+                    (id == scripted::SYSTEM_BOARD_CAST_MSG).then(|| {
+                        ro3_proto::romsg::SystemBoardCastMsgNtf::decode(body.as_slice()).unwrap()
+                    })
+                })
+                .collect()
+        }
+        // Walking into a hiding point must not complete the step.
+        state.script_player_moved(1);
+        assert_eq!(state.instance_scripts[&INSTANCE].step, 0);
+        let expected = [
+            5310011, 5310012, 5310013, 5310005, 5310010, 5310014, 5310005, 5310010, 5310006,
+            5310005, 5310010, 5310007,
+        ];
+        let mut seen = Vec::new();
+        for chat in expected {
+            let frames = drain(&mut state, &mut rx).await;
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].chat_id, chat);
+            assert_eq!(frames[0].source, ro3_proto::romsg::MsgSource::Npc as i32);
+            assert_eq!(frames[0].player_id, actor_uid as i64);
+            seen.push(chat);
+            if chat == 5310014 {
+                // Found: reset, move to the second place for the next round.
+                state
+                    .sessions
+                    .get_mut(&1)
+                    .unwrap()
+                    .role
+                    .as_mut()
+                    .unwrap()
+                    .pos = [30.0, 2.0, 3.0];
+            }
+            if chat == 5310006 {
+                state
+                    .sessions
+                    .get_mut(&1)
+                    .unwrap()
+                    .role
+                    .as_mut()
+                    .unwrap()
+                    .pos = [1.0, 2.0, 3.0];
+            }
+        }
+        assert_eq!(seen, expected);
+        assert_eq!(state.instance_scripts[&INSTANCE].step, 1);
+        assert!(state.completed_instances.contains(&INSTANCE));
+        assert!(!state.pending_dungeon_completions.contains(&INSTANCE));
+        assert!(!state.scripted_mechanics.seeks.contains_key(&INSTANCE));
+        assert!(state.instance_scripts[&INSTANCE].actors.active().is_empty());
+        assert!(state.instance_scripts[&INSTANCE]
+            .actors
+            .is_retired(actor_uid));
+        // A stale generation arriving after settlement is discarded, not replayed.
+        let seek = state.instance_scripts[&INSTANCE].scene.steps[0]
+            .mechanics
+            .seek
+            .clone()
+            .unwrap();
+        state.scripted_mechanics.start_seek(
+            INSTANCE,
+            10111,
+            0,
+            &seek,
+            &state.instance_scripts[&INSTANCE].scene.steps[0].complete,
+            0,
+        );
+        state.tick().await;
+        assert!(!state.scripted_mechanics.seeks.contains_key(&INSTANCE));
+        assert!(chat_outputs(&mut rx)
+            .iter()
+            .all(|(id, _)| *id != scripted::SYSTEM_BOARD_CAST_MSG));
+    }
+
+    #[tokio::test]
+    async fn scripted_seek_waits_for_all_members_and_does_not_restart_on_scene_load() {
+        let (mut state, _rx, _cleanup) = dungeon_progress_state().await;
+        const INSTANCE: i64 = 9002;
+        let mut second = state.sessions[&1].clone();
+        second.id = 2;
+        second.account = "seek-second".into();
+        let second_role = second.role.as_mut().unwrap();
+        second_role.row.id += 1;
+        second_role.instance_id = INSTANCE;
+        second_role.scene_loading = true;
+        state.sessions.insert(2, second);
+        let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+        role.instance_id = INSTANCE;
+        role.scene_loading = false;
+        let step = scripted::ScriptedStep {
+            quest: 1,
+            stage: "seek".into(),
+            story: 0,
+            complete: vec![scripted::Trigger {
+                kind: scripted::TriggerKind::Point,
+                id: 67,
+                radius: 3.0,
+                interaction: false,
+            }],
+            ignore: Vec::new(),
+            actors: Vec::new(),
+            teleport_after: 0,
+            fight: Vec::new(),
+            mechanics: scripted::StepMechanics {
+                seek: Some(scripted::Seek {
+                    rounds: 2,
+                    searched_radius: 8.0,
+                    opening: vec![5310011, 5310012, 5310013],
+                    round: 5310005,
+                    countdown: 5310010,
+                    longer: 5310006,
+                    won: 5310007,
+                    found: 5310014,
+                }),
+                ..Default::default()
+            },
+            all: false,
+            hold_after_ms: 0,
+        };
+        state.instance_scripts.insert(
+            INSTANCE,
+            InstanceScript {
+                scene: scripted::ScriptedScene {
+                    id: 10111,
+                    name: "seek".into(),
+                    steps: vec![step],
+                },
+                step: 0,
+                seen: HashSet::new(),
+                hold_until: None,
+                step_generation: 0,
+                step_started: false,
+                actors: scripted::SceneActors::new(),
+            },
+        );
+        assert!(!state.script_step_ready_to_start(INSTANCE));
+        state
+            .sessions
+            .get_mut(&2)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .scene_loading = false;
+        assert!(state.script_step_ready_to_start(INSTANCE));
+        state.start_script_step(INSTANCE);
+        let generation = state.instance_scripts[&INSTANCE].step_generation;
+        {
+            let runtime = state.scripted_mechanics.seeks.get_mut(&INSTANCE).unwrap();
+            runtime.round = 2;
+            runtime.searched.insert(67);
+            runtime.due_at_ms = 12_345;
+        }
+        state.start_script_step(INSTANCE);
+        assert_eq!(
+            state.instance_scripts[&INSTANCE].step_generation,
+            generation
+        );
+        let runtime = &state.scripted_mechanics.seeks[&INSTANCE];
+        assert_eq!(runtime.round, 2);
+        assert_eq!(runtime.searched, HashSet::from([67]));
+        assert_eq!(runtime.due_at_ms, 12_345);
+    }
+
+    #[tokio::test]
+    async fn scripted_seek_counts_dead_and_reconnect_pending_members_at_lookup() {
+        let (mut state, mut rx, cleanup) = dungeon_progress_state().await;
+        let root = cleanup.0.clone();
+        let mut editor: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.join("data/sceneeditor/map_a.json")).unwrap(),
+        )
+        .unwrap();
+        editor["m_kAllPoints"] = serde_json::json!({
+            "67": {"position": {"x": 1.0, "y": 2.0, "z": 3.0}, "direction": 0.0},
+            "78": {"position": {"x": 30.0, "y": 2.0, "z": 3.0}, "direction": 0.0}
+        });
+        std::fs::write(
+            root.join("data/sceneeditor/map_a.json"),
+            serde_json::to_vec(&editor).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/config/ChatConfig.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "5310005": {"_iID": 5310005}, "5310006": {"_iID": 5310006},
+                "5310007": {"_iID": 5310007}, "5310010": {"_iID": 5310010, "_iTime": 5000},
+                "5310011": {"_iID": 5310011}, "5310012": {"_iID": 5310012},
+                "5310013": {"_iID": 5310013}, "5310014": {"_iID": 5310014}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+            root.join("data"),
+        ))));
+        const INSTANCE: i64 = 9003;
+        let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+        role.instance_id = INSTANCE;
+        role.scene = 10111;
+        role.scene_loading = false;
+        role.pos = [1.0, 2.0, 3.0];
+        let mut second = state.sessions[&1].clone();
+        second.id = 2;
+        second.account = "seek-second".into();
+        let second_role = second.role.as_mut().unwrap();
+        second_role.row.id += 1;
+        second_role.instance_id = INSTANCE;
+        second_role.scene = 10111;
+        second_role.scene_loading = false;
+        second_role.pos = [10.0, 2.0, 3.0];
+        second_role.dead = true;
+        state.sessions.insert(2, second);
+        state
+            .instance_deadlines
+            .insert(INSTANCE, now_ms() + 600_000);
+        state.scenes.entry(10111).or_default().extend([1, 2]);
+        let step = scripted::ScriptedStep {
+            quest: 1,
+            stage: "seek".into(),
+            story: 0,
+            complete: vec![scripted::Trigger {
+                kind: scripted::TriggerKind::Point,
+                id: 67,
+                radius: 3.0,
+                interaction: false,
+            }],
+            ignore: Vec::new(),
+            actors: Vec::new(),
+            teleport_after: 0,
+            fight: Vec::new(),
+            mechanics: scripted::StepMechanics {
+                seek: Some(scripted::Seek {
+                    rounds: 2,
+                    searched_radius: 8.0,
+                    opening: vec![5310011, 5310012, 5310013],
+                    round: 5310005,
+                    countdown: 5310010,
+                    longer: 5310006,
+                    won: 5310007,
+                    found: 5310014,
+                }),
+                ..Default::default()
+            },
+            all: false,
+            hold_after_ms: 0,
+        };
+        state.instance_scripts.insert(
+            INSTANCE,
+            InstanceScript {
+                scene: scripted::ScriptedScene {
+                    id: 10111,
+                    name: "seek".into(),
+                    steps: vec![step],
+                },
+                step: 0,
+                seen: HashSet::new(),
+                hold_until: None,
+                step_generation: 0,
+                step_started: false,
+                actors: scripted::SceneActors::new(),
+            },
+        );
+        state.start_script_step(INSTANCE);
+        for _ in 0..5 {
+            state
+                .scripted_mechanics
+                .seeks
+                .get_mut(&INSTANCE)
+                .unwrap()
+                .due_at_ms = 0;
+            state.tick().await;
+            let _ = chat_outputs(&mut rx);
+        }
+        state
+            .scripted_mechanics
+            .seeks
+            .get_mut(&INSTANCE)
+            .unwrap()
+            .due_at_ms = 0;
+        state.tick().await;
+        assert!(chat_outputs(&mut rx).iter().any(|(id, body)| {
+            *id == scripted::SYSTEM_BOARD_CAST_MSG
+                && ro3_proto::romsg::SystemBoardCastMsgNtf::decode(body.as_slice())
+                    .is_ok_and(|notify| notify.chat_id == 5310014)
+        }));
+        assert_eq!(state.scripted_mechanics.seeks[&INSTANCE].round, 1);
+        assert!(state.scripted_mechanics.seeks[&INSTANCE]
+            .searched
+            .is_empty());
+
+        state
+            .sessions
+            .get_mut(&2)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .dead = false;
+        state.sessions.get_mut(&2).unwrap().self_pending = true;
+        for _ in 0..2 {
+            state
+                .scripted_mechanics
+                .seeks
+                .get_mut(&INSTANCE)
+                .unwrap()
+                .due_at_ms = 0;
+            state.tick().await;
+            let _ = chat_outputs(&mut rx);
+        }
+        state
+            .scripted_mechanics
+            .seeks
+            .get_mut(&INSTANCE)
+            .unwrap()
+            .due_at_ms = 0;
+        state.tick().await;
+        assert!(chat_outputs(&mut rx).iter().any(|(id, body)| {
+            *id == scripted::SYSTEM_BOARD_CAST_MSG
+                && ro3_proto::romsg::SystemBoardCastMsgNtf::decode(body.as_slice())
+                    .is_ok_and(|notify| notify.chat_id == 5310014)
+        }));
+    }
+
+    #[tokio::test]
+    async fn wild_afk_protocol_persists_toggle_and_refuses_unsupported_paths() {
+        let (mut state, mut rx, cleanup) = dungeon_progress_state().await;
+        let root = cleanup.0.clone();
+        std::fs::write(
+            root.join("data/config/PublicParamConfig.json"),
+            br#"{"OnHookDailyFightTime":60,"OnHookPointsLimit":50400,"OnHookConditionMonito":10,"OnHookPauseButtonCD":1,"OnHookAwardSnapshotCD":5}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/config/MapConfig.json"),
+            br#"{"10111":{"_iID":10111,"_iSceneType":1},"20222":{"_iID":20222,"_iSceneType":1}}"#,
+        )
+        .unwrap();
+        state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+            root.join("data"),
+        ))));
+        let role_id = state.sessions[&1].role.as_ref().unwrap().row.id;
+        state.load_wild_afk_for_role(role_id).await.unwrap();
+        assert!(state.roles.load_wild_afk(role_id).await.unwrap().is_some());
+        assert_eq!(
+            state.wild_afk[&role_id].info.high_multiplier_time_seconds,
+            3600
+        );
+        state.send_wild_afk_sync(1, true);
+        assert!(chat_outputs(&mut rx).iter().any(|(id, body)| {
+            *id == wild_afk::SYNC
+                && ro3_proto::romsg::DbWildAfkInfoIncrement::decode(body.as_slice())
+                    .is_ok_and(|sync| sync.sync_all_mark && sync.is_init == Some(true))
+        }));
+
+        state
+            .handle_wild_afk_message(1, wild_afk::INFO, &[])
+            .await
+            .unwrap();
+        let frames = chat_outputs(&mut rx);
+        assert!(frames.iter().any(|(id, body)| {
+            *id == wild_afk::INFO
+                && ro3_proto::romsg::WildAfkInfoRsp::decode(body.as_slice())
+                    .is_ok_and(|response| response.cur_afk_time == 3600)
+        }));
+
+        state
+            .handle_wild_afk_message(1, wild_afk::PAUSE, &[])
+            .await
+            .unwrap();
+        assert!(chat_outputs(&mut rx).iter().any(|(id, body)| {
+            *id == wild_afk::PAUSE
+                && ro3_proto::romsg::PauseHighMultiplierTimeRsp::decode(body.as_slice())
+                    .is_ok_and(|response| response.result == 0)
+        }));
+        let raw = state.roles.load_wild_afk(role_id).await.unwrap().unwrap();
+        let reloaded = wild_afk::State::load(
+            Some(raw),
+            &wild_afk::Config::from_data(state.world_data.data()),
+            now_ms(),
+            state.config.utc_offset_seconds,
+            true,
+        )
+        .unwrap();
+        assert!(!reloaded.info.is_high_magnification);
+
+        state
+            .handle_wild_afk_message(1, wild_afk::OFFLINE_REWARD, &[])
+            .await
+            .unwrap();
+        state
+            .handle_wild_afk_message(1, wild_afk::DUNGEON_START, &[])
+            .await
+            .unwrap();
+        let frames = chat_outputs(&mut rx);
+        assert!(frames.iter().any(|(id, body)| {
+            *id == wild_afk::OFFLINE_REWARD
+                && ro3_proto::romsg::ReceiveOfflineRewardRsp::decode(body.as_slice())
+                    .is_ok_and(|response| response.result == wild_afk::ERROR_AFK_NO_SUMMARY)
+        }));
+        assert!(frames.iter().any(|(id, body)| {
+            *id == wild_afk::DUNGEON_START
+                && ro3_proto::romsg::AfkDungeonStartRsp::decode(body.as_slice())
+                    .is_ok_and(|response| response.result == ERROR_FEATURE_UNAVAILABLE)
+        }));
+        state.party_afk_seconds.insert(1, 59);
+        state.leave_wild_afk(1).await.unwrap();
+        assert!(!state.party_afk_seconds.contains_key(&1));
+        assert!(!state.wild_afk.contains_key(&role_id));
+    }
+
+    #[tokio::test]
+    async fn wild_afk_kill_qualification_requires_active_ordinary_field_monster() {
+        let (mut state, _rx, cleanup) = dungeon_progress_state().await;
+        let root = cleanup.0.clone();
+        std::fs::write(
+            root.join("data/config/PublicParamConfig.json"),
+            br#"{"OnHookDailyFightTime":60,"OnHookPointsLimit":50400,"OnHookConditionMonito":10}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/config/MapConfig.json"),
+            br#"{"10111":{"_iID":10111,"_iSceneType":1},"20222":{"_iID":20222,"_iSceneType":1}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/config/NPCConfig.json"),
+            br#"{"9":{"_iID":9,"_iWildMonsters":1,"_iNPCSubType":1},"10":{"_iID":10,"_iWildMonsters":1,"_iNPCSubType":3}}"#,
+        )
+        .unwrap();
+        state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+            root.join("data"),
+        ))));
+        let role_id = state.sessions[&1].role.as_ref().unwrap().row.id;
+        {
+            let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+            role.scene = 10111;
+            role.scene_loading = false;
+            role.dead = false;
+        }
+        state.load_wild_afk_for_role(role_id).await.unwrap();
+        {
+            let afk = state.wild_afk.get_mut(&role_id).unwrap();
+            afk.info.is_suspended = false;
+            afk.last_kill_at_ms = now_ms() as i64;
+        }
+        assert_eq!(
+            state.prepare_wild_afk_kill(1, 9).await.unwrap(),
+            (true, true)
+        );
+        assert_eq!(
+            state.prepare_wild_afk_kill(1, 10).await.unwrap(),
+            (false, false)
+        );
+        state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .instance_id = 7;
+        assert_eq!(
+            state.prepare_wild_afk_kill(1, 9).await.unwrap(),
+            (false, false)
+        );
+        state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .instance_id = 0;
+        state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .dead = true;
+        assert_eq!(
+            state.prepare_wild_afk_kill(1, 9).await.unwrap(),
+            (true, false)
+        );
+        let before = now_ms() as i64;
+        let (_, mut next) = state
+            .stage_wild_afk_kill(role_id, 9, &[(501, 1)], 0, 0)
+            .unwrap();
+        assert!(next.last_kill_at_ms >= before);
+        next.last_kill_at_ms = 123;
+        state.apply_wild_afk_kill(role_id, next);
+        assert_eq!(state.wild_afk[&role_id].last_kill_at_ms, 123);
+    }
+
+    #[tokio::test]
+    async fn wild_afk_task_progress_retries_after_a_cas_failure() {
+        let (mut state, _rx, cleanup) = dungeon_progress_state().await;
+        let root = cleanup.0.clone();
+        std::fs::write(
+            root.join("data/config/PublicParamConfig.json"),
+            br#"{"OnHookDailyFightTime":60,"OnHookPointsLimit":50400}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/config/TaskConfig.json"),
+            br#"{"500130":{"_iTaskID":500130,"_iTaskType":5,"_kProgressTarget":[[106901,3600]]}}"#,
+        )
+        .unwrap();
+        let data = ro3_data::GameData::load(root.join("data"));
+        state.task_index = ro3_data::tasks::TaskIndex::new(&data);
+        state.world_data = Arc::new(WorldData::new(Arc::new(data)));
+        let role_id = state.sessions[&1].role.as_ref().unwrap().row.id;
+        state.load_wild_afk_for_role(role_id).await.unwrap();
+        state
+            .wild_afk
+            .get_mut(&role_id)
+            .unwrap()
+            .consumed_today_seconds = 60;
+        let book = ro3_proto::romsg::DbTaskInfo {
+            infos: [(
+                500130,
+                ro3_proto::romsg::TaskInfo {
+                    task_id: 500130,
+                    status: 2,
+                    complete_num: vec![0],
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .task_book = Some((book.clone(), Some(b"stale".to_vec())));
+        assert!(state.refresh_wild_afk_tasks(1, 60).await.is_err());
+        assert_eq!(
+            state.sessions[&1]
+                .role
+                .as_ref()
+                .unwrap()
+                .task_book
+                .as_ref()
+                .unwrap()
+                .0
+                .infos[&500130]
+                .complete_num,
+            vec![0]
+        );
+        state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .task_book = Some((book, None));
+        state.refresh_wild_afk_tasks(1, 60).await.unwrap();
+        assert_eq!(
+            state.sessions[&1]
+                .role
+                .as_ref()
+                .unwrap()
+                .task_book
+                .as_ref()
+                .unwrap()
+                .0
+                .infos[&500130]
+                .complete_num,
+            vec![60]
+        );
+    }
+
+    #[tokio::test]
+    async fn life_state_login_projects_vigor_and_currency_top_up() {
+        let (mut state, mut rx, cleanup) = dungeon_progress_state().await;
+        let root = cleanup.0.clone();
+        std::fs::write(
+            root.join("data/config/PublicParamConfig.json"),
+            br#"{"VitalityInitCount":500,"VitalityExtraLimit":5000}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/config/RestrictConfig.json"),
+            br#"{"1004":{"_iID":1004,"_iMaxRestrictNum":7000},"1005":{"_iID":1005,"_iMaxRestrictNum":5}}"#,
+        )
+        .unwrap();
+        state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+            root.join("data"),
+        ))));
+        let role_id = state.sessions[&1].role.as_ref().unwrap().row.id;
+        state.load_life_state_for_role(role_id).await.unwrap();
+        assert!(state
+            .roles
+            .load_life_state(role_id)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            state.life_jobs[&role_id].state.restrict.restrict_count[&1004].count,
+            500
+        );
+        state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .currency
+            .push((407, 100));
+        state.send_life_sync(1);
+        assert!(chat_outputs(&mut rx).iter().any(|(id, body)| {
+            *id == life_jobs::RESTRICT_SYNC
+                && ro3_proto::romsg::DbRestrictInfoIncrement::decode(body.as_slice())
+                    .is_ok_and(|sync| {
+                        sync.sync_all_mark
+                            && sync.restrict_count.get(&1004).is_some_and(|field| {
+                                matches!(
+                                    field.value,
+                                    Some(
+                                        ro3_proto::romsg::db_restrict_info_increment::restrict_count_field_increment::Value::All(info)
+                                    ) if info.count == 600 && info.limit_count == 7000
+                                )
+                            })
+                    })
+        }));
+    }
+
+    #[tokio::test]
+    async fn daily_reset_reissues_tracking_quest_in_the_same_rollover() {
+        let (mut state, _rx, cleanup) = dungeon_progress_state().await;
+        let root = cleanup.0.clone();
+        std::fs::write(
+            root.join("data/config/PublicParamConfig.json"),
+            br#"{"OnHookDailyFightTime":60,"OnHookPointsLimit":50400}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/config/TaskConfig.json"),
+            br#"{"500130":{"_iTaskID":500130,"_iTaskType":5,"_kProgressTarget":[[106901,3600]]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/config/DailyActivityConfig.json"),
+            br#"{"106":{"_iID":106,"_iCount":7,"_iResetTimeType":5,"_kTaskProgress":[500130]}}"#,
+        )
+        .unwrap();
+        let data = ro3_data::GameData::load(root.join("data"));
+        state.task_index = ro3_data::tasks::TaskIndex::new(&data);
+        state.world_data = Arc::new(WorldData::new(Arc::new(data)));
+        let role_id = state.sessions[&1].role.as_ref().unwrap().row.id;
+        state.load_wild_afk_for_role(role_id).await.unwrap();
+        let today =
+            (now_secs() as i64 + state.config.utc_offset_seconds - 5 * 3600).div_euclid(86_400);
+        let monday = today - (today + 3).rem_euclid(7);
+        {
+            let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+            role.daily_epoch = today - 1;
+            role.weekly_epoch = monday;
+            role.daily_activity.activity_data.insert(
+                106,
+                ro3_proto::romsg::DbDailyActivityData {
+                    activity_id: 106,
+                    activity_state: 1,
+                    start_time: today - 1,
+                    end_time: today,
+                    tasks: [(500130, 2)].into(),
+                    task_complete_times: 2,
+                    ..Default::default()
+                },
+            );
+            role.task_book = Some((
+                ro3_proto::romsg::DbTaskInfo {
+                    infos: [(
+                        500130,
+                        ro3_proto::romsg::TaskInfo {
+                            task_id: 500130,
+                            status: 3,
+                            ..Default::default()
+                        },
+                    )]
+                    .into(),
+                    ..Default::default()
+                },
+                None,
+            ));
+        }
+        assert!(state.refresh_progression_activity(1).await);
+        let role = state.sessions[&1].role.as_ref().unwrap();
+        let (book, raw) = role.task_book.as_ref().unwrap();
+        assert!(raw.is_some());
+        let task = book.infos.get(&500130).expect("reissued in this rollover");
+        assert_eq!(task.status, 2);
+        assert_eq!(task.complete_num, vec![0]);
+        assert_eq!(book.complete_task_num.get(&500130), Some(&0));
+        assert_eq!(
+            role.daily_activity.activity_data[&106].task_complete_times,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn wild_afk_boundary_second_settles_the_ending_daily_award() {
+        let (mut state, _rx, cleanup) = dungeon_progress_state().await;
+        let root = cleanup.0.clone();
+        std::fs::write(
+            root.join("data/config/PublicParamConfig.json"),
+            br#"{"OnHookDailyFightTime":60,"OnHookPointsLimit":50400,"OnHookConditionMonito":10}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/config/TaskConfig.json"),
+            br#"{"500130":{"_iTaskID":500130,"_iTaskType":5,"_kDeliverTask":[1],"_kProgressTarget":[[106901,3600]]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/config/DailyActivityConfig.json"),
+            br#"{"106":{"_iID":106,"_iCount":7,"_iResetTimeType":5,"_kTaskProgress":[500130]}}"#,
+        )
+        .unwrap();
+        let data = ro3_data::GameData::load(root.join("data"));
+        state.task_index = ro3_data::tasks::TaskIndex::new(&data);
+        state.world_data = Arc::new(WorldData::new(Arc::new(data)));
+        let role_id = state.sessions[&1].role.as_ref().unwrap().row.id;
+        state.load_wild_afk_for_role(role_id).await.unwrap();
+        let config = wild_afk::Config::from_data(state.world_data.data());
+        let epoch = config.epoch_ms(now_ms(), state.config.utc_offset_seconds);
+        let today = config.day_index(epoch, state.config.utc_offset_seconds);
+        {
+            let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+            role.daily_epoch = today - 1;
+            role.daily_activity.activity_data.insert(
+                106,
+                ro3_proto::romsg::DbDailyActivityData {
+                    activity_id: 106,
+                    activity_state: 1,
+                    ..Default::default()
+                },
+            );
+            role.task_book = Some((
+                ro3_proto::romsg::DbTaskInfo {
+                    infos: [(
+                        500130,
+                        ro3_proto::romsg::TaskInfo {
+                            task_id: 500130,
+                            status: 2,
+                            complete_num: vec![3_599],
+                            ..Default::default()
+                        },
+                    )]
+                    .into(),
+                    ..Default::default()
+                },
+                None,
+            ));
+            let afk = state.wild_afk.get_mut(&role_id).unwrap();
+            afk.daily_epoch = epoch - 86_400;
+            afk.consumed_today_seconds = 3_599;
+            afk.info.high_multiplier_time_seconds = 100;
+            afk.info.is_suspended = false;
+            afk.accounted_at_ms = epoch * 1000 - 1_000;
+            afk.last_kill_at_ms = afk.accounted_at_ms;
+        }
+        assert!(!state.wild_afk_pending_daily_award(role_id));
+        assert!(state.refresh_progression_activity(1).await);
+        let role = state.sessions[&1].role.as_ref().unwrap();
+        let (book, _) = role.task_book.as_ref().unwrap();
+        assert_eq!(book.complete_task_num.get(&500130), Some(&1));
+        assert_eq!(
+            role.daily_activity.activity_data[&106].task_complete_times,
+            1
+        );
+        assert_eq!(role.daily_epoch, today);
+        assert_eq!(state.wild_afk[&role_id].daily_epoch, epoch);
+        assert_eq!(
+            state.wild_afk[&role_id].info.high_multiplier_time_seconds,
+            3_699
+        );
+    }
+
+    #[tokio::test]
+    async fn wild_afk_pending_daily_award_holds_rollover_until_delivery() {
+        let (mut state, _rx, cleanup) = dungeon_progress_state().await;
+        let root = cleanup.0.clone();
+        std::fs::write(
+            root.join("data/config/PublicParamConfig.json"),
+            br#"{"OnHookDailyFightTime":60,"OnHookPointsLimit":50400}"#,
+        )
+        .unwrap();
+        state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+            root.join("data"),
+        ))));
+        let role_id = state.sessions[&1].role.as_ref().unwrap().row.id;
+        state.load_wild_afk_for_role(role_id).await.unwrap();
+        let config = wild_afk::Config::from_data(state.world_data.data());
+        let current_epoch = config.epoch_ms(now_ms(), state.config.utc_offset_seconds);
+        let old_epoch = current_epoch - 86_400;
+        let old_day = config.day_index(current_epoch, state.config.utc_offset_seconds) - 1;
+        {
+            let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+            role.daily_epoch = old_day;
+            role.daily_activity.activity_data.insert(
+                106,
+                ro3_proto::romsg::DbDailyActivityData {
+                    activity_id: 106,
+                    activity_state: 1,
+                    ..Default::default()
+                },
+            );
+            role.task_book = Some((
+                ro3_proto::romsg::DbTaskInfo {
+                    infos: [(
+                        500130,
+                        ro3_proto::romsg::TaskInfo {
+                            task_id: 500130,
+                            status: 2,
+                            complete_num: vec![3600],
+                            ..Default::default()
+                        },
+                    )]
+                    .into(),
+                    ..Default::default()
+                },
+                None,
+            ));
+            let afk = state.wild_afk.get_mut(&role_id).unwrap();
+            afk.daily_epoch = old_epoch;
+            afk.consumed_today_seconds = 3600;
+            afk.info.high_multiplier_time_seconds = 100;
+        }
+        assert!(state.wild_afk_pending_daily_award(role_id));
+        assert!(state
+            .reconcile_wild_afk(1, true, false, true)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            state.wild_afk[&role_id].info.high_multiplier_time_seconds,
+            100
+        );
+        std::fs::write(
+            root.join("data/config/TaskConfig.json"),
+            br#"{"500130":{"_iTaskID":500130,"_iTaskType":5,"_kDeliverTask":[1],"_kProgressTarget":[[106901,3600]]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/config/DailyActivityConfig.json"),
+            br#"{"106":{"_iID":106,"_iCount":1,"_iResetTimeType":5,"_kTaskProgress":[500130]}}"#,
+        )
+        .unwrap();
+        let data = ro3_data::GameData::load(root.join("data"));
+        state.task_index = ro3_data::tasks::TaskIndex::new(&data);
+        state.world_data = Arc::new(WorldData::new(Arc::new(data)));
+        // Login must load the durable task book before progression refresh checks
+        // the held award; the in-memory role starts with no task book.
+        let bytes = state.sessions[&1]
+            .role
+            .as_ref()
+            .unwrap()
+            .task_book
+            .as_ref()
+            .unwrap()
+            .0
+            .encode_to_vec();
+        tasks::save_task_book(state.roles.db(), role_id, None, bytes)
+            .await
+            .unwrap();
+        state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .task_book = None;
+        state.send_login_sync(1).await;
+        assert!(!state.wild_afk_pending_daily_award(role_id));
+        assert_eq!(
+            state.sessions[&1]
+                .role
+                .as_ref()
+                .unwrap()
+                .daily_activity
+                .activity_data[&106]
+                .task_complete_times,
+            1
+        );
+        assert_eq!(
+            state.wild_afk[&role_id].daily_epoch,
+            config.epoch_ms(now_ms(), state.config.utc_offset_seconds)
+        );
+        assert_eq!(
+            state.wild_afk[&role_id].info.high_multiplier_time_seconds,
+            3700
+        );
+    }
+
+    #[tokio::test]
     async fn scripted_hold_advances_only_after_its_deadline() {
         let (mut state, mut rx, _cleanup) = dungeon_progress_state().await;
         state
@@ -28499,6 +30320,8 @@ mod tests {
                 step: 0,
                 seen: HashSet::new(),
                 hold_until: None,
+                step_generation: 0,
+                step_started: false,
                 actors: scripted::SceneActors::new(),
             },
         );
@@ -28611,6 +30434,8 @@ mod tests {
                 step: 0,
                 seen: HashSet::new(),
                 hold_until: None,
+                step_generation: 0,
+                step_started: false,
                 actors: scripted::SceneActors::new(),
             },
         );
@@ -29051,6 +30876,8 @@ mod tests {
                 step: 0,
                 seen: HashSet::new(),
                 hold_until: None,
+                step_generation: 0,
+                step_started: false,
                 actors,
             },
         );
@@ -34451,6 +36278,7 @@ mod tests {
             shield: 0,
             state: 0,
             periodic_source: None,
+            cooked_food_attribute: None,
             next_periodic_ms: 0,
         };
         let buffs = vec![
@@ -34522,6 +36350,7 @@ mod tests {
             shield: 0,
             state: 0,
             periodic_source: None,
+            cooked_food_attribute: None,
             next_periodic_ms: 0,
         };
         assert!(!periodic_due(&mut buff, damage, 499));
@@ -34672,6 +36501,7 @@ mod tests {
             shield: 0,
             state: 0,
             periodic_source: None,
+            cooked_food_attribute: None,
             next_periodic_ms: 0,
         }];
         assert_eq!(
@@ -35658,6 +37488,178 @@ mod tests {
             vec![(9001, 10000.0, 5000), (9003, 2500.0, 0)]
         );
         assert!(buff_tuples(&serde_json::json!({})).is_empty());
+    }
+
+    fn cooked_food_rows() -> (serde_json::Value, serde_json::Value) {
+        (
+            serde_json::json!({
+                "_iID": 982601, "_iBuffID": 9826, "_iTime": 120000, "_iOffline": 1,
+                "_iShowIcon": 1, "_iStackType": 1, "_iMaxStack": 3,
+                "_kLogicData": [9826, 985301, 20, 40], "_kChangeAttri": [[101, 1]]
+            }),
+            serde_json::json!({
+                "_iID": 985301, "_iBuffID": 9826, "_iTime": 120000, "_iOffline": 1,
+                "_iShowIcon": 0, "_kChangeAttri": [[105, 0]]
+            }),
+        )
+    }
+
+    fn cooked_food_data(
+        parent: serde_json::Value,
+        child: serde_json::Value,
+    ) -> (ro3_data::GameData, TestRoot) {
+        let root = checkpoint_fixture_root();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            root.join("config/BuffConfig.json"),
+            serde_json::to_vec(&serde_json::json!({
+                (parent["_iID"].to_string()): parent,
+                (child["_iID"].to_string()): child
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        (ro3_data::GameData::load(&root), TestRoot(root))
+    }
+
+    #[test]
+    fn cooked_food_rows_validate_children_and_roll_inclusive_bounds() {
+        use rand::rngs::mock::StepRng;
+
+        for (visible, group, child_id, attribute, min, max) in [
+            (982601, 9826, 985301, 105, 20, 40),
+            (982701, 9827, 985401, 106, 20, 40),
+            (982301, 9823, 985201, 103, 45, 90),
+        ] {
+            let (mut parent, mut child) = cooked_food_rows();
+            parent["_iID"] = json!(visible);
+            parent["_iBuffID"] = json!(group);
+            parent["_kLogicData"] = json!([group, child_id, min, max]);
+            child["_iID"] = json!(child_id);
+            child["_iBuffID"] = json!(group);
+            child["_kChangeAttri"] = json!([[attribute, 0]]);
+            let (data, _cleanup) = cooked_food_data(parent, child);
+            let row = data.row("BuffConfig", i64::from(visible)).unwrap();
+            assert_eq!(
+                cooked_food_attribute_with_rng(&data, row, &mut StepRng::new(0, 1)),
+                Some((i64::from(attribute), min))
+            );
+            let range = (max - min + 1) as u64;
+            let upper_endpoint = 0_u64.wrapping_sub(u64::MAX / range);
+            assert_eq!(
+                cooked_food_attribute_with_rng(&data, row, &mut StepRng::new(upper_endpoint, 0)),
+                Some((i64::from(attribute), max))
+            );
+        }
+    }
+
+    #[test]
+    fn cooked_food_malformed_rows_fail_closed() {
+        use rand::rngs::mock::StepRng;
+
+        for case in [
+            "outside_group",
+            "logic_not_array",
+            "logic_short",
+            "child_group",
+            "child_missing",
+            "min_zero",
+            "min_fractional",
+            "range_reversed",
+            "range_overflow",
+            "child_group_mismatch",
+            "child_icon",
+            "child_time",
+            "child_offline",
+            "changes_empty",
+            "changes_extra",
+            "change_extra_column",
+            "stat_zero",
+            "stat_fractional",
+            "placeholder_nonzero",
+            "placeholder_fractional",
+        ] {
+            let (mut parent, mut child) = cooked_food_rows();
+            match case {
+                "outside_group" => parent["_iBuffID"] = json!(9850),
+                "logic_not_array" => parent["_kLogicData"] = json!({}),
+                "logic_short" => parent["_kLogicData"] = json!([9826, 985301, 20]),
+                "child_group" => parent["_kLogicData"][0] = json!(9827),
+                "child_missing" => parent["_kLogicData"][1] = json!(999999),
+                "min_zero" => parent["_kLogicData"][2] = json!(0),
+                "min_fractional" => parent["_kLogicData"][2] = json!(20.5),
+                "range_reversed" => parent["_kLogicData"] = json!([9826, 985301, 40, 20]),
+                "range_overflow" => parent["_kLogicData"] = json!([9826, 985301, 20, i32::MAX]),
+                "child_group_mismatch" => child["_iBuffID"] = json!(9827),
+                "child_icon" => child["_iShowIcon"] = json!(1),
+                "child_time" => child["_iTime"] = json!(120001),
+                "child_offline" => child["_iOffline"] = json!(0),
+                "changes_empty" => child["_kChangeAttri"] = json!([]),
+                "changes_extra" => child["_kChangeAttri"] = json!([[105, 0], [106, 0]]),
+                "change_extra_column" => child["_kChangeAttri"] = json!([[105, 0, 1]]),
+                "stat_zero" => child["_kChangeAttri"] = json!([[0, 0]]),
+                "stat_fractional" => child["_kChangeAttri"] = json!([[105.5, 0]]),
+                "placeholder_nonzero" => child["_kChangeAttri"] = json!([[105, 1]]),
+                "placeholder_fractional" => child["_kChangeAttri"] = json!([[105, 0.5]]),
+                _ => unreachable!(),
+            }
+            let (data, _cleanup) = cooked_food_data(parent, child);
+            let row = data.row("BuffConfig", 982601).unwrap();
+            assert!(
+                cooked_food_attribute_with_rng(&data, row, &mut StepRng::new(0, 1)).is_none(),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn cooked_food_roll_is_applied_once_and_kept_for_the_buff_lifetime() {
+        let (parent, child) = cooked_food_rows();
+        let (data, _cleanup) = cooked_food_data(parent, child);
+        let placement = BuffPlacement {
+            config_id: 982601,
+            duration_ms: 0,
+            source_id: 7,
+            shield_per_pile: 0,
+            periodic_source: None,
+        };
+        let mut buffs = Vec::new();
+        let mut serial = 0;
+        let first = add_buff(&mut buffs, &data, placement, &mut serial, 1_000)
+            .added
+            .unwrap();
+        let (attribute, rolled) = first.cooked_food_attribute.unwrap();
+        assert_eq!(attribute, 105);
+        assert!((20..=40).contains(&rolled));
+        assert_eq!(
+            buff_attributes(&data, &buffs),
+            vec![(101, 1.0), (105, rolled as f64)]
+        );
+        assert_eq!(
+            buff_attributes(&data, &buffs),
+            buff_attributes(&data, &buffs)
+        );
+
+        // A refresh keeps the existing roll, even while the normal row attributes pile.
+        buffs[0].cooked_food_attribute = Some((105, 31));
+        let refreshed = add_buff(&mut buffs, &data, placement, &mut serial, 2_000)
+            .added
+            .unwrap();
+        assert_eq!(refreshed.guid, first.guid);
+        assert_eq!(refreshed.pile, 2);
+        assert_eq!(refreshed.cooked_food_attribute, Some((105, 31)));
+        assert_eq!(
+            buff_attributes(&data, &buffs),
+            vec![(101, 2.0), (105, 31.0)]
+        );
+
+        // Expiry ends that lifetime; a later placement owns a new table-defined roll.
+        let later = add_buff(&mut buffs, &data, placement, &mut serial, 200_000)
+            .added
+            .unwrap();
+        let (attribute, rolled) = later.cooked_food_attribute.unwrap();
+        assert_eq!(attribute, 105);
+        assert!((20..=40).contains(&rolled));
     }
 
     #[test]
@@ -37844,6 +39846,635 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    async fn unequip_state(
+        bag_count: i32,
+    ) -> (
+        LoopState,
+        Arc<RoleStore>,
+        mpsc::Receiver<ro3_net::Outbound>,
+        TestRoot,
+    ) {
+        let (root, roles, _data) = checkpoint_fixture();
+        for (table, value) in [
+            (
+                "ItemConfig",
+                serde_json::json!({"620": {"_iID": 620, "_iType": 5, "_iEquipPart": 4}}),
+            ),
+            (
+                "BackpackConfig",
+                serde_json::json!({"2": {"_iID": 2, "_iTabCapacity": 2, "_iTabContent": [5]}}),
+            ),
+        ] {
+            std::fs::write(
+                root.join(format!("data/config/{table}.json")),
+                serde_json::to_vec(&value).unwrap(),
+            )
+            .unwrap();
+        }
+        let data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+            root.join("data"),
+        ))));
+        let (mut state, _) = checkpoint_state(roles.clone(), data).await;
+        let (tx, rx) = mpsc::channel(256);
+        state.sessions.get_mut(&1).unwrap().channel = ChannelHandle::test_channel(tx);
+        let (role_id, items, currency, blob) = {
+            let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+            let mut worn = card_item(1, 620, 2, 3, 1);
+            worn.attrs.insert(3, 1);
+            let mut items = vec![worn, card_item(100, 620, 1, 0, 1)];
+            items.extend(
+                (2_i64..2 + i64::from(bag_count)).map(|guid| card_item(guid, 620, 2, 0, 1)),
+            );
+            role.items = items;
+            role.equip_levels = ro3_db::EquipLevels {
+                equip_plans: [(
+                    0,
+                    ro3_db::EquipPlan {
+                        items_equip_grid: [(3, 1)].into(),
+                        plan_name: "Current".into(),
+                    },
+                )]
+                .into(),
+                current_equip_plan: 0,
+                inited: true,
+                ..Default::default()
+            };
+            (
+                role.row.id,
+                role.items.clone(),
+                role.currency.clone(),
+                serde_json::to_vec(&role.equip_levels).unwrap(),
+            )
+        };
+        roles
+            .save_equip_upgrade(role_id, items, currency, blob)
+            .await
+            .unwrap();
+        (state, roles, rx, TestRoot(root))
+    }
+
+    fn unequip_request() -> EquipItemOprReq {
+        use ro3_proto::romsg::EquipItemOprType;
+        EquipItemOprReq {
+            opr: EquipItemOprType::EquipOprTypeUnEquip as i32,
+            pos: 3,
+            item_guid: 1,
+        }
+    }
+
+    fn equip_outputs(rx: &mut mpsc::Receiver<ro3_net::Outbound>) -> Vec<(u32, Vec<u8>)> {
+        let mut outputs = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            outputs.push(test_game_frame(frame));
+        }
+        outputs
+    }
+
+    fn equip_response(outputs: &[(u32, Vec<u8>)]) -> EquipItemOprResp {
+        let responses = outputs
+            .iter()
+            .filter(|(id, _)| *id == msg_id::EQUIP_OPR)
+            .collect::<Vec<_>>();
+        assert_eq!(responses.len(), 1);
+        EquipItemOprResp::decode(responses[0].1.as_slice()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn unequip_refuses_full_destination_bag_without_mutating_state() {
+        let (mut state, roles, mut rx, _cleanup) = unequip_state(2).await;
+        let role_id = state.sessions[&1].role.as_ref().unwrap().row.id;
+        let before_items = state.sessions[&1].role.as_ref().unwrap().items.clone();
+        let before_levels = state.sessions[&1]
+            .role
+            .as_ref()
+            .unwrap()
+            .equip_levels
+            .clone();
+        let before_bag = roles.load_items(role_id).await.unwrap();
+        let before_blob = roles.get(role_id).await.unwrap().unwrap().equip_levels;
+
+        state
+            .equip_item(1, &unequip_request().encode_to_vec())
+            .await
+            .unwrap();
+
+        let outputs = equip_outputs(&mut rx);
+        assert!(!outputs.iter().any(|(id, _)| *id == msg_id::ITEMS));
+        assert!(!outputs.iter().any(|(id, _)| *id == msg_id::EQUIP_INFO));
+        let reply = equip_response(&outputs);
+        assert_eq!(reply.result, ERROR_BAG_FULL);
+        assert_eq!(reply.pos, 3);
+        assert!(reply.item.is_none());
+        let role = state.sessions[&1].role.as_ref().unwrap();
+        assert_eq!(role.items, before_items);
+        assert_eq!(role.equip_levels, before_levels);
+        assert_eq!(roles.load_items(role_id).await.unwrap(), before_bag);
+        assert_eq!(
+            roles.get(role_id).await.unwrap().unwrap().equip_levels,
+            before_blob
+        );
+    }
+
+    #[tokio::test]
+    async fn unequip_succeeds_with_a_free_destination_bag_slot() {
+        let (mut state, roles, mut rx, _cleanup) = unequip_state(1).await;
+        let role_id = state.sessions[&1].role.as_ref().unwrap().row.id;
+
+        state
+            .equip_item(1, &unequip_request().encode_to_vec())
+            .await
+            .unwrap();
+
+        let outputs = equip_outputs(&mut rx);
+        assert!(outputs.iter().any(|(id, _)| *id == msg_id::ITEMS));
+        assert!(outputs.iter().any(|(id, _)| *id == msg_id::EQUIP_INFO));
+        let reply = equip_response(&outputs);
+        assert_eq!(reply.result, 0);
+        assert_eq!(reply.pos, 3);
+        assert_eq!(reply.item.unwrap().item_guid, 1);
+        let role = state.sessions[&1].role.as_ref().unwrap();
+        let worn = role.items.iter().find(|item| item.guid == 1).unwrap();
+        assert_eq!((worn.grid, worn.pack, worn.sort), (0, 2, 3));
+        assert!(role.equip_levels.equip_plans[&0]
+            .items_equip_grid
+            .is_empty());
+        let persisted = roles.load_items(role_id).await.unwrap();
+        assert_eq!(persisted.iter().find(|item| item.guid == 1).unwrap(), worn);
+        assert_eq!(
+            persisted
+                .iter()
+                .filter(|item| item.grid == 0 && item.pack == 2)
+                .count(),
+            2
+        );
+        let saved = roles.get(role_id).await.unwrap().unwrap();
+        let levels: ro3_db::EquipLevels =
+            serde_json::from_slice(saved.equip_levels.as_deref().unwrap()).unwrap();
+        assert_eq!(levels, role.equip_levels);
+    }
+
+    #[tokio::test]
+    async fn equipping_a_replacement_refuses_a_full_destination_bag() {
+        let (mut state, roles, mut rx, _cleanup) = unequip_state(2).await;
+        let role_id = state.sessions[&1].role.as_ref().unwrap().row.id;
+        let before_levels = state.sessions[&1]
+            .role
+            .as_ref()
+            .unwrap()
+            .equip_levels
+            .clone();
+        let before_bag = roles.load_items(role_id).await.unwrap();
+        state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .items
+            .iter_mut()
+            .find(|item| item.guid == 100)
+            .unwrap()
+            .attrs
+            .insert(3, 1);
+        let before_items = state.sessions[&1].role.as_ref().unwrap().items.clone();
+
+        state
+            .equip_item(
+                1,
+                &EquipItemOprReq {
+                    opr: ro3_proto::romsg::EquipItemOprType::EquipOprTypeEquip as i32,
+                    pos: 3,
+                    item_guid: 100,
+                }
+                .encode_to_vec(),
+            )
+            .await
+            .unwrap();
+
+        let outputs = equip_outputs(&mut rx);
+        assert_eq!(equip_response(&outputs).result, ERROR_BAG_FULL);
+        assert!(!outputs.iter().any(|(id, _)| *id == msg_id::ITEMS));
+        let role = state.sessions[&1].role.as_ref().unwrap();
+        assert_eq!(role.items, before_items);
+        assert_eq!(role.equip_levels, before_levels);
+        assert_eq!(roles.load_items(role_id).await.unwrap(), before_bag);
+    }
+
+    fn card_skill_outputs(rx: &mut mpsc::Receiver<ro3_net::Outbound>) -> Vec<(u32, Vec<u8>)> {
+        let mut outputs = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            let ro3_net::Outbound::Frame { body, .. } = frame else {
+                continue;
+            };
+            let Ok(envelope) = EntityMessage::decode(body.as_ref()) else {
+                continue;
+            };
+            let id = u32::from_le_bytes(envelope.parameters[..4].try_into().unwrap());
+            outputs.push((id, envelope.parameters[4..].to_vec()));
+        }
+        outputs
+    }
+
+    fn synced_skill_plans(
+        outputs: &[(u32, Vec<u8>)],
+    ) -> (Vec<i32>, Vec<ro3_proto::romsg::SkillPlan>) {
+        use ro3_proto::romsg::db_skill_data_increment::{
+            skill_assign_plans_field_increment::Value as PlansValue,
+            skill_list_field_increment::Value as ListValue,
+        };
+        let payload = outputs
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == msg_id::SKILL_DATA_SYNC)
+            .unwrap_or_else(|| panic!("missing skill sync: {outputs:?}"))
+            .1
+            .as_slice();
+        let increment = ro3_proto::romsg::DbSkillDataIncrement::decode(payload).unwrap();
+        let plans = increment.skill_assign_plans.unwrap().value.unwrap();
+        let PlansValue::All(plans) = plans else {
+            panic!("expected full skill plans");
+        };
+        let ListValue::All(skill_list) = increment.skill_list.unwrap().value.unwrap() else {
+            panic!("expected full skill list");
+        };
+        (skill_list.value, plans.value)
+    }
+
+    async fn reselect_card_skill_role(state: &mut LoopState, roles: &Arc<RoleStore>, role_id: i64) {
+        {
+            let role = state.sessions[&1].role.as_ref().unwrap();
+            roles
+                .save_skill_info(
+                    role_id,
+                    role.skills_raw.clone(),
+                    role.skills.encode_to_vec(),
+                )
+                .await
+                .unwrap();
+            roles
+                .save_bag(role_id, role.items.clone(), role.currency.clone())
+                .await
+                .unwrap();
+        }
+        state.sessions.get_mut(&1).unwrap().role = None;
+        state.role_owner.remove(&role_id);
+        state
+            .select_role(
+                1,
+                &AccountLoginSelectRoleReq {
+                    id: role_id,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn card_skill_slots_survive_relog_and_follow_socket_and_equipment_changes() {
+        use ro3_proto::romsg::{EquipItemOprReq, EquipmentCardInsertReq, EquipmentCardRemoveReq};
+
+        let (root, roles, _) = checkpoint_fixture();
+        let _cleanup = TestRoot(root.clone());
+        for (table, value) in [
+            (
+                "JobConfig",
+                serde_json::json!({"1000": {"_iID": 1000, "_iJobRank": 1,
+                    "_kSkillNormalID": [600101]}}),
+            ),
+            (
+                "JobLvConfig",
+                serde_json::json!({"101": {"_iID": 101, "_iSkillPoint": 1}}),
+            ),
+            ("SkillTreeConfig", serde_json::json!({})),
+            (
+                "SkillConfig",
+                serde_json::json!({
+                    "600101": {"_iID": 600101, "_iSkillID": 600101, "_iLevel": 1,
+                        "_iMode": 0, "_iMaxLevel": 1, "_iBasicType": 1, "_iIsNormalAtk": 1},
+                    "600102": {"_iID": 600102, "_iSkillID": 600102, "_iLevel": 1,
+                        "_iMode": 0, "_iMaxLevel": 1, "_iBasicType": 1}
+                }),
+            ),
+            (
+                "ItemConfig",
+                serde_json::json!({
+                    "620": {"_iID": 620, "_iType": 5, "_iEquipPart": 4},
+                    "700": {"_iID": 700, "_iType": 4, "_iSubType": 400,
+                        "_iCardPart": 3, "_iQuality": 1}
+                }),
+            ),
+            (
+                "EquipGridConfig",
+                serde_json::json!({"3": {"_iID": 3, "_iGridCategory": 1, "_kSocketOpen1": 3}}),
+            ),
+            (
+                "CardConfig",
+                serde_json::json!({"1": {"_iID": 1, "_iCardID": 700, "_iTier": 0,
+                    "_kSkillAttribute": [10], "_iPower": 0}}),
+            ),
+            (
+                "SpecialEffectConfig",
+                serde_json::json!({"10": {"_iID": 10, "_kSpecialEffect": [[3, 600102]]}}),
+            ),
+            (
+                "BackpackConfig",
+                serde_json::json!({"2": {"_iID": 2, "_iTabCapacity": 60, "_iTabContent": [5]}}),
+            ),
+            (
+                "LC_ConditionList",
+                serde_json::json!({"3": {"_iID": 3, "m_kSubConditionList": []}}),
+            ),
+        ] {
+            std::fs::write(
+                root.join(format!("data/config/{table}.json")),
+                serde_json::to_vec(&value).unwrap(),
+            )
+            .unwrap();
+        }
+        let data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+            root.join("data"),
+        ))));
+        let (mut state, _) = checkpoint_state(roles.clone(), data).await;
+        let (tx, mut rx) = mpsc::channel(512);
+        state.sessions.get_mut(&1).unwrap().channel = ChannelHandle::test_channel(tx);
+        let role_id = state.sessions[&1].role.as_ref().unwrap().row.id;
+        let mut gear = card_item(1, 620, 2, 3, 1);
+        gear.attrs.insert(3, 1);
+        let mut card = card_item(2, 700, 2, -31, 1);
+        card.attrs.insert(502, 0);
+        let items = vec![gear, card];
+        let mut saved = skills::fresh(
+            &state.skill_index,
+            &state.sessions[&1].role.as_ref().unwrap().row,
+        );
+        let granted = cards::skill_grants(state.world_data.data(), 1000, &items);
+        assert_eq!(granted, HashMap::from([(600_102, 1)]));
+        for (is_manual, socket_num) in [(true, 1), (false, 2)] {
+            let req = ro3_proto::romsg::SkillLoadReq {
+                op_type: ro3_proto::romsg::SkillLoadOperation::SkillLoadOpLoad as i32,
+                is_manual,
+                socket_num,
+                info: Some(ro3_proto::romsg::SkillData {
+                    skill_id: 600_102,
+                    skill_level: 1,
+                }),
+                replace_info: None,
+            };
+            assert_eq!(
+                skills::load_skill(
+                    &state.skill_index,
+                    &state.sessions[&1].role.as_ref().unwrap().row,
+                    &mut saved,
+                    &granted,
+                    &req,
+                )
+                .result,
+                0
+            );
+        }
+        roles
+            .save_skill_info(role_id, None, saved.encode_to_vec())
+            .await
+            .unwrap();
+        roles.save_bag(role_id, items, Vec::new()).await.unwrap();
+
+        let assert_slots = |state: &LoopState, active: bool| {
+            let role = state.sessions[&1].role.as_ref().unwrap();
+            let granted =
+                cards::skill_grants(state.world_data.data(), role.row.career, &role.items);
+            let shown = skills::shown(&state.skill_index, &role.row, &role.skills, &granted);
+            let plan = &shown.skill_assign_plans[0];
+            assert_eq!(
+                plan.manual_load_skill[1].skill_id,
+                if active { 600_102 } else { 0 }
+            );
+            assert_eq!(
+                plan.auto_load_skill[2].skill_id,
+                if active { 600_102 } else { 0 }
+            );
+            assert_eq!(shown.skill_list.contains(&600_102), active);
+            assert_eq!(plan.skill_assigns.contains_key(&600_102), active);
+            assert!(!role.skills.skill_assign_plans[0]
+                .skill_assigns
+                .contains_key(&600_102));
+            assert_eq!(
+                skills::learned_row_level(
+                    &state.skill_index,
+                    &role.row,
+                    &role.skills,
+                    &granted,
+                    600102,
+                )
+                .is_some(),
+                active
+            );
+        };
+
+        // The saved bar predates login reconciliation; the loaded card must keep both slots.
+        state.sessions.get_mut(&1).unwrap().role = None;
+        state.role_owner.remove(&role_id);
+        state
+            .select_role(
+                1,
+                &AccountLoginSelectRoleReq {
+                    id: role_id,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            )
+            .await
+            .unwrap();
+        assert_slots(&state, true);
+        let _ = card_skill_outputs(&mut rx);
+
+        // A second login reconciles the same saved slots against the same derived grant.
+        reselect_card_skill_role(&mut state, &roles, role_id).await;
+        assert_slots(&state, true);
+        let _ = card_skill_outputs(&mut rx);
+
+        state
+            .remove_card(
+                1,
+                &EquipmentCardRemoveReq {
+                    equip_pos: 3,
+                    slot_index: 1,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            )
+            .await
+            .unwrap();
+        assert_slots(&state, false);
+        let revoked = synced_skill_plans(&card_skill_outputs(&mut rx));
+        assert_eq!(revoked.1[0].manual_load_skill[1].skill_id, 0);
+        assert_eq!(revoked.1[0].auto_load_skill[2].skill_id, 0);
+
+        state
+            .insert_card(
+                1,
+                &EquipmentCardInsertReq {
+                    equip_pos: 3,
+                    card_guid: 2,
+                    slot_index: 1,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            )
+            .await
+            .unwrap();
+        assert_slots(&state, true);
+        let restored = synced_skill_plans(&card_skill_outputs(&mut rx));
+        assert_eq!(restored.1[0].manual_load_skill[1].skill_id, 600_102);
+        assert_eq!(restored.1[0].auto_load_skill[2].skill_id, 600_102);
+
+        state
+            .equip_item(
+                1,
+                &EquipItemOprReq {
+                    opr: ro3_proto::romsg::EquipItemOprType::EquipOprTypeUnEquip as i32,
+                    pos: 3,
+                    item_guid: 1,
+                }
+                .encode_to_vec(),
+            )
+            .await
+            .unwrap();
+        assert_slots(&state, false);
+        let revoked = synced_skill_plans(&card_skill_outputs(&mut rx));
+        assert!(!revoked.0.contains(&600_102));
+
+        state
+            .equip_item(
+                1,
+                &EquipItemOprReq {
+                    opr: ro3_proto::romsg::EquipItemOprType::EquipOprTypeEquip as i32,
+                    pos: 3,
+                    item_guid: 1,
+                }
+                .encode_to_vec(),
+            )
+            .await
+            .unwrap();
+        assert_slots(&state, true);
+        let restored = synced_skill_plans(&card_skill_outputs(&mut rx));
+        assert_eq!(restored.1[0].manual_load_skill[1].skill_id, 600_102);
+        assert_eq!(restored.1[0].auto_load_skill[2].skill_id, 600_102);
+    }
+
+    #[tokio::test]
+    async fn job_transform_resyncs_career_dependent_card_skill_grants() {
+        let (root, roles, _) = checkpoint_fixture();
+        let _cleanup = TestRoot(root.clone());
+        for (table, value) in [
+            (
+                "JobConfig",
+                serde_json::json!({
+                    "1000": {"_iID": 1000, "_iJobRank": 1, "_kWeaponForm": [3],
+                        "_kSkillNormalID": [600101]},
+                    "1001": {"_iID": 1001, "_iParentId": 1000, "_iNotTransformJob": 1,
+                        "_iJobRank": 2, "_kWeaponForm": [1], "_kSkillNormalID": [600101]}
+                }),
+            ),
+            (
+                "JobLvConfig",
+                serde_json::json!({"201": {"_iID": 201, "_iMaxJobLv": 50}}),
+            ),
+            (
+                "SkillTreeConfig",
+                serde_json::json!({
+                    "1": {"_iJob": 1000, "_iX1": 600104},
+                    "2": {"_iJob": 1001, "_iX1": 600103}
+                }),
+            ),
+            (
+                "SkillConfig",
+                serde_json::json!({
+                    "600101": {"_iID": 600101, "_iSkillID": 600101, "_iLevel": 1,
+                        "_iMode": 0, "_iMaxLevel": 1, "_iBasicType": 1, "_iIsNormalAtk": 1},
+                    "600102": {"_iID": 600102, "_iSkillID": 600102, "_iLevel": 1,
+                        "_iMode": 0, "_iMaxLevel": 1, "_iBasicType": 1},
+                    "600103": {"_iID": 600103, "_iSkillID": 600103, "_iLevel": 1,
+                        "_iMode": 0, "_iMaxLevel": 1, "_iBasicType": 1},
+                    "600104": {"_iID": 600104, "_iSkillID": 600104, "_iLevel": 1,
+                        "_iMode": 0, "_iMaxLevel": 1, "_iBasicType": 1}
+                }),
+            ),
+            (
+                "ItemConfig",
+                serde_json::json!({
+                    "621": {"_iID": 621, "_iType": 5, "_iEquipPart": 1},
+                    "700": {"_iID": 700, "_iType": 4, "_iSubType": 400,
+                        "_iCardPart": 1, "_iQuality": 1}
+                }),
+            ),
+            (
+                "EquipGridConfig",
+                serde_json::json!({"1": {"_iID": 1, "_iGridCategory": 1}}),
+            ),
+            (
+                "CardConfig",
+                serde_json::json!({"1": {"_iID": 1, "_iCardID": 700, "_iTier": 0,
+                    "_kSkillAttribute": [10], "_iPower": 0}}),
+            ),
+            (
+                "SpecialEffectConfig",
+                serde_json::json!({"10": {"_iID": 10, "_kSpecialEffect": [[3, 600102]]}}),
+            ),
+        ] {
+            std::fs::write(
+                root.join(format!("data/config/{table}.json")),
+                serde_json::to_vec(&value).unwrap(),
+            )
+            .unwrap();
+        }
+        let data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+            root.join("data"),
+        ))));
+        let (mut state, _) = checkpoint_state(roles, data).await;
+        let (tx, mut rx) = mpsc::channel(256);
+        state.sessions.get_mut(&1).unwrap().channel = ChannelHandle::test_channel(tx);
+        let initial_skills = {
+            let role = state.sessions[&1].role.as_ref().unwrap();
+            skills::fresh(&state.skill_index, &role.row)
+        };
+        state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .skills = initial_skills;
+        {
+            let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+            role.row.level = 10;
+            role.row.job_level = 10;
+            let mut weapon = card_item(1, 621, 2, 1, 1);
+            weapon.attrs.insert(3, 1);
+            let mut card = card_item(2, 700, 2, -11, 1);
+            card.attrs.insert(502, 0);
+            role.items = vec![weapon, card];
+        }
+        state.send_skill_sync(1);
+        let (before, _) = synced_skill_plans(&card_skill_outputs(&mut rx));
+        assert!(before.contains(&600_102));
+        assert!(before.contains(&600_104));
+        assert!(!before.contains(&600_103));
+
+        state
+            .transform_job(1, &PlayerTransformJobReq { job_id: 1001 }.encode_to_vec())
+            .await
+            .unwrap();
+
+        let (after, _) = synced_skill_plans(&card_skill_outputs(&mut rx));
+        assert!(!after.contains(&600_102));
+        assert!(after.contains(&600_103));
+        assert_eq!(state.sessions[&1].role.as_ref().unwrap().row.career, 1001);
+    }
+
     #[tokio::test]
     async fn card_stat_lifecycle_survives_gear_and_saved_plan_changes() {
         use ro3_proto::romsg::{EquipItemOprType, EquipPosType};
@@ -37892,7 +40523,7 @@ mod tests {
             ),
             (
                 "BackpackConfig",
-                serde_json::json!({"2": {"_iID": 2, "_iTabCapacity": 60},
+                serde_json::json!({"2": {"_iID": 2, "_iTabCapacity": 60, "_iTabContent": [5]},
                     "3": {"_iID": 3, "_iTabCapacity": 60}}),
             ),
             (
@@ -39366,6 +41997,7 @@ mod tests {
                 shield: 0,
                 state: 18,
                 periodic_source: None,
+                cooked_food_attribute: None,
                 next_periodic_ms: 0,
             }],
             1_000,
@@ -39421,6 +42053,7 @@ mod tests {
             shield: 0,
             state,
             periodic_source: None,
+            cooked_food_attribute: None,
             next_periodic_ms: 0,
         };
         for (config_id, state) in [

@@ -2398,6 +2398,7 @@ async fn grace_keeps_buff_guid_but_expiry_is_reflected_in_one_resync() {
         shield: 0,
         state: 0,
         periodic_source: None,
+        cooked_food_attribute: None,
         next_periodic_ms: 0,
     };
     fixture

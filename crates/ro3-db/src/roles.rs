@@ -29,6 +29,51 @@ impl Default for Spawn {
     }
 }
 
+/// Durable MVP daily counters and optional shared reward-bank balances.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MvpInfo {
+    pub player_id: i64,
+    pub first_num: i64,
+    pub end_num: i64,
+    pub join_num: i64,
+    pub team_num: i64,
+    pub last_time: i64,
+    /// `None` means the weekly reward bank has not been initialized.
+    pub join_remain: Option<i64>,
+    pub team_remain: Option<i64>,
+    pub first_remain: Option<i64>,
+    pub last_remain: Option<i64>,
+}
+
+/// Compare-and-swap update for one role's complete MVP counter/bank row.
+#[derive(Debug, Clone, Copy)]
+pub struct MvpInfoUpdate {
+    pub expected: MvpInfo,
+    pub next: MvpInfo,
+}
+
+/// Compare-and-swap replacement for one role's opaque `DBWildAFKInfo` blob.
+#[derive(Debug, Clone)]
+pub struct WildAfkUpdate {
+    pub expected: Option<Vec<u8>>,
+    pub next: Vec<u8>,
+}
+
+/// Compare-and-swap replacement for life restriction and daily-runtime blobs.
+#[derive(Debug, Clone)]
+pub struct LifeStateUpdate {
+    pub expected: Option<(Vec<u8>, Vec<u8>)>,
+    pub restrict: Vec<u8>,
+    pub runtime: Vec<u8>,
+}
+
+/// Compare-and-swap replacement for one role's opaque `DBLifeJobInfo` blob.
+#[derive(Debug, Clone)]
+pub struct LifeJobUpdate {
+    pub expected: Option<Vec<u8>>,
+    pub next: Vec<u8>,
+}
+
 /// One character as stored. `Career` 1000 is Novice; `Sex` 1 male, 2 female.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoleRow {
@@ -430,6 +475,107 @@ impl RoleStore {
                     "UPDATE role SET settings = ?1 WHERE id = ?2",
                     rusqlite::params![blob, id],
                 )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Loads one role's opaque `DBWildAFKInfo`, if it has been initialized.
+    pub async fn load_wild_afk(&self, id: i64) -> Result<Option<Vec<u8>>, DbError> {
+        self.db
+            .read(move |conn| {
+                let raw = conn
+                    .query_row(
+                        "SELECT payload FROM role_wild_afk WHERE role_id = ?1",
+                        [id],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )
+                    .optional()?;
+                Ok(raw)
+            })
+            .await
+    }
+
+    /// Atomically replaces WildAFK state only when the prior revision still matches.
+    pub async fn save_wild_afk(&self, id: i64, update: WildAfkUpdate) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| write_wild_afk_in(conn, id, &update))
+            .await
+    }
+
+    /// Loads the opaque life restriction and daily-runtime blobs.
+    pub async fn load_life_state(&self, id: i64) -> Result<Option<(Vec<u8>, Vec<u8>)>, DbError> {
+        self.db
+            .read(move |conn| {
+                let state = conn
+                    .query_row(
+                        "SELECT restrict_payload, runtime_payload FROM role_life WHERE role_id = ?1",
+                        [id],
+                        |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                    )
+                    .optional()?;
+                Ok(state)
+            })
+            .await
+    }
+
+    /// Atomically replaces life restriction/runtime state after a full-state CAS check.
+    pub async fn save_life_state(&self, id: i64, update: LifeStateUpdate) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| write_life_state_in(conn, id, &update))
+            .await
+    }
+
+    /// Loads the opaque life-profession blob.
+    pub async fn load_life_job(&self, id: i64) -> Result<Option<Vec<u8>>, DbError> {
+        self.db
+            .read(move |conn| {
+                let raw = conn
+                    .query_row(
+                        "SELECT payload FROM role_life_job WHERE role_id = ?1",
+                        [id],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )
+                    .optional()?;
+                Ok(raw)
+            })
+            .await
+    }
+
+    pub async fn save_life_job(&self, id: i64, update: LifeJobUpdate) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| write_life_job_in(conn, id, &update))
+            .await
+    }
+
+    /// Life-job action: bag/currency, task progress, restriction/runtime and the
+    /// profession blob either all commit or all roll back.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_life_job_action(
+        &self,
+        id: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+        task_update: Option<(Option<Vec<u8>>, Vec<u8>)>,
+        life_update: Option<LifeStateUpdate>,
+        job_update: LifeJobUpdate,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                if let Some((expected, bytes)) = task_update {
+                    let changed = conn.execute(
+                        "UPDATE role SET task_book = ?2 WHERE id = ?1 AND task_book IS ?3",
+                        rusqlite::params![id, bytes, expected],
+                    )?;
+                    if changed != 1 {
+                        return Err(DbError::Commit("task-book revision conflict".into()));
+                    }
+                }
+                if let Some(update) = life_update {
+                    write_life_state_in(conn, id, &update)?;
+                }
+                write_life_job_in(conn, id, &job_update)?;
+                replace_bag(conn, id, &items, &currency)?;
                 Ok(())
             })
             .await
@@ -848,7 +994,7 @@ impl RoleStore {
         receipt: EconomyCommit,
     ) -> Result<EconomyAppend, DbError> {
         self.save_kill_with_task_receipt(
-            id, level, exp, job_level, job_exp, items, currency, receipt, None, None,
+            id, level, exp, job_level, job_exp, items, currency, receipt, None, None, None,
         )
         .await
     }
@@ -866,7 +1012,8 @@ impl RoleStore {
         currency: Vec<(i32, i64)>,
         receipt: EconomyCommit,
         task_update: Option<(Option<Vec<u8>>, Vec<u8>)>,
-        mvp_update: Option<(i64, i64, i64)>,
+        mvp_update: Option<MvpInfoUpdate>,
+        wild_afk_update: Option<WildAfkUpdate>,
     ) -> Result<EconomyAppend, DbError> {
         self.db
             .write(move |conn| {
@@ -883,16 +1030,11 @@ impl RoleStore {
                         return Err(DbError::Commit("task-book revision conflict".into()));
                     }
                 }
-                if let Some((expected_end, new_end, last_time)) = mvp_update {
-                    let changed = conn.execute(
-                        "INSERT INTO mvp_player(player_id, end_num, last_time) VALUES(?1, ?2, ?3)
-                         ON CONFLICT(player_id) DO UPDATE SET end_num=excluded.end_num, last_time=excluded.last_time
-                         WHERE mvp_player.end_num = ?4",
-                        rusqlite::params![id, new_end, last_time, expected_end],
-                    )?;
-                    if changed != 1 {
-                        return Err(DbError::Commit("MVP counter revision conflict".into()));
-                    }
+                if let Some(update) = mvp_update {
+                    write_mvp_info_in(conn, &update)?;
+                }
+                if let Some(update) = wild_afk_update {
+                    write_wild_afk_in(conn, id, &update)?;
                 }
                 conn.execute(
                     "UPDATE role SET level = ?1, exp = ?2, job_level = ?3, job_exp = ?4
@@ -1311,29 +1453,44 @@ impl RoleStore {
             .await
     }
 
-    pub async fn load_mvp_info(&self, id: i64) -> Result<(i64, i64, i64, i64, i64, i64), DbError> {
+    pub async fn load_mvp_info(&self, id: i64) -> Result<MvpInfo, DbError> {
         self.db
             .read(move |conn| {
                 let info = conn
                     .query_row(
-                        "SELECT player_id, first_num, end_num, join_num, team_num, last_time
+                        "SELECT player_id, first_num, end_num, join_num, team_num, last_time,
+                                join_remain, team_remain, first_remain, last_remain
                          FROM mvp_player WHERE player_id = ?1",
                         [id],
                         |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, i64>(1)?,
-                                row.get::<_, i64>(2)?,
-                                row.get::<_, i64>(3)?,
-                                row.get::<_, i64>(4)?,
-                                row.get::<_, i64>(5)?,
-                            ))
+                            Ok(MvpInfo {
+                                player_id: row.get(0)?,
+                                first_num: row.get(1)?,
+                                end_num: row.get(2)?,
+                                join_num: row.get(3)?,
+                                team_num: row.get(4)?,
+                                last_time: row.get(5)?,
+                                join_remain: row.get(6)?,
+                                team_remain: row.get(7)?,
+                                first_remain: row.get(8)?,
+                                last_remain: row.get(9)?,
+                            })
                         },
                     )
                     .optional()?
-                    .unwrap_or((id, 0, 0, 0, 0, 0));
+                    .unwrap_or(MvpInfo {
+                        player_id: id,
+                        ..Default::default()
+                    });
                 Ok(info)
             })
+            .await
+    }
+
+    /// Atomically replaces one role's MVP counters/banks after a full-state CAS check.
+    pub async fn save_mvp_info(&self, update: MvpInfoUpdate) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| write_mvp_info_in(conn, &update))
             .await
     }
 
@@ -1362,6 +1519,8 @@ impl RoleStore {
         daily_epoch: i64,
         weekly_epoch: i64,
         task_update: Option<(Option<Vec<u8>>, Vec<u8>)>,
+        wild_afk_update: Option<WildAfkUpdate>,
+        life_update: Option<LifeStateUpdate>,
     ) -> Result<(), DbError> {
         self.db
             .write(move |conn| {
@@ -1377,6 +1536,12 @@ impl RoleStore {
                     if changed != 1 {
                         return Err(DbError::Commit("task-book revision conflict".into()));
                     }
+                }
+                if let Some(update) = wild_afk_update {
+                    write_wild_afk_in(conn, id, &update)?;
+                }
+                if let Some(update) = life_update {
+                    write_life_state_in(conn, id, &update)?;
                 }
                 save_activity_epoch_in(conn, id, daily_epoch, weekly_epoch)?;
                 Ok(())
@@ -1437,6 +1602,158 @@ impl RoleStore {
 }
 
 /// Upserts the independent daily/weekly rollover epochs inside an existing transaction.
+fn write_mvp_info_in(conn: &rusqlite::Connection, update: &MvpInfoUpdate) -> Result<(), DbError> {
+    let next = update.next;
+    let expected = update.expected;
+    let banks = [
+        next.join_remain,
+        next.team_remain,
+        next.first_remain,
+        next.last_remain,
+    ];
+    if banks.iter().any(Option::is_none) && banks.iter().any(Option::is_some)
+        || banks.iter().flatten().any(|value| *value < 0)
+        || [next.first_num, next.end_num, next.join_num, next.team_num]
+            .iter()
+            .any(|value| *value < 0)
+    {
+        return Err(DbError::Commit("invalid MVP counter/bank state".into()));
+    }
+    let changed = conn.execute(
+        "INSERT INTO mvp_player(
+            player_id, first_num, end_num, join_num, team_num, last_time,
+            join_remain, team_remain, first_remain, last_remain
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(player_id) DO UPDATE SET
+            first_num=excluded.first_num, end_num=excluded.end_num,
+            join_num=excluded.join_num, team_num=excluded.team_num,
+            last_time=excluded.last_time,
+            join_remain=excluded.join_remain, team_remain=excluded.team_remain,
+            first_remain=excluded.first_remain, last_remain=excluded.last_remain
+         WHERE mvp_player.first_num = ?11
+           AND mvp_player.end_num = ?12
+           AND mvp_player.join_num = ?13
+           AND mvp_player.team_num = ?14
+           AND mvp_player.last_time = ?15
+           AND mvp_player.join_remain IS ?16
+           AND mvp_player.team_remain IS ?17
+           AND mvp_player.first_remain IS ?18
+           AND mvp_player.last_remain IS ?19",
+        rusqlite::params![
+            next.player_id,
+            next.first_num,
+            next.end_num,
+            next.join_num,
+            next.team_num,
+            next.last_time,
+            next.join_remain,
+            next.team_remain,
+            next.first_remain,
+            next.last_remain,
+            expected.first_num,
+            expected.end_num,
+            expected.join_num,
+            expected.team_num,
+            expected.last_time,
+            expected.join_remain,
+            expected.team_remain,
+            expected.first_remain,
+            expected.last_remain,
+        ],
+    )?;
+    if changed != 1 {
+        return Err(DbError::Commit("MVP counter/bank revision conflict".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn write_wild_afk_in(
+    conn: &rusqlite::Connection,
+    role_id: i64,
+    update: &WildAfkUpdate,
+) -> Result<(), DbError> {
+    let current: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT payload FROM role_wild_afk WHERE role_id = ?1",
+            [role_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if current != update.expected {
+        return Err(DbError::Commit("WildAFK revision conflict".into()));
+    }
+    if current.is_none() {
+        conn.execute(
+            "INSERT INTO role_wild_afk(role_id, payload) VALUES(?1, ?2)",
+            rusqlite::params![role_id, update.next],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE role_wild_afk SET payload = ?1 WHERE role_id = ?2",
+            rusqlite::params![update.next, role_id],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_life_job_in(
+    conn: &rusqlite::Connection,
+    role_id: i64,
+    update: &LifeJobUpdate,
+) -> Result<(), DbError> {
+    let current: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT payload FROM role_life_job WHERE role_id = ?1",
+            [role_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if current != update.expected {
+        return Err(DbError::Commit("life-job revision conflict".into()));
+    }
+    if current.is_none() {
+        conn.execute(
+            "INSERT INTO role_life_job(role_id, payload) VALUES(?1, ?2)",
+            rusqlite::params![role_id, update.next],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE role_life_job SET payload = ?1 WHERE role_id = ?2",
+            rusqlite::params![update.next, role_id],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_life_state_in(
+    conn: &rusqlite::Connection,
+    role_id: i64,
+    update: &LifeStateUpdate,
+) -> Result<(), DbError> {
+    let current: Option<(Vec<u8>, Vec<u8>)> = conn
+        .query_row(
+            "SELECT restrict_payload, runtime_payload FROM role_life WHERE role_id = ?1",
+            [role_id],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()?;
+    if current != update.expected {
+        return Err(DbError::Commit("life-state revision conflict".into()));
+    }
+    if current.is_none() {
+        conn.execute(
+            "INSERT INTO role_life(role_id, restrict_payload, runtime_payload) VALUES(?1, ?2, ?3)",
+            rusqlite::params![role_id, update.restrict, update.runtime],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE role_life SET restrict_payload = ?1, runtime_payload = ?2 WHERE role_id = ?3",
+            rusqlite::params![update.restrict, update.runtime, role_id],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn save_activity_epoch_in(
     conn: &rusqlite::Connection,
     role_id: i64,
@@ -1808,6 +2125,113 @@ mod purchase_tests {
     }
 
     #[tokio::test]
+    async fn daily_rollover_commits_afk_and_life_state_or_rolls_everything_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3roles-daily-content-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db.clone(), 6);
+        let role = store
+            .create(NewRole {
+                account: "daily-content",
+                area: 1,
+                name: "DailyContent",
+                sex: 1,
+                career: 1000,
+                hair: 1,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        store
+            .save_wild_afk(
+                role.id,
+                WildAfkUpdate {
+                    expected: None,
+                    next: vec![1],
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .save_life_state(
+                role.id,
+                LifeStateUpdate {
+                    expected: None,
+                    restrict: vec![2],
+                    runtime: vec![3],
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .save_progression_activity(
+                role.id,
+                b"daily-1".to_vec(),
+                b"stage".to_vec(),
+                b"growth".to_vec(),
+                10,
+                10,
+                None,
+                Some(WildAfkUpdate {
+                    expected: Some(vec![1]),
+                    next: vec![4],
+                }),
+                Some(LifeStateUpdate {
+                    expected: Some((vec![2], vec![3])),
+                    restrict: vec![5],
+                    runtime: vec![6],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.load_wild_afk(role.id).await.unwrap(), Some(vec![4]));
+        assert_eq!(
+            store.load_life_state(role.id).await.unwrap(),
+            Some((vec![5], vec![6]))
+        );
+        assert!(store
+            .save_progression_activity(
+                role.id,
+                b"daily-2".to_vec(),
+                b"stage".to_vec(),
+                b"growth".to_vec(),
+                11,
+                11,
+                None,
+                Some(WildAfkUpdate {
+                    expected: None,
+                    next: vec![7],
+                }),
+                Some(LifeStateUpdate {
+                    expected: Some((vec![5], vec![6])),
+                    restrict: vec![8],
+                    runtime: vec![9],
+                }),
+            )
+            .await
+            .is_err());
+        let daily: Vec<u8> = db
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT daily_activity FROM role WHERE id = ?1",
+                    [role.id],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(daily, b"daily-1");
+        assert_eq!(store.load_wild_afk(role.id).await.unwrap(), Some(vec![4]));
+        assert_eq!(
+            store.load_life_state(role.id).await.unwrap(),
+            Some((vec![5], vec![6]))
+        );
+    }
+
+    #[tokio::test]
     async fn schema_twelve_upgrade_adds_shop_and_parties_without_replacing_roles() {
         let dir = std::env::temp_dir().join(format!(
             "ro3-shop-migration-{}-{}",
@@ -1872,6 +2296,363 @@ mod purchase_tests {
 mod tests {
     use super::*;
     use crate::DbConfig;
+
+    #[tokio::test]
+    async fn wild_afk_blob_persists_and_rejects_stale_revisions() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3roles-wild-afk-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db, 6);
+        let role = store
+            .create(NewRole {
+                account: "afk",
+                area: 1,
+                name: "Afk",
+                sex: 1,
+                career: 1000,
+                hair: 1,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.load_wild_afk(role.id).await.unwrap(), None);
+        assert!(store
+            .save_wild_afk(
+                role.id,
+                WildAfkUpdate {
+                    expected: Some(vec![7]),
+                    next: vec![9],
+                },
+            )
+            .await
+            .is_err());
+        store
+            .save_wild_afk(
+                role.id,
+                WildAfkUpdate {
+                    expected: None,
+                    next: vec![1, 2, 3],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load_wild_afk(role.id).await.unwrap(),
+            Some(vec![1, 2, 3])
+        );
+        assert!(store
+            .save_wild_afk(
+                role.id,
+                WildAfkUpdate {
+                    expected: None,
+                    next: vec![9],
+                },
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            store.load_wild_afk(role.id).await.unwrap(),
+            Some(vec![1, 2, 3])
+        );
+        store
+            .save_wild_afk(
+                role.id,
+                WildAfkUpdate {
+                    expected: Some(vec![1, 2, 3]),
+                    next: vec![4, 5],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load_wild_afk(role.id).await.unwrap(),
+            Some(vec![4, 5])
+        );
+    }
+
+    #[tokio::test]
+    async fn wild_afk_conflict_rolls_back_kill_receipt_progress_and_bag() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3roles-wild-afk-kill-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db.clone(), 6);
+        let role = store
+            .create(NewRole {
+                account: "afk-kill",
+                area: 1,
+                name: "AfkKill",
+                sex: 1,
+                career: 1000,
+                hair: 1,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        let original = ItemRow {
+            guid: 1,
+            entry: 501,
+            stack: 1,
+            pack: 1,
+            sort: 1,
+            expire_tm: 0,
+            is_locked: false,
+            grid: 0,
+            attrs: Default::default(),
+            enchantments: Default::default(),
+        };
+        store
+            .save_kill(role.id, 1, 0, 1, 0, vec![original.clone()], vec![(1, 5)])
+            .await
+            .unwrap();
+        let receipt = EconomyCommit {
+            operation_id: "kill-afk-1".into(),
+            actor_account: role.account.clone(),
+            actor_role: role.id,
+            command_kind: "cd13a/kill-reward".into(),
+            request_fingerprint: "request".into(),
+            source_key: "kill:afk:1".into(),
+            intent_hash: "intent".into(),
+            intent_payload: b"{}".to_vec(),
+            outcome: b"{}".to_vec(),
+            child_receipts: Vec::new(),
+            before_revisions: "[]".into(),
+            after_revisions: "[]".into(),
+            leg_count: 3,
+            effective_utc_ms: 1,
+        };
+        assert!(store
+            .save_kill_with_task_receipt(
+                role.id,
+                2,
+                10,
+                2,
+                20,
+                Vec::new(),
+                vec![(1, 9)],
+                receipt,
+                None,
+                None,
+                Some(WildAfkUpdate {
+                    expected: Some(vec![7]),
+                    next: vec![8],
+                }),
+            )
+            .await
+            .is_err());
+        let saved = store.get(role.id).await.unwrap().unwrap();
+        assert_eq!(
+            (saved.level, saved.exp, saved.job_level, saved.job_exp),
+            (1, 0, 1, 0)
+        );
+        assert_eq!(store.load_items(role.id).await.unwrap(), vec![original]);
+        assert_eq!(store.load_currency(role.id).await.unwrap(), vec![(1, 5)]);
+        assert_eq!(store.load_wild_afk(role.id).await.unwrap(), None);
+        let receipts: i64 = db
+            .read(|conn| {
+                Ok(
+                    conn.query_row("SELECT COUNT(*) FROM operation_receipt", [], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(receipts, 0);
+    }
+
+    #[tokio::test]
+    async fn life_state_blobs_persist_and_reject_stale_revisions() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3roles-life-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db, 6);
+        let role = store
+            .create(NewRole {
+                account: "life",
+                area: 1,
+                name: "Life",
+                sex: 1,
+                career: 1000,
+                hair: 1,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.load_life_state(role.id).await.unwrap(), None);
+        store
+            .save_life_state(
+                role.id,
+                LifeStateUpdate {
+                    expected: None,
+                    restrict: vec![1, 2],
+                    runtime: vec![3, 4],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load_life_state(role.id).await.unwrap(),
+            Some((vec![1, 2], vec![3, 4]))
+        );
+        assert!(store
+            .save_life_state(
+                role.id,
+                LifeStateUpdate {
+                    expected: None,
+                    restrict: vec![9],
+                    runtime: vec![9],
+                },
+            )
+            .await
+            .is_err());
+        store
+            .save_life_state(
+                role.id,
+                LifeStateUpdate {
+                    expected: Some((vec![1, 2], vec![3, 4])),
+                    restrict: vec![5],
+                    runtime: vec![6],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load_life_state(role.id).await.unwrap(),
+            Some((vec![5], vec![6]))
+        );
+    }
+
+    #[tokio::test]
+    async fn life_job_blob_and_combined_action_are_atomic_and_revisioned() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3roles-life-job-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db, 6);
+        let role = store
+            .create(NewRole {
+                account: "life-job",
+                area: 1,
+                name: "LifeJob",
+                sex: 1,
+                career: 1000,
+                hair: 1,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.load_life_job(role.id).await.unwrap(), None);
+        store
+            .save_life_job(
+                role.id,
+                LifeJobUpdate {
+                    expected: None,
+                    next: vec![1, 2],
+                },
+            )
+            .await
+            .unwrap();
+        assert!(store
+            .save_life_job(
+                role.id,
+                LifeJobUpdate {
+                    expected: None,
+                    next: vec![9],
+                },
+            )
+            .await
+            .is_err());
+        store
+            .save_life_state(
+                role.id,
+                LifeStateUpdate {
+                    expected: None,
+                    restrict: vec![3],
+                    runtime: vec![4],
+                },
+            )
+            .await
+            .unwrap();
+        let item = ItemRow {
+            guid: 1,
+            entry: 501,
+            stack: 2,
+            pack: 1,
+            sort: 1,
+            expire_tm: 0,
+            is_locked: false,
+            grid: 0,
+            attrs: Default::default(),
+            enchantments: Default::default(),
+        };
+        let stale = store
+            .save_life_job_action(
+                role.id,
+                vec![item.clone()],
+                vec![(407, 7)],
+                None,
+                Some(LifeStateUpdate {
+                    expected: Some((vec![3], vec![4])),
+                    restrict: vec![5],
+                    runtime: vec![6],
+                }),
+                LifeJobUpdate {
+                    expected: None,
+                    next: vec![7],
+                },
+            )
+            .await;
+        assert!(stale.is_err());
+        assert!(store.load_items(role.id).await.unwrap().is_empty());
+        assert_eq!(
+            store.load_life_job(role.id).await.unwrap(),
+            Some(vec![1, 2])
+        );
+        assert_eq!(
+            store.load_life_state(role.id).await.unwrap(),
+            Some((vec![3], vec![4]))
+        );
+        store
+            .save_life_job_action(
+                role.id,
+                vec![item.clone()],
+                vec![(407, 7)],
+                None,
+                Some(LifeStateUpdate {
+                    expected: Some((vec![3], vec![4])),
+                    restrict: vec![5],
+                    runtime: vec![6],
+                }),
+                LifeJobUpdate {
+                    expected: Some(vec![1, 2]),
+                    next: vec![7],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.load_items(role.id).await.unwrap(), vec![item]);
+        assert_eq!(store.load_currency(role.id).await.unwrap(), vec![(407, 7)]);
+        assert_eq!(store.load_life_job(role.id).await.unwrap(), Some(vec![7]));
+        assert_eq!(
+            store.load_life_state(role.id).await.unwrap(),
+            Some((vec![5], vec![6]))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[tokio::test]
     async fn creates_and_reads_a_role() {
@@ -2386,6 +3167,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(version, crate::SCHEMA_VERSION);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn mvp_banks_persist_and_reject_stale_or_partial_updates() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3roles-mvp-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db, 6);
+        let role = store
+            .create(NewRole {
+                account: "mvp-bank",
+                area: 1,
+                name: "MvpBank",
+                sex: 1,
+                career: 1000,
+                hair: 0,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        let expected = store.load_mvp_info(role.id).await.unwrap();
+        assert_eq!(expected.player_id, role.id);
+        assert_eq!(expected.join_remain, None);
+        let mut next = expected;
+        next.join_remain = Some(5);
+        next.team_remain = Some(3);
+        next.first_remain = Some(3);
+        next.last_remain = Some(2);
+        next.end_num = 1;
+        next.last_time = 1234;
+        store
+            .save_mvp_info(MvpInfoUpdate { expected, next })
+            .await
+            .unwrap();
+        assert_eq!(store.load_mvp_info(role.id).await.unwrap(), next);
+
+        let mut stale = next;
+        stale.last_remain = Some(1);
+        assert!(matches!(
+            store.save_mvp_info(MvpInfoUpdate { expected, next: stale }).await,
+            Err(DbError::Commit(message)) if message.contains("revision conflict")
+        ));
+        assert_eq!(store.load_mvp_info(role.id).await.unwrap(), next);
+
+        let mut partial = next;
+        partial.team_remain = None;
+        assert!(matches!(
+            store.save_mvp_info(MvpInfoUpdate { expected: next, next: partial }).await,
+            Err(DbError::Commit(message)) if message.contains("invalid MVP")
+        ));
+        assert_eq!(store.load_mvp_info(role.id).await.unwrap(), next);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

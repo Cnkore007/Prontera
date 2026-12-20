@@ -94,20 +94,25 @@ pub fn resolve(
     }
     let mut grants = Vec::new();
     if let Some(exp) = row.get("_kEXP") {
-        let exp = exp.as_array().ok_or(Error::Resolution)?;
-        if exp.len() != 2
-            || exp[0].as_i64() != Some(1)
-            || exp[1]
-                .as_i64()
-                .is_none_or(|amount| amount <= 0 || amount > i64::from(i32::MAX))
-        {
-            return Err(Error::Resolution);
+        match exp {
+            Value::Object(empty) if empty.is_empty() => {}
+            Value::Array(exp) => {
+                if exp.len() != 2
+                    || exp[0].as_i64() != Some(1)
+                    || exp[1]
+                        .as_i64()
+                        .is_none_or(|amount| amount <= 0 || amount > i64::from(i32::MAX))
+                {
+                    return Err(Error::Resolution);
+                }
+                grants.push(Grant {
+                    entry: 100,
+                    count: exp[1].as_i64().unwrap_or(0),
+                    bind: 0,
+                });
+            }
+            _ => return Err(Error::Resolution),
         }
-        grants.push(Grant {
-            entry: 100,
-            count: exp[1].as_i64().unwrap_or(0),
-            bind: 0,
-        });
     }
     if let Some(fixed) = row.get("_kAward") {
         match fixed {
@@ -471,7 +476,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             root.join("config/AwardConfig.json"),
-            r#"{"901":[{"_kAward":[[7,2,0],[501,3,0]],"_kCondition":[[2,1,5]]}]}"#,
+            r#"{"901":[{"_kAward":[[7,2,0],[501,3,0]],"_kCondition":[[2,1,5]],"_kEXP":{}}]}"#,
         )
         .unwrap();
         std::fs::write(

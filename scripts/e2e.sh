@@ -161,7 +161,20 @@ EOF
 # Enchant: the fixed star level admits the level-1 gear, the scroll row names the enchant
 # and its cost, and one fixed EnchantIDConfig range makes the rolled attribute deterministic.
 cat > "$tmp/data/config/PublicParamConfig.json" <<'EOF'
-{"EnchantStarsLevel": [[1, 80], [2, 90]], "BaseToJobConversionPercent": 1000}
+{"EnchantStarsLevel": [[1, 80], [2, 90]], "BaseToJobConversionPercent": 1000,
+ "MvpJoinBankCap": 70, "MvpSideBankCap": 42, "VitalityInitCount": 500,
+ "VitalityExtraLimit": 5000}
+EOF
+cat > "$tmp/data/config/LifeJobConfig.json" <<'EOF'
+{"2": {"_iID": 2, "_iType": 2, "_iCondition": 0, "_iChangeConsume": []}}
+EOF
+cat > "$tmp/data/config/LifeFormulaConfig.json" <<'EOF'
+{"20001": {"_iFormulaId": 20001, "_iJobId": 2, "_iVitalitycost": 20,
+           "_kMultiverseArray": [0]}}
+EOF
+cat > "$tmp/data/config/LifeCollectionConfig.json" <<'EOF'
+{"100100": {"_iCollectionId": 100100, "_iJobId": 2, "_iVitalitycost": 7,
+            "_kMultiverseArray": [0]}}
 EOF
 cat > "$tmp/data/config/Enchantment.json" <<'EOF'
 {"7001": {"_iID": 7001, "_iItem": [621], "_kEquipType": [4], "_iStars": 1,
@@ -503,11 +516,17 @@ RUST_LOG=info ./target/debug/prontera-bot \
   --credential "e2e-password" \
   --create-role "$role" \
   --expect-max-hp 300 \
+  --expect-mvp-bank 5,3,3,3 \
+  --expect-afk \
+  --expect-life-forge \
   --expect-walk-refused \
   --expect-npc "E2E Guide" --stay-seconds 5 2>&1 | tee "$tmp/bot.log"
 
 grep -q "self max hp: 300" "$tmp/bot.log"
 grep -q "walk refused: teleported back" "$tmp/bot.log"
+grep -q "MVP bank verified: join=5 team=3 first=3 last=3" "$tmp/bot.log"
+grep -q "Bonus Time verified:" "$tmp/bot.log"
+grep -q "Life forge verified:" "$tmp/bot.log"
 grep -q "npc visible: E2E Guide" "$tmp/bot.log"
 
 RUST_LOG=info ./target/debug/prontera-bot \
@@ -757,11 +776,17 @@ RUST_LOG=info ./target/debug/prontera-bot \
   --identity "e2e-attack-$$" \
   --credential "e2e-password" \
   --strengthen-grid 3 --strengthen-num 1 --refine-grid 3 \
+  --expect-mvp-bank 5,3,3,3 \
+  --expect-afk \
+  --expect-life-forge \
   --stay-seconds 5 2>&1 | tee "$tmp/bot-upgrade.log"
 
 grep -q "strengthened: grid=3 level=1 effect=1" "$tmp/bot-upgrade.log"
 grep -q "refined: grid=3 level=1 effect=1 luck=0" "$tmp/bot-upgrade.log"
 grep -q "player power: normal=510 season=0 history=510" "$tmp/bot-upgrade.log"
+grep -q "MVP bank verified: join=5 team=3 first=3 last=3" "$tmp/bot-upgrade.log"
+grep -q "Bonus Time verified:" "$tmp/bot-upgrade.log"
+grep -q "Life forge verified:" "$tmp/bot-upgrade.log"
 
 # A fresh role casts the buff-only skill 5003701 on itself: 9104 is a periodic damage tick,
 # 9101 adds attributes, and 9102 is a 20% Max HP shield (60 at 300 HP). The aggressive monster

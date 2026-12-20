@@ -3,7 +3,7 @@
 //! Mirrors `CardService` sockets and `EquipmentStunts.ActiveCards`. A socketed card keeps its
 //! item row and uses `grid = -(equipGrid * 10 + socket)`; no second copy of its state exists.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::{item_base_info, FunctionContext, ItemRow, RoleInWorld};
 use ro3_data::GameData;
@@ -441,9 +441,13 @@ fn weapon_socket_active(
     true
 }
 
-/// Active socketed-card raw attributes (`EquipmentStunts.ActiveCards` plus the stat sheet's
-/// CardConfig/CardUpgradeConfig loop). Ids 1..6 are split into base stats by the caller.
-pub(super) fn attributes(data: &GameData, career: i32, items: &[ItemRow]) -> Vec<(i64, f64)> {
+/// The socketed copies whose gear is active, shared by attributes and skill grants.
+/// Fashion cards remain active without worn gear; weapon sockets follow the career form.
+fn active_cards<'a>(
+    data: &'a GameData,
+    career: i32,
+    items: &'a [ItemRow],
+) -> impl Iterator<Item = &'a ItemRow> {
     let mut main = 0;
     let mut vice = 0;
     let mut worn = HashSet::new();
@@ -456,21 +460,91 @@ pub(super) fn attributes(data: &GameData, career: i32, items: &[ItemRow]) -> Vec
             }
         }
     }
-    let mut attributes = Vec::new();
-    for card in items.iter().filter(|item| item.grid < 0) {
-        let (grid, socket) = socket_address(card.grid);
-        let fashion = data
-            .row("EquipGridConfig", i64::from(grid))
-            .is_some_and(|row| ro3_data::int(row, "_iGridCategory") == 3);
-        let active = fashion
-            || if grid > 2 {
-                worn.contains(&grid)
-            } else {
-                weapon_socket_active(data, career, grid, socket, main, vice)
+    items
+        .iter()
+        .filter(|item| item.grid < 0)
+        .filter(move |card| {
+            let (grid, socket) = socket_address(card.grid);
+            let fashion = data
+                .row("EquipGridConfig", i64::from(grid))
+                .is_some_and(|row| ro3_data::int(row, "_iGridCategory") == 3);
+            fashion
+                || if grid > 2 {
+                    worn.contains(&grid)
+                } else {
+                    weapon_socket_active(data, career, grid, socket, main, vice)
+                }
+        })
+}
+
+fn card_effect_ids(data: &GameData, card: &ItemRow) -> Vec<i64> {
+    let Some(row) = card_row(data, card.entry, item_attr(card, 502)) else {
+        return Vec::new();
+    };
+    let mut ids = ro3_data::numbers(row, "_kSkillAttribute")
+        .into_iter()
+        .filter_map(|id| (id > 0.0 && id.fract() == 0.0).then_some(id as i64))
+        .collect::<Vec<_>>();
+    if item_attr(card, 530) == 1 {
+        ids.extend(
+            ro3_data::numbers(row, "_kFlashAttribute")
+                .into_iter()
+                .filter_map(|id| (id > 0.0 && id.fract() == 0.0).then_some(id as i64)),
+        );
+    }
+    ids
+}
+
+/// Active cards' `SpecialEffectConfig` Skill(3) grants, keeping the highest row level
+/// configured for each skill group. These grants are derived, never learned allocations.
+pub(super) fn skill_grants(data: &GameData, career: i32, items: &[ItemRow]) -> HashMap<i32, i32> {
+    let mut granted = HashMap::new();
+    for card in active_cards(data, career, items) {
+        for effect_id in card_effect_ids(data, card) {
+            let Some(effect) = data.row("SpecialEffectConfig", effect_id) else {
+                continue;
             };
-        if !active {
-            continue;
+            let Some(operations) = effect
+                .get("_kSpecialEffect")
+                .and_then(|value| value.as_array())
+            else {
+                continue;
+            };
+            for operation in operations {
+                let Some(operation) = operation.as_array().filter(|op| op.len() == 2) else {
+                    continue;
+                };
+                if ro3_data::int_value(&operation[0]) != Some(3) {
+                    continue;
+                }
+                let row_id = operation[1].as_i64().or_else(|| {
+                    operation[1]
+                        .as_str()
+                        .and_then(|text| text.trim().parse::<i64>().ok())
+                });
+                let Some(row_id) = row_id else {
+                    continue;
+                };
+                let Some(skill) = data.row("SkillConfig", row_id) else {
+                    continue;
+                };
+                let group = ro3_data::int(skill, "_iSkillID") as i32;
+                let level = ro3_data::int(skill, "_iLevel") as i32;
+                if group > 0 && level > 0 {
+                    let slot = granted.entry(group).or_insert(0);
+                    *slot = (*slot).max(level);
+                }
+            }
         }
+    }
+    granted
+}
+
+/// Active socketed-card raw attributes (`EquipmentStunts.ActiveCards` plus the stat sheet's
+/// CardConfig/CardUpgradeConfig loop). Ids 1..6 are split into base stats by the caller.
+pub(super) fn attributes(data: &GameData, career: i32, items: &[ItemRow]) -> Vec<(i64, f64)> {
+    let mut attributes = Vec::new();
+    for card in active_cards(data, career, items) {
         let Some(row) = card_row(data, card.entry, item_attr(card, 502)) else {
             continue;
         };
@@ -526,5 +600,127 @@ pub(super) fn storage_pack(data: &GameData, items: &[ItemRow]) -> DbStoragePack 
     }
     DbStoragePack {
         card_info: card_info.into_iter().collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(guid: i64, entry: i32, grid: i32) -> ItemRow {
+        ItemRow {
+            guid,
+            entry,
+            stack: 1,
+            pack: if grid == 0 { 1 } else { 2 },
+            sort: guid,
+            expire_tm: 0,
+            is_locked: false,
+            grid,
+            attrs: Default::default(),
+            enchantments: Default::default(),
+        }
+    }
+
+    #[test]
+    fn skill_grants_follow_active_sockets_effects_and_highest_skill_level() {
+        let root = crate::tests::checkpoint_fixture_root();
+        let _cleanup = crate::tests::TestRoot(root.clone());
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        for (table, value) in [
+            (
+                "ItemConfig",
+                serde_json::json!({
+                    "620": {"_iID": 620, "_iType": 5, "_iEquipPart": 4},
+                    "700": {"_iID": 700, "_iType": 4, "_iSubType": 400, "_iCardPart": 3},
+                    "701": {"_iID": 701, "_iType": 4, "_iSubType": 400, "_iCardPart": 8},
+                    "702": {"_iID": 702, "_iType": 4, "_iSubType": 400, "_iCardPart": 3}
+                }),
+            ),
+            (
+                "EquipGridConfig",
+                serde_json::json!({
+                    "3": {"_iID": 3, "_iGridCategory": 1},
+                    "8": {"_iID": 8, "_iGridCategory": 3}
+                }),
+            ),
+            (
+                "CardConfig",
+                serde_json::json!({
+                    "1": {"_iID": 1, "_iCardID": 700, "_iTier": 0,
+                        "_kSkillAttribute": [10], "_kFlashAttribute": [11]},
+                    "2": {"_iID": 2, "_iCardID": 701, "_iTier": 0,
+                        "_kSkillAttribute": [12]},
+                    "3": {"_iID": 3, "_iCardID": 702, "_iTier": 0,
+                        "_kSkillAttribute": [13]},
+                    "4": {"_iID": 4, "_iCardID": 700, "_iTier": 1,
+                        "_kSkillAttribute": [14]}
+                }),
+            ),
+            (
+                "SpecialEffectConfig",
+                serde_json::json!({
+                    "10": {"_iID": 10, "_kSpecialEffect": [
+                        [3, 1001], [3, "1002"], [1, 5], [3, 9999], [3, 1003, 7], [3, 1007]]},
+                    "11": {"_iID": 11, "_kSpecialEffect": [[3, 1003]]},
+                    "12": {"_iID": 12, "_kSpecialEffect": [[3, 1004]]},
+                    "13": {"_iID": 13, "_kSpecialEffect": [[3, 1005]]},
+                    "14": {"_iID": 14, "_kSpecialEffect": [[3, 1006]]}
+                }),
+            ),
+            (
+                "SkillConfig",
+                serde_json::json!({
+                    "1001": {"_iID": 1001, "_iSkillID": 20044, "_iLevel": 1},
+                    "1002": {"_iID": 1002, "_iSkillID": 20044, "_iLevel": 2},
+                    "1003": {"_iID": 1003, "_iSkillID": 20045, "_iLevel": 1},
+                    "1004": {"_iID": 1004, "_iSkillID": 20046, "_iLevel": 1},
+                    "1005": {"_iID": 1005, "_iSkillID": 20047, "_iLevel": 0},
+                    "1006": {"_iID": 1006, "_iSkillID": 20048, "_iLevel": 3},
+                    "1007": {"_iID": 1007, "_iSkillID": 0, "_iLevel": 1}
+                }),
+            ),
+        ] {
+            std::fs::write(
+                root.join(format!("config/{table}.json")),
+                serde_json::to_vec(&value).unwrap(),
+            )
+            .unwrap();
+        }
+        let data = GameData::load(&root);
+        let mut card = item(1, 700, -31);
+        card.attrs.insert(502, 0);
+        card.attrs.insert(530, 1);
+        let mut fashion = item(2, 701, -81);
+        fashion.attrs.insert(502, 0);
+        let mut other = item(3, 702, -32);
+        other.attrs.insert(502, 0);
+        let mut items = vec![item(4, 620, 3), card, fashion, other, item(5, 700, 0)];
+
+        assert_eq!(
+            skill_grants(&data, 1000, &items),
+            HashMap::from([(20_044, 2), (20_045, 1), (20_046, 1)])
+        );
+        items.retain(|item| item.guid != 4);
+        assert_eq!(
+            skill_grants(&data, 1000, &items),
+            HashMap::from([(20_046, 1)])
+        );
+        items.push(item(4, 620, 3));
+        items
+            .iter_mut()
+            .find(|item| item.guid == 1)
+            .unwrap()
+            .attrs
+            .insert(502, 1);
+        assert_eq!(
+            skill_grants(&data, 1000, &items),
+            HashMap::from([(20_046, 1), (20_048, 3)])
+        );
+        items.retain(|item| item.guid != 2);
+        assert_eq!(
+            skill_grants(&data, 1000, &items),
+            HashMap::from([(20_048, 3)])
+        );
     }
 }

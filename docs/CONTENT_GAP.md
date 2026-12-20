@@ -40,10 +40,13 @@
 
 ### 基础活动
 
-- [x] 17 个 MVP 的基础闭环：沿用场景刷新组，MVPConfig 识别、击杀归属、终结奖励与普通掉落同事务提交，43009/43013/43014 同步；首刀/参与/稀有/排名奖励保持关闭。
+- [x] 17 个 MVP 的基础闭环：沿用场景刷新组，MVPConfig 识别、击杀归属、终结奖励与普通掉落同事务提交，43009/43013/43014 同步；Schema v53 接入 43011 共享奖励池、05:00 跨日补充与击杀原子扣减（客户端上限 70/42）。首刀/参与/稀有/排名奖励保持关闭。
+- [x] Bonus Time 核心闭环：Schema v54 持久化 5035 数据、05:00 时钟/毫秒余量、每日补充与上限、10 秒击杀监控、43401/43403–43412 面板、MVP 仇恨暂停、野外普通怪物资格与环境 1 掉落、106901 日计数、击杀记录/快照与原子 CAS；43405/43408 按上游拒绝。
+- [x] vigor 基础锻造：Schema v55 持久化 DBLifeJobInfo；5010 职业资产、33501 切换、33506 配方学习、33510/33504 基础锻造、33513/33514 活力成本查询已接入。材料、currency 407 优先、1004 限制、职业经验、106906 与背包同事务提交，失败不变更在线状态。
+- [ ] vigor 完整生活职业：采集节点/小游戏、称号与生活技能改价、免费活力概率、材料返还是独立切片；当前锻造明确使用基础成本且不应用称号技能。
 - [x] 七日签到：按本地民事日期统计登录天数、5013/82951 同步、82975/82976 一次性领取与原子奖励提交。
 - [x] 简单日常与新手成长奖励：05:00 日常重置、任务完成活跃度、31178 阶段奖励、33830 成长等级奖励与原子领取。
-- [x] 60 个日常活动按 `DailyActivityConfig` 通用模板接入任务进度与活跃度；复杂玩法继续关闭。
+- [x] 60 个日常活动按 `DailyActivityConfig` 通用模板接入任务进度与活跃度；复杂玩法继续关闭。周活动中的日计数任务（Bonus Time/vigor/caravan）每日重新发布，周完成次数保留到周一 05:00。
 
 ### 社交
 
@@ -69,7 +72,7 @@
 - [x] 脚本化 actors 运行时：`InstanceScript` 持有 `SceneActors`，步骤开始/推进同步 actor，AOI 进入/离开与重连快照接入，buff 增删复用现有广播，32700 支持活跃/退休 UID，结算与实例清理销毁 actor。`parse_scene` 不再一律拒绝 actor；14 个脚本测试加 1 个 LoopState 集成测试覆盖生成、UID、AOI、交互、退休与清理。
 - [x] 脚本化 slide/shuffle 运行时：按上游解析并校验 side/down、bell/hidden/swaps/lanes/speed/after/say/ring/cat，LoopState 已接入滑动命令/结束清理、Katie 行走/swap/rings/say 调度、死亡/离场/断线清理；36 个脚本测试覆盖边界、重复触发、延时续关、ignore、interaction、reaction 与失败原子性。interaction 完成匹配、shell-game 换位后 Bell 消歧、reaction buff/聊天提交已接入普通 NPC、场景 Actor 与步骤启动路径；`leavesAfterClear` 按上游推断的 30403 后 5 秒走既有 30402 重试 ejection。1000201/3120402/3120703 已进入脚本目录；实际进入仍由 `validate_scripted_scene` 按地图、NPC/交互配置与 actor 数据失败关闭。区域触发改用上游圆形/旋转矩形精确几何，不再使用任务报告的宽松近邻判定。
 - [x] 脚本化 shelter：3120702 的 Cleansing Light 已接入，按上游每 20 秒周期、首次 10 秒预警、预警后 4 秒攻击；预警发送 4370002 并让 Boss busy， strike 只命中不在 Pyramid 阴影内的已加载存活成员。阴影采用 boss→cover 后方、全宽 1.5 米、深度 6 米几何；步骤清理/离场取消时钟，Boss 缺失停止循环。36 个脚本测试与 1 个 LoopState 集成测试覆盖解析、校验、几何、时钟、busy、遮挡与暴露命中。
-- [ ] 其余脚本机制（seek、cannon、ride/drive、companions）、raid trial、塔；含未支持机制的 actor 场景继续失败关闭。逐场景状态、依赖与建议顺序见 [SCRIPTED_GAPS.md](SCRIPTED_GAPS.md)。
+- [ ] 其余脚本机制（cannon、ride/drive、companions）、raid trial、塔；含未支持机制的 actor 场景继续失败关闭。逐场景状态、依赖与建议顺序见 [SCRIPTED_GAPS.md](SCRIPTED_GAPS.md)。
 
 ### 公会基础
 

@@ -291,7 +291,18 @@ impl SkillIndex {
             .is_some_and(|row| row.basic_type == 1)
     }
 
-    fn wheel(&self, role: &RoleRow, plan: &SkillPlan) -> SkillWheel {
+    fn learned_with_grants(
+        &self,
+        role: &RoleRow,
+        assignments: &HashMap<i32, SkillData>,
+        granted: &HashMap<i32, i32>,
+        group: i32,
+    ) -> i32 {
+        self.learned_from_assignments(role, assignments, group)
+            .max(granted.get(&group).copied().unwrap_or(0))
+    }
+
+    fn wheel(&self, role: &RoleRow, plan: &SkillPlan, granted: &HashMap<i32, i32>) -> SkillWheel {
         let mut wheel = SkillWheel {
             atk_skill_id: self.normal_attack(role.career),
             ..Default::default()
@@ -315,7 +326,7 @@ impl SkillIndex {
             if slot > BAR_SLOTS as i32 {
                 break;
             }
-            let level = self.learned_from_assignments(role, &plan.skill_assigns, *group);
+            let level = self.learned_with_grants(role, &plan.skill_assigns, granted, *group);
             if level > 0 && self.active(*group) {
                 if let Some(id) = self.real_id(*group, level) {
                     wheel.whell_skills.insert(
@@ -341,7 +352,7 @@ impl SkillIndex {
                     continue;
                 }
                 let level =
-                    self.learned_from_assignments(role, &plan.skill_assigns, skill.skill_id);
+                    self.learned_with_grants(role, &plan.skill_assigns, granted, skill.skill_id);
                 if let Some(id) = self.real_id(skill.skill_id, level.max(skill.skill_level)) {
                     wheel.whell_skills.insert(
                         index as i32 + 1,
@@ -457,7 +468,7 @@ pub fn fresh(index: &SkillIndex, role: &RoleRow) -> DbSkillData {
             .map(|(rank, value)| (rank, value.max(0)))
             .collect();
         if plan_index == 0 {
-            let wheel = index.wheel(role, &plan);
+            let wheel = index.wheel(role, &plan, &HashMap::new());
             plan.manual_load_skill = loads_from_wheel(index, &wheel);
             state.skill_wheel = Some(wheel.clone());
             state.origin_skill_wheel = Some(wheel);
@@ -467,7 +478,47 @@ pub fn fresh(index: &SkillIndex, role: &RoleRow) -> DbSkillData {
     state
 }
 
-pub fn normalize(index: &SkillIndex, role: &RoleRow, state: &mut DbSkillData) -> bool {
+fn reconcile_loads(
+    index: &SkillIndex,
+    role: &RoleRow,
+    plan: &mut SkillPlan,
+    granted: &HashMap<i32, i32>,
+) {
+    for skill in plan
+        .manual_load_skill
+        .iter_mut()
+        .chain(plan.auto_load_skill.iter_mut())
+        .chain(plan.skill_queue.values_mut())
+    {
+        if skill.skill_id > 0 {
+            let learned =
+                index.learned_with_grants(role, &plan.skill_assigns, granted, skill.skill_id);
+            if learned <= 0 {
+                skill.skill_id = 0;
+                skill.skill_level = 0;
+            } else {
+                skill.skill_level = skill.skill_level.clamp(1, learned);
+            }
+        }
+    }
+    plan.skill_queue.retain(|_, skill| skill.skill_id > 0);
+    if plan.skill_queue.is_empty() {
+        plan.skill_queue.insert(0, SkillData::default());
+    }
+    if plan.manual_load_skill.is_empty() {
+        plan.manual_load_skill.push(SkillData::default());
+    }
+    if plan.auto_load_skill.is_empty() {
+        plan.auto_load_skill.push(SkillData::default());
+    }
+}
+
+pub fn normalize(
+    index: &SkillIndex,
+    role: &RoleRow,
+    state: &mut DbSkillData,
+    granted: &HashMap<i32, i32>,
+) -> bool {
     let before = state.encode_to_vec();
     let fresh = fresh(index, role);
     state.max_plan_count = PLAN_COUNT as i32;
@@ -498,49 +549,73 @@ pub fn normalize(index: &SkillIndex, role: &RoleRow, state: &mut DbSkillData) ->
             .into_iter()
             .map(|(rank, value)| (rank, value.max(0)))
             .collect();
-        for skill in plan
-            .manual_load_skill
-            .iter_mut()
-            .chain(plan.auto_load_skill.iter_mut())
-            .chain(plan.skill_queue.values_mut())
-        {
-            if skill.skill_id > 0 {
-                let learned =
-                    index.learned_from_assignments(role, &plan.skill_assigns, skill.skill_id);
-                if learned <= 0 {
-                    skill.skill_id = 0;
-                    skill.skill_level = 0;
-                } else {
-                    skill.skill_level = skill.skill_level.clamp(1, learned);
-                }
-            }
-        }
-        plan.skill_queue.retain(|_, skill| skill.skill_id > 0);
-        if plan.skill_queue.is_empty() {
-            plan.skill_queue.insert(0, SkillData::default());
-        }
-        if plan.manual_load_skill.is_empty() {
-            plan.manual_load_skill.push(SkillData::default());
-        }
-        if plan.auto_load_skill.is_empty() {
-            plan.auto_load_skill.push(SkillData::default());
-        }
+        reconcile_loads(index, role, plan, granted);
     }
     let selected = state.skill_assign_plans[state.current_plan_index as usize].clone();
-    let wheel = index.wheel(role, &selected);
+    let wheel = index.wheel(role, &selected, granted);
     state.skill_wheel = Some(wheel.clone());
     state.origin_skill_wheel = Some(wheel);
     state.encode_to_vec() != before
 }
 
-pub fn learned_level(index: &SkillIndex, role: &RoleRow, state: &DbSkillData, group: i32) -> i32 {
+/// The client-visible plans (`SkillService.Shown`): derived card grants are listed in the
+/// selected plan and skill list only for this sync. The stored plans never learn them.
+pub fn shown(
+    index: &SkillIndex,
+    role: &RoleRow,
+    stored: &DbSkillData,
+    granted: &HashMap<i32, i32>,
+) -> DbSkillData {
+    let mut state = stored.clone();
+    let mut skill_list = stored.skill_list.clone();
+    let mut groups = granted.keys().copied().collect::<Vec<_>>();
+    groups.sort_unstable();
+    for group in groups {
+        if !skill_list.contains(&group) {
+            skill_list.push(group);
+        }
+    }
+    state.skill_list = skill_list;
+    for plan in &mut state.skill_assign_plans {
+        reconcile_loads(index, role, plan, granted);
+    }
+    if let Some(plan) = state
+        .skill_assign_plans
+        .get_mut(state.current_plan_index as usize)
+    {
+        for (&group, &level) in granted {
+            let assigned = plan.skill_assigns.entry(group).or_default();
+            assigned.skill_id = group;
+            assigned.skill_level = assigned.skill_level.max(level);
+        }
+    }
+    let Some(selected) = state
+        .skill_assign_plans
+        .get(state.current_plan_index as usize)
+        .cloned()
+    else {
+        return state;
+    };
+    let wheel = index.wheel(role, &selected, granted);
+    state.skill_wheel = Some(wheel.clone());
+    state.origin_skill_wheel = Some(wheel);
+    state
+}
+
+pub fn learned_level(
+    index: &SkillIndex,
+    role: &RoleRow,
+    state: &DbSkillData,
+    granted: &HashMap<i32, i32>,
+    group: i32,
+) -> i32 {
     let Some(plan) = state
         .skill_assign_plans
         .get(state.current_plan_index as usize)
     else {
         return 0;
     };
-    index.learned_from_assignments(role, &plan.skill_assigns, group)
+    index.learned_with_grants(role, &plan.skill_assigns, granted, group)
 }
 
 pub fn spent_points(index: &SkillIndex, role: &RoleRow, state: &DbSkillData) -> i32 {
@@ -564,13 +639,14 @@ pub fn learned_row_level(
     index: &SkillIndex,
     role: &RoleRow,
     state: &DbSkillData,
+    granted: &HashMap<i32, i32>,
     row_id: i32,
 ) -> Option<i32> {
     let row = index.row(row_id)?;
     if row.basic_type == 0 {
         return Some(0);
     }
-    let learned = learned_level(index, role, state, row.group);
+    let learned = learned_level(index, role, state, granted, row.group);
     (learned >= row.level).then_some(row.level)
 }
 
@@ -634,6 +710,7 @@ pub fn load_skill(
     index: &SkillIndex,
     role: &RoleRow,
     state: &mut DbSkillData,
+    granted: &HashMap<i32, i32>,
     req: &SkillLoadReq,
 ) -> SkillLoadResp {
     let mut result = ERROR_PARAMETER;
@@ -653,23 +730,37 @@ pub fn load_skill(
         };
     };
     let assignments = plan.skill_assigns.clone();
-    let initial_wheel = index.wheel(role, plan);
+    let mut visible_plan = plan.clone();
+    reconcile_loads(index, role, &mut visible_plan, granted);
+    let initial_wheel = index.wheel(role, &visible_plan, granted);
+    let mut visible_list = if req.is_manual {
+        visible_plan.manual_load_skill.clone()
+    } else {
+        visible_plan.auto_load_skill.clone()
+    };
     let list = if req.is_manual {
         &mut plan.manual_load_skill
     } else {
         &mut plan.auto_load_skill
     };
-    if req.is_manual && list.iter().all(|skill| skill.skill_id == 0) {
-        *list = loads_from_wheel(index, &initial_wheel);
+    if req.is_manual && visible_list.iter().all(|skill| skill.skill_id == 0) {
+        let loads = loads_from_wheel(index, &initial_wheel);
+        *list = loads.clone();
+        visible_list = loads;
     }
     let group = req.info.as_ref().map(|info| info.skill_id).unwrap_or(0);
     let op =
         SkillLoadOperation::try_from(req.op_type).unwrap_or(SkillLoadOperation::SkillLoadOpNone);
     match op {
         SkillLoadOperation::SkillLoadOpUnload => {
-            if req.socket_num as usize >= list.len()
-                || list[req.socket_num as usize].skill_id != group
-                || (req.is_manual && list.iter().filter(|skill| skill.skill_id > 0).count() <= 1)
+            if req.socket_num as usize >= visible_list.len()
+                || visible_list[req.socket_num as usize].skill_id != group
+                || (req.is_manual
+                    && visible_list
+                        .iter()
+                        .filter(|skill| skill.skill_id > 0)
+                        .count()
+                        <= 1)
             {
                 return SkillLoadResp {
                     result,
@@ -686,7 +777,7 @@ pub fn load_skill(
                     is_manual: req.is_manual,
                 };
             };
-            let learned = index.learned_from_assignments(role, &assignments, group);
+            let learned = index.learned_with_grants(role, &assignments, granted, group);
             if group <= 0
                 || learned <= 0
                 || !index.active(group)
@@ -701,8 +792,8 @@ pub fn load_skill(
                         .as_ref()
                         .map(|info| info.skill_id)
                         .unwrap_or(0);
-                    if req.socket_num as usize >= list.len()
-                        || list[req.socket_num as usize].skill_id != replace
+                    if req.socket_num as usize >= visible_list.len()
+                        || visible_list[req.socket_num as usize].skill_id != replace
                     {
                         return SkillLoadResp {
                             result,
@@ -726,8 +817,9 @@ pub fn load_skill(
         SkillLoadOperation::SkillLoadOpNone => {}
     }
     if result == 0 {
-        let selected = plan.clone();
-        let wheel = index.wheel(role, &selected);
+        let mut selected = plan.clone();
+        reconcile_loads(index, role, &mut selected, granted);
+        let wheel = index.wheel(role, &selected, granted);
         state.skill_wheel = Some(wheel.clone());
         state.origin_skill_wheel = Some(wheel);
     }
@@ -742,6 +834,7 @@ pub fn switch_plan(
     req: &SwitchPlanReq,
     index: &SkillIndex,
     role: &RoleRow,
+    granted: &HashMap<i32, i32>,
 ) -> SwitchPlanResp {
     if req.plan < 0 || req.plan as usize >= PLAN_COUNT {
         return SwitchPlanResp {
@@ -752,7 +845,7 @@ pub fn switch_plan(
     }
     state.current_plan_index = req.plan;
     let selected = state.skill_assign_plans[req.plan as usize].clone();
-    let wheel = index.wheel(role, &selected);
+    let wheel = index.wheel(role, &selected, granted);
     state.skill_wheel = Some(wheel.clone());
     state.origin_skill_wheel = Some(wheel);
     SwitchPlanResp {
@@ -766,6 +859,7 @@ pub fn reset_plan(
     index: &SkillIndex,
     role: &RoleRow,
     state: &mut DbSkillData,
+    granted: &HashMap<i32, i32>,
     req: &SkillResetReq,
 ) -> SkillResetResp {
     if req.plan < 0 || req.plan as usize >= PLAN_COUNT {
@@ -798,7 +892,7 @@ pub fn reset_plan(
         .collect();
     if req.plan == state.current_plan_index {
         let selected = plan.clone();
-        let wheel = index.wheel(role, &selected);
+        let wheel = index.wheel(role, &selected, granted);
         state.skill_wheel = Some(wheel.clone());
         state.origin_skill_wheel = Some(wheel);
     }
@@ -951,7 +1045,9 @@ mod tests {
                 json!({
                     "1000001":{"_iID":1000001,"_iSkillID":10000,"_iLevel":1,"_iMode":0,"_iMaxLevel":1,"_iBasicType":1,"_iIsNormalAtk":1},
                     "1000101":{"_iID":1000101,"_iSkillID":10001,"_iLevel":1,"_iMode":0,"_iMaxLevel":3,"_iBasicType":1,"_iInitialLevel":1},
-                    "1000102":{"_iID":1000102,"_iSkillID":10001,"_iLevel":2,"_iMode":0,"_iMaxLevel":3,"_iBasicType":1,"_iInitialLevel":1,"_kPreSkillRequired":[[10000,1]]}
+                    "1000102":{"_iID":1000102,"_iSkillID":10001,"_iLevel":2,"_iMode":0,"_iMaxLevel":3,"_iBasicType":1,"_iInitialLevel":1,"_kPreSkillRequired":[[10000,1]]},
+                    "1000201":{"_iID":1000201,"_iSkillID":10002,"_iLevel":1,"_iMode":0,"_iMaxLevel":2,"_iBasicType":1},
+                    "1000202":{"_iID":1000202,"_iSkillID":10002,"_iLevel":2,"_iMode":0,"_iMaxLevel":2,"_iBasicType":1}
                 }),
             ),
             (
@@ -1015,13 +1111,14 @@ mod tests {
         let index = SkillIndex::new(&data);
         let role = role();
         let mut state = fresh(&index, &role);
+        let granted = HashMap::new();
         assert_eq!(state.skill_assign_plans.len(), 5);
         assert_eq!(state.skill_list, vec![10000, 10001]);
         assert_eq!(state.skill_assign_plans[0].skill_points[&1], 1);
-        assert_eq!(learned_level(&index, &role, &state, 10001), 1);
-        normalize(&index, &role, &mut state);
+        assert_eq!(learned_level(&index, &role, &state, &granted, 10001), 1);
+        normalize(&index, &role, &mut state, &granted);
         let once = state.clone();
-        normalize(&index, &role, &mut state);
+        normalize(&index, &role, &mut state, &granted);
         assert_eq!(state, once);
     }
 
@@ -1031,6 +1128,7 @@ mod tests {
         let index = SkillIndex::new(&data);
         let role = role();
         let mut state = fresh(&index, &role);
+        let granted = HashMap::new();
         let mut req = SkillGrowthSkillPlanUpdateReq {
             plan: 0,
             level_up_list: HashMap::from([(
@@ -1042,7 +1140,7 @@ mod tests {
             )]),
         };
         assert_eq!(update_plan(&index, &role, &mut state, &req), 0);
-        assert_eq!(learned_level(&index, &role, &state, 10001), 2);
+        assert_eq!(learned_level(&index, &role, &state, &granted, 10001), 2);
         req.level_up_list.insert(
             10001,
             SkillData {
@@ -1073,6 +1171,7 @@ mod tests {
         let index = SkillIndex::new(&data);
         let role = role();
         let mut state = fresh(&index, &role);
+        let granted = HashMap::new();
         let req = SkillLoadReq {
             op_type: SkillLoadOperation::SkillLoadOpLoad as i32,
             is_manual: true,
@@ -1083,12 +1182,129 @@ mod tests {
             }),
             replace_info: None,
         };
-        assert_eq!(load_skill(&index, &role, &mut state, &req).result, 0);
+        assert_eq!(
+            load_skill(&index, &role, &mut state, &granted, &req).result,
+            0
+        );
         assert_eq!(
             state.skill_assign_plans[0].manual_load_skill[1].skill_id,
             10001
         );
-        assert_eq!(learned_row_level(&index, &role, &state, 1000101), Some(1));
-        assert_eq!(learned_row_level(&index, &role, &state, 1000102), None);
+        assert_eq!(
+            learned_row_level(&index, &role, &state, &granted, 1000101),
+            Some(1)
+        );
+        assert_eq!(
+            learned_row_level(&index, &role, &state, &granted, 1000102),
+            None
+        );
+    }
+
+    #[test]
+    fn replacing_a_revoked_card_slot_uses_the_visible_bar() {
+        let data = data();
+        let index = SkillIndex::new(&data);
+        let role = role();
+        let granted = HashMap::from([(10_002, 2)]);
+        let mut state = fresh(&index, &role);
+        let load_card = SkillLoadReq {
+            op_type: SkillLoadOperation::SkillLoadOpLoad as i32,
+            is_manual: true,
+            socket_num: 1,
+            info: Some(SkillData {
+                skill_id: 10_002,
+                skill_level: 1,
+            }),
+            replace_info: None,
+        };
+        assert_eq!(
+            load_skill(&index, &role, &mut state, &granted, &load_card).result,
+            0
+        );
+        let visible = shown(&index, &role, &state, &HashMap::new());
+        assert_eq!(
+            visible.skill_assign_plans[0].manual_load_skill[1].skill_id,
+            0
+        );
+
+        let replace = SkillLoadReq {
+            op_type: SkillLoadOperation::SkillLoadOpReplace as i32,
+            is_manual: true,
+            socket_num: 1,
+            info: Some(SkillData {
+                skill_id: 10_001,
+                skill_level: 1,
+            }),
+            replace_info: Some(SkillData::default()),
+        };
+        assert_eq!(
+            load_skill(&index, &role, &mut state, &HashMap::new(), &replace).result,
+            0
+        );
+        assert_eq!(
+            state.skill_assign_plans[0].manual_load_skill[1].skill_id,
+            10_001
+        );
+    }
+
+    #[test]
+    fn card_grants_survive_reconciliation_but_are_not_saved_as_learned_skills() {
+        let data = data();
+        let index = SkillIndex::new(&data);
+        let role = role();
+        let granted = HashMap::from([(10_002, 2)]);
+        let mut state = fresh(&index, &role);
+        for (is_manual, socket_num, level) in [(true, 1, 2), (false, 2, 1)] {
+            let req = SkillLoadReq {
+                op_type: SkillLoadOperation::SkillLoadOpLoad as i32,
+                is_manual,
+                socket_num,
+                info: Some(SkillData {
+                    skill_id: 10_002,
+                    skill_level: level,
+                }),
+                replace_info: None,
+            };
+            assert_eq!(
+                load_skill(&index, &role, &mut state, &granted, &req).result,
+                0
+            );
+        }
+        normalize(&index, &role, &mut state, &granted);
+        let stored = state.clone();
+        let plan = &stored.skill_assign_plans[0];
+        assert_eq!(plan.manual_load_skill[1].skill_id, 10_002);
+        assert_eq!(plan.auto_load_skill[2].skill_level, 1);
+        assert!(!plan.skill_assigns.contains_key(&10_002));
+
+        let visible = shown(&index, &role, &stored, &granted);
+        assert!(visible.skill_list.contains(&10_002));
+        assert_eq!(
+            visible.skill_assign_plans[0].skill_assigns[&10_002].skill_level,
+            2
+        );
+        assert_eq!(
+            visible.skill_wheel.as_ref().unwrap().whell_skills[&2].skill_config_id,
+            1000202
+        );
+
+        let revoked = shown(&index, &role, &stored, &HashMap::new());
+        assert!(!revoked.skill_list.contains(&10_002));
+        assert!(!revoked.skill_assign_plans[0]
+            .skill_assigns
+            .contains_key(&10_002));
+        assert_eq!(
+            revoked.skill_assign_plans[0].manual_load_skill[1].skill_id,
+            0
+        );
+        assert_eq!(revoked.skill_assign_plans[0].auto_load_skill[2].skill_id, 0);
+        assert_eq!(
+            learned_row_level(&index, &role, &stored, &HashMap::new(), 1000201),
+            None
+        );
+
+        normalize(&index, &role, &mut state, &HashMap::new());
+        assert_eq!(state.skill_assign_plans[0].manual_load_skill[1].skill_id, 0);
+        assert_eq!(state.skill_assign_plans[0].auto_load_skill[2].skill_id, 0);
     }
 }
