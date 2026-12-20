@@ -1,0 +1,11 @@
+/target
+/data
+/prontera.toml
+*.db
+*.db-shm
+*.db-wal
+/localization/**/report.json
+*.json.tmp
+.DS_Store
+/dist
+mono_crash.*.json

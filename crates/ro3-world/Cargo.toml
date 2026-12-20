@@ -1,0 +1,27 @@
+[package]
+name = "ro3-world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Single-threaded game loop, sessions, roles, scenes and AOI"
+
+[dependencies]
+ro3-metrics = { path = "../ro3-metrics" }
+ro3-proto = { path = "../ro3-proto" }
+ro3-crypto = { path = "../ro3-crypto" }
+ro3-db = { path = "../ro3-db" }
+ro3-data = { path = "../ro3-data" }
+ro3-micro = { path = "../ro3-micro" }
+ro3-net = { path = "../ro3-net" }
+bytes.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+rand.workspace = true
+rmpv.workspace = true
+rusqlite.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true

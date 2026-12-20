@@ -1,0 +1,2388 @@
+//! Role storage: creation, lookup, position and settings.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::{Db, DbError, EconomyAppend, EconomyCommit, SPAWN_SCENE_ENTRY, SPAWN_X, SPAWN_Z};
+use rusqlite::OptionalExtension;
+
+/// Where a new role starts: the scene's born point, or the client's default spawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spawn {
+    pub scene_entry: i64,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub face: f32,
+}
+
+impl Default for Spawn {
+    fn default() -> Self {
+        Self {
+            scene_entry: SPAWN_SCENE_ENTRY,
+            x: SPAWN_X,
+            y: 0.0,
+            z: SPAWN_Z,
+            face: 0.0,
+        }
+    }
+}
+
+/// One character as stored. `Career` 1000 is Novice; `Sex` 1 male, 2 female.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoleRow {
+    pub id: i64,
+    pub account: String,
+    pub area: i32,
+    pub name: String,
+    pub sex: i32,
+    pub career: i32,
+    pub level: i32,
+    pub hair: i32,
+    pub create_time: i64,
+    pub last_login_time: i64,
+    pub scene_entry: i64,
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub pos_z: f32,
+    pub face: f32,
+    pub settings: Option<Vec<u8>>,
+    /// Progress inside the current base level (`RoleProgress.Exp`).
+    pub exp: i64,
+    /// Job level and the progress inside it (`RoleProgress.JobLevel`/`JobExp`).
+    pub job_level: i32,
+    pub job_exp: i64,
+    /// Stat points granted outside the level table (GM extras, `RoleProgress.BonusPoints`).
+    pub bonus_points: i32,
+    /// Allocated base stats STR, AGI, VIT, INT, DEX, LUK (`RoleProgress.Stats`, default 1s).
+    /// The active 5067 plan's values.
+    pub stats: [i32; 6],
+    /// The saved 5067 `BaseAttrInfo` blob (every stat plan plus the selected index).
+    pub stat_plans: Option<Vec<u8>>,
+    /// The saved `AutoDecomposeSetting` blob (5009 field 80).
+    pub auto_decompose: Option<Vec<u8>>,
+    /// Current/history normal/season power as four big-endian int64 values.
+    pub power_record: Option<Vec<u8>>,
+    /// Per-grid strengthen, refine and refine luck (`CharacterService.EquipLevels` JSON).
+    pub equip_levels: Option<Vec<u8>>,
+    /// Saved card layouts (`DBStorageHoleInfo` protobuf, `CardService`'s role blob).
+    pub card_plans: Option<Vec<u8>>,
+    /// Purchase counters with their reset period (`ShopService.ShopState` JSON).
+    pub shop: Option<Vec<u8>>,
+    /// Season talent plans and unlocks (`DBSeasonTalent` protobuf).
+    pub season_talent: Option<Vec<u8>>,
+    /// New-activity state, including seven-day signup (`DBNewActivityInfo` protobuf).
+    pub new_activity_info: Option<Vec<u8>>,
+    /// Daily activity, stage rewards and growth-class state protobufs.
+    pub daily_activity: Option<Vec<u8>>,
+    pub stage_rewards: Option<Vec<u8>>,
+    pub growth_class: Option<Vec<u8>>,
+    /// Skill plans, learned levels, skill points and the skill bar (`DBSkillData` protobuf).
+    pub skill_info: Option<Vec<u8>>,
+    /// Current guild membership id; zero means no guild.
+    pub guild_id: i64,
+}
+
+impl RoleRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            account: row.get(1)?,
+            area: row.get(2)?,
+            name: row.get(3)?,
+            sex: row.get(4)?,
+            career: row.get(5)?,
+            level: row.get(6)?,
+            hair: row.get(7)?,
+            create_time: row.get(8)?,
+            last_login_time: row.get(9)?,
+            scene_entry: row.get(10)?,
+            pos_x: row.get(11)?,
+            pos_y: row.get(12)?,
+            pos_z: row.get(13)?,
+            face: row.get(14)?,
+            settings: row.get(15)?,
+            exp: row.get(16)?,
+            job_level: row.get(17)?,
+            job_exp: row.get(18)?,
+            bonus_points: row.get(19)?,
+            stats: [
+                row.get(20)?,
+                row.get(21)?,
+                row.get(22)?,
+                row.get(23)?,
+                row.get(24)?,
+                row.get(25)?,
+            ],
+            stat_plans: row.get(26)?,
+            auto_decompose: row.get(27)?,
+            power_record: row.get(28)?,
+            equip_levels: row.get(29)?,
+            card_plans: row.get(30)?,
+            shop: row.get(31)?,
+            season_talent: row.get(32)?,
+            new_activity_info: row.get(33)?,
+            daily_activity: row.get(34)?,
+            stage_rewards: row.get(35)?,
+            growth_class: row.get(36)?,
+            skill_info: row.get(37)?,
+            guild_id: row.get(38)?,
+        })
+    }
+}
+
+const ROLE_COLUMNS: &str = "id, account, area, name, sex, career, level, hair, create_time, \
+                            last_login_time, scene_entry, pos_x, pos_y, pos_z, face, settings, \
+                            exp, job_level, job_exp, bonus_points, \
+                            stat_str, stat_agi, stat_vit, stat_int, stat_dex, stat_luk, \
+                            stat_plans, auto_decompose, power_record, equip_levels, card_plans, shop,
+                            season_talent, new_activity_info, daily_activity, stage_rewards, growth_class, skill_info, guild_id";
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DungeonSettlementPayload {
+    #[serde(default)]
+    pub delta_version: u32,
+    #[serde(default)]
+    pub granted_exp: i64,
+    #[serde(default)]
+    pub granted_job_exp: i64,
+    pub expected_state: Option<Vec<u8>>,
+    pub state: Vec<u8>,
+    pub level: i32,
+    pub exp: i64,
+    pub job_level: i32,
+    pub job_exp: i64,
+    pub items: Vec<ItemRow>,
+    pub currency: Vec<(i32, i64)>,
+    pub rewards: HashMap<i32, i64>,
+    pub scene: i64,
+    pub dungeon_id: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DungeonJournalRow {
+    pub run_key: String,
+    pub role_id: i64,
+    pub payload: Vec<u8>,
+    pub created: i64,
+}
+
+pub struct RoleStore {
+    db: Arc<Db>,
+    max_roles: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateRoleError {
+    NameLength,
+    NameTaken,
+    TooManyRoles,
+    InvalidSex,
+}
+
+/// The fields a new role is created from.
+pub struct NewRole<'a> {
+    pub account: &'a str,
+    pub area: i32,
+    pub name: &'a str,
+    pub sex: i32,
+    pub career: i32,
+    pub hair: i32,
+    pub spawn: Spawn,
+}
+
+/// Grid-owned equipment progression (`CharacterService.EquipLevels`). PascalCase field names
+/// preserve compatibility with the upstream JSON role blob; missing maps default empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct EquipLevels {
+    #[serde(default)]
+    pub strength: BTreeMap<i32, i32>,
+    #[serde(default)]
+    pub refine: BTreeMap<i32, i32>,
+    #[serde(default)]
+    pub luck: BTreeMap<i32, i32>,
+    #[serde(default)]
+    pub craft_info: BTreeMap<i32, EquipCraftInfo>,
+    #[serde(default)]
+    pub craft_rank_count: BTreeMap<i32, i64>,
+    #[serde(default)]
+    pub equip_plans: BTreeMap<i32, EquipPlan>,
+    #[serde(default)]
+    pub current_equip_plan: i32,
+    #[serde(default)]
+    pub inited: bool,
+}
+
+/// One saved equipment set (`DBEquipPlan`); inactive plans keep references to the same
+/// item instances rather than owning copies.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct EquipPlan {
+    #[serde(default)]
+    pub items_equip_grid: BTreeMap<i32, i64>,
+    #[serde(default)]
+    pub plan_name: String,
+}
+
+/// Per-recipe craft pity and total crafts (`DBEquipInfo.craftInfo`/`CraftRankCount`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct EquipCraftInfo {
+    pub rank: i32,
+    pub equip_type: i32,
+    pub orange_guarantee: i32,
+    pub red_guarantee: i32,
+    pub craft_count: i32,
+}
+
+/// One installed equipment enchant (`ItemBaseInfo.enchantment`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ItemEnchantment {
+    pub attr: HashMap<i32, i32>,
+    pub get_time: i64,
+}
+
+/// One item instance in a role's bag (`Accounts/ItemStore.cs`'s `InvItem`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ItemRow {
+    /// `ItemBaseInfo.itemGuid`; unique within the role.
+    pub guid: i64,
+    pub entry: i32,
+    pub stack: i32,
+    /// `DBPackInfo` key: 1..5 are the bag tabs, the cart and storages are not ported.
+    pub pack: i32,
+    pub sort: i64,
+    pub expire_tm: i64,
+    pub is_locked: bool,
+    /// The worn equipment grid (`InvItem.Grid`): 0 is the bag, 1..8 the pack-2 slots.
+    pub grid: i32,
+    /// Numeric `ItemBaseInfo.itemInfos` (`InvItem.Attrs`), including entries 100..119/140..159
+    /// and specials 80..89. String card-cost attributes are not ported yet.
+    pub attrs: std::collections::BTreeMap<i32, i64>,
+    /// `ItemBaseInfo.enchantment`, keyed by the installed Enchantment row id.
+    pub enchantments: HashMap<i32, ItemEnchantment>,
+}
+
+impl RoleStore {
+    pub fn db(&self) -> &Arc<Db> {
+        &self.db
+    }
+
+    pub fn new(db: Arc<Db>, max_roles: usize) -> Self {
+        Self { db, max_roles }
+    }
+
+    pub async fn for_account(&self, account: &str) -> Result<Vec<RoleRow>, DbError> {
+        let account = account.to_string();
+        self.db
+            .read(move |conn| {
+                let sql = format!("SELECT {ROLE_COLUMNS} FROM role WHERE account = ?1 ORDER BY id");
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt
+                    .query_map([account], RoleRow::from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    pub async fn get(&self, id: i64) -> Result<Option<RoleRow>, DbError> {
+        self.db
+            .read(move |conn| {
+                let sql = format!("SELECT {ROLE_COLUMNS} FROM role WHERE id = ?1");
+                let row = conn.query_row(&sql, [id], RoleRow::from_row).ok();
+                Ok(row)
+            })
+            .await
+    }
+
+    pub async fn create(&self, role: NewRole<'_>) -> Result<RoleRow, CreateRoleError> {
+        let NewRole {
+            account,
+            area,
+            name,
+            sex,
+            career,
+            hair,
+            spawn,
+        } = role;
+        let name = name.trim();
+        if !(2..=16).contains(&name.chars().count()) {
+            return Err(CreateRoleError::NameLength);
+        }
+        if sex != 1 && sex != 2 {
+            return Err(CreateRoleError::InvalidSex);
+        }
+        let existing = self
+            .for_account(account)
+            .await
+            .map_err(|_| CreateRoleError::NameTaken)?;
+        if existing.len() >= self.max_roles {
+            return Err(CreateRoleError::TooManyRoles);
+        }
+        let account_owned = account.to_string();
+        let name_owned = name.to_string();
+        let now = now_secs();
+        let created = self
+            .db
+            .write(move |conn| {
+                let result = conn.execute(
+                    "INSERT INTO role(account, area, name, sex, career, level, hair, create_time,
+                                      last_login_time, scene_entry, pos_x, pos_y, pos_z, face)
+                     VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    rusqlite::params![
+                        account_owned,
+                        area,
+                        name_owned,
+                        sex,
+                        career,
+                        hair,
+                        now,
+                        spawn.scene_entry,
+                        spawn.x,
+                        spawn.y,
+                        spawn.z,
+                        spawn.face
+                    ],
+                );
+                match result {
+                    Ok(_) => Ok(conn.last_insert_rowid()),
+                    Err(rusqlite::Error::SqliteFailure(error, _))
+                        if error.code == rusqlite::ErrorCode::ConstraintViolation =>
+                    {
+                        Err(DbError::NameTaken)
+                    }
+                    Err(error) => Err(error.into()),
+                }
+            })
+            .await;
+        match created {
+            Ok(_) => {}
+            Err(DbError::NameTaken) => return Err(CreateRoleError::NameTaken),
+            Err(_) => return Err(CreateRoleError::NameTaken),
+        }
+        self.get_by_name_for_account(account, name)
+            .await
+            .map_err(|_| CreateRoleError::NameTaken)?
+            .ok_or(CreateRoleError::NameTaken)
+    }
+
+    async fn get_by_name_for_account(
+        &self,
+        account: &str,
+        name: &str,
+    ) -> Result<Option<RoleRow>, DbError> {
+        let account = account.to_string();
+        let name = name.to_string();
+        self.db
+            .read(move |conn| {
+                let sql = format!(
+                    "SELECT {ROLE_COLUMNS} FROM role WHERE account = ?1 AND name = ?2 COLLATE NOCASE"
+                );
+                let row = conn
+                    .query_row(&sql, rusqlite::params![account, name], RoleRow::from_row)
+                    .ok();
+                Ok(row)
+            })
+            .await
+    }
+
+    pub async fn touch_login(&self, id: i64) -> Result<(), DbError> {
+        let now = now_secs();
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE role SET last_login_time = ?1 WHERE id = ?2",
+                    rusqlite::params![now, id],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn save_position(
+        &self,
+        id: i64,
+        scene_entry: i64,
+        x: f32,
+        y: f32,
+        z: f32,
+        face: f32,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE role SET scene_entry = ?1, pos_x = ?2, pos_y = ?3, pos_z = ?4, face = ?5 WHERE id = ?6",
+                    rusqlite::params![scene_entry, x, y, z, face, id],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn save_settings(&self, id: i64, blob: Vec<u8>) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE role SET settings = ?1 WHERE id = ?2",
+                    rusqlite::params![blob, id],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn save_auto_decompose(&self, id: i64, blob: Vec<u8>) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE role SET auto_decompose = ?1 WHERE id = ?2",
+                    rusqlite::params![blob, id],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Persist the four current/history normal/season power values.
+    pub async fn save_power_record(&self, id: i64, blob: Vec<u8>) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE role SET power_record = ?1 WHERE id = ?2",
+                    rusqlite::params![blob, id],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Allocated base stats, STR..LUK.
+    pub async fn save_stats(&self, id: i64, stats: [i32; 6]) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE role SET stat_str = ?1, stat_agi = ?2, stat_vit = ?3, stat_int = ?4,
+                                     stat_dex = ?5, stat_luk = ?6
+                     WHERE id = ?7",
+                    rusqlite::params![
+                        stats[0], stats[1], stats[2], stats[3], stats[4], stats[5], id
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Base/job level and EXP in one transaction (`CharacterService.ApplyExp`'s commit).
+    pub async fn save_progress(
+        &self,
+        id: i64,
+        level: i32,
+        exp: i64,
+        job_level: i32,
+        job_exp: i64,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE role SET level = ?1, exp = ?2, job_level = ?3, job_exp = ?4
+                     WHERE id = ?5",
+                    rusqlite::params![level, exp, job_level, job_exp, id],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Career and job progression after a successful transform, in one transaction.
+    pub async fn save_job(
+        &self,
+        id: i64,
+        career: i32,
+        job_level: i32,
+        job_exp: i64,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE role SET career = ?1, job_level = ?2, job_exp = ?3 WHERE id = ?4",
+                    rusqlite::params![career, job_level, job_exp, id],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// The role's bag in pack/sort order (`RoleBagState`).
+    pub async fn load_items(&self, role: i64) -> Result<Vec<ItemRow>, DbError> {
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments
+                     FROM item WHERE role_id = ?1 ORDER BY pack, sort, guid",
+                )?;
+                let rows = stmt
+                    .query_map([role], |row| {
+                        Ok(ItemRow {
+                            guid: row.get(0)?,
+                            entry: row.get(1)?,
+                            stack: row.get(2)?,
+                            pack: row.get(3)?,
+                            sort: row.get(4)?,
+                            expire_tm: row.get(5)?,
+                            is_locked: row.get(6)?,
+                            grid: row.get(7)?,
+                            attrs: row
+                                .get::<_, Option<String>>(8)?
+                                .and_then(|text| serde_json::from_str(&text).ok())
+                                .unwrap_or_default(),
+                            enchantments: row
+                                .get::<_, Option<String>>(9)?
+                                .and_then(|text| serde_json::from_str(&text).ok())
+                                .unwrap_or_default(),
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    /// The role's currency balances (`DBItemsInfo.currency`).
+    pub async fn load_currency(&self, role: i64) -> Result<Vec<(i32, i64)>, DbError> {
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT entry, amount FROM currency WHERE role_id = ?1 ORDER BY entry",
+                )?;
+                let rows = stmt
+                    .query_map([role], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    /// The role's persisted `DBItemsInfo.useTimes` blob.
+    pub async fn load_item_use_times(&self, role: i64) -> Result<Option<Vec<u8>>, DbError> {
+        self.db
+            .read(move |conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT item_use_times FROM role WHERE id = ?1",
+                        [role],
+                        |row| row.get::<_, Option<Vec<u8>>>(0),
+                    )
+                    .optional()?
+                    .flatten())
+            })
+            .await
+    }
+
+    /// Item consumption, use-count reservation, optional EXP and task progress commit together.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_item_use(
+        &self,
+        id: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+        use_times: Vec<u8>,
+        progress: Option<(i32, i64, i32, i64)>,
+        task_update: Option<(Option<Vec<u8>>, Vec<u8>)>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                if let Some((level, exp, job_level, job_exp)) = progress {
+                    conn.execute(
+                        "UPDATE role SET level = ?1, exp = ?2, job_level = ?3, job_exp = ?4 WHERE id = ?5",
+                        rusqlite::params![level, exp, job_level, job_exp, id],
+                    )?;
+                }
+                if let Some((expected, bytes)) = task_update {
+                    let changed = conn.execute(
+                        "UPDATE role SET task_book = ?2 WHERE id = ?1 AND task_book IS ?3",
+                        rusqlite::params![id, bytes, expected],
+                    )?;
+                    if changed != 1 {
+                        return Err(DbError::Commit("task-book revision conflict".into()));
+                    }
+                }
+                let changed = conn.execute(
+                    "UPDATE role SET item_use_times = ?1 WHERE id = ?2",
+                    rusqlite::params![use_times, id],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Commit("item-use role missing".into()));
+                }
+                replace_bag(conn, id, &items, &currency)?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Replaces the stored bag and currency without touching progress (a bag command's
+    /// commit, e.g. arranging a pack).
+    pub async fn save_bag(
+        &self,
+        id: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                replace_bag(conn, id, &items, &currency)?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Bag/currency changes and an optional task-book CAS update commit together.
+    pub async fn save_bag_with_task(
+        &self,
+        id: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+        task_update: Option<(Option<Vec<u8>>, Vec<u8>)>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                if let Some((expected, bytes)) = task_update {
+                    let changed = conn.execute(
+                        "UPDATE role SET task_book = ?2 WHERE id = ?1 AND task_book IS ?3",
+                        rusqlite::params![id, bytes, expected],
+                    )?;
+                    if changed != 1 {
+                        return Err(DbError::Commit("task-book revision conflict".into()));
+                    }
+                }
+                replace_bag(conn, id, &items, &currency)?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Payment, goods and purchase counters commit together (`ShopService.BuyOneAsync`).
+    /// A failed shop update rolls back the entire bag replacement.
+    pub async fn save_purchase(
+        &self,
+        id: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+        shop: Vec<u8>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE role SET shop = ?1 WHERE id = ?2",
+                    rusqlite::params![shop, id],
+                )?;
+                replace_bag(conn, id, &items, &currency)?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Shop assets and their economy receipt commit together. A replayed source key does not
+    /// apply the bag/currency/shop replacement a second time.
+    pub async fn save_purchase_with_receipt(
+        &self,
+        id: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+        shop: Vec<u8>,
+        receipt: EconomyCommit,
+    ) -> Result<EconomyAppend, DbError> {
+        self.db
+            .write(move |conn| {
+                let appended = crate::append_economy_receipt_in(conn, &receipt)?;
+                if matches!(appended, EconomyAppend::Replay(_)) {
+                    return Ok(appended);
+                }
+                conn.execute(
+                    "UPDATE role SET shop = ?1 WHERE id = ?2",
+                    rusqlite::params![shop, id],
+                )?;
+                replace_bag(conn, id, &items, &currency)?;
+                Ok(appended)
+            })
+            .await
+    }
+
+    /// Saves only the equipment-plan/upgrade blob after a bag change pruned deleted GUIDs.
+    pub async fn save_equip_plans(&self, id: i64, levels: Vec<u8>) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE role SET equip_levels = ?1 WHERE id = ?2",
+                    rusqlite::params![levels, id],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// An equipment upgrade's material payment and grid levels in one transaction. A failed
+    /// bag replacement or role update leaves both unchanged (`EquipmentService`'s commit).
+    pub async fn save_equip_upgrade(
+        &self,
+        id: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+        levels: Vec<u8>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE role SET equip_levels = ?1 WHERE id = ?2",
+                    rusqlite::params![levels, id],
+                )?;
+                replace_bag(conn, id, &items, &currency)?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// A kill's progress and its drops in one transaction: the level/EXP update, the
+    /// replaced bag and the currency balances (`RewardService`'s commit before its packets).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_kill(
+        &self,
+        id: i64,
+        level: i32,
+        exp: i64,
+        job_level: i32,
+        job_exp: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE role SET level = ?1, exp = ?2, job_level = ?3, job_exp = ?4
+                     WHERE id = ?5",
+                    rusqlite::params![level, exp, job_level, job_exp, id],
+                )?;
+                conn.execute("DELETE FROM item WHERE role_id = ?1", [id])?;
+                for item in &items {
+                    conn.execute(
+                        "INSERT INTO item
+                         (role_id, guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        rusqlite::params![
+                            id,
+                            item.guid,
+                            item.entry,
+                            item.stack,
+                            item.pack,
+                            item.sort,
+                            item.expire_tm,
+                            item.is_locked,
+                            item.grid,
+                            serde_json::to_string(&item.attrs).unwrap(),
+                            serde_json::to_string(&item.enchantments).unwrap(),
+                        ],
+                    )?;
+                }
+                conn.execute("DELETE FROM currency WHERE role_id = ?1", [id])?;
+                for (entry, amount) in &currency {
+                    conn.execute(
+                        "INSERT INTO currency (role_id, entry, amount) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![id, entry, amount],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// Kill/item-use progression, drops, currency and an optional task-book CAS commit together.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_kill_with_task(
+        &self,
+        id: i64,
+        level: i32,
+        exp: i64,
+        job_level: i32,
+        job_exp: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+        task_update: Option<(Option<Vec<u8>>, Vec<u8>)>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                if let Some((expected, bytes)) = task_update {
+                    let changed = conn.execute(
+                        "UPDATE role SET task_book = ?2 WHERE id = ?1 AND task_book IS ?3",
+                        rusqlite::params![id, bytes, expected],
+                    )?;
+                    if changed != 1 {
+                        return Err(DbError::Commit("task-book revision conflict".into()));
+                    }
+                }
+                conn.execute(
+                    "UPDATE role SET level = ?1, exp = ?2, job_level = ?3, job_exp = ?4
+                     WHERE id = ?5",
+                    rusqlite::params![level, exp, job_level, job_exp, id],
+                )?;
+                replace_bag(conn, id, &items, &currency)?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Kill progression, drops, currency and the economy receipt commit together.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_kill_with_receipt(
+        &self,
+        id: i64,
+        level: i32,
+        exp: i64,
+        job_level: i32,
+        job_exp: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+        receipt: EconomyCommit,
+    ) -> Result<EconomyAppend, DbError> {
+        self.save_kill_with_task_receipt(
+            id, level, exp, job_level, job_exp, items, currency, receipt, None, None,
+        )
+        .await
+    }
+
+    /// Kill rewards and an optional task-book CAS update commit with the receipt.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_kill_with_task_receipt(
+        &self,
+        id: i64,
+        level: i32,
+        exp: i64,
+        job_level: i32,
+        job_exp: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+        receipt: EconomyCommit,
+        task_update: Option<(Option<Vec<u8>>, Vec<u8>)>,
+        mvp_update: Option<(i64, i64, i64)>,
+    ) -> Result<EconomyAppend, DbError> {
+        self.db
+            .write(move |conn| {
+                let appended = crate::append_economy_receipt_in(conn, &receipt)?;
+                if matches!(appended, EconomyAppend::Replay(_)) {
+                    return Ok(appended);
+                }
+                if let Some((expected, bytes)) = task_update {
+                    let changed = conn.execute(
+                        "UPDATE role SET task_book = ?2 WHERE id = ?1 AND task_book IS ?3",
+                        rusqlite::params![id, bytes, expected],
+                    )?;
+                    if changed != 1 {
+                        return Err(DbError::Commit("task-book revision conflict".into()));
+                    }
+                }
+                if let Some((expected_end, new_end, last_time)) = mvp_update {
+                    let changed = conn.execute(
+                        "INSERT INTO mvp_player(player_id, end_num, last_time) VALUES(?1, ?2, ?3)
+                         ON CONFLICT(player_id) DO UPDATE SET end_num=excluded.end_num, last_time=excluded.last_time
+                         WHERE mvp_player.end_num = ?4",
+                        rusqlite::params![id, new_end, last_time, expected_end],
+                    )?;
+                    if changed != 1 {
+                        return Err(DbError::Commit("MVP counter revision conflict".into()));
+                    }
+                }
+                conn.execute(
+                    "UPDATE role SET level = ?1, exp = ?2, job_level = ?3, job_exp = ?4
+                     WHERE id = ?5",
+                    rusqlite::params![level, exp, job_level, job_exp, id],
+                )?;
+                replace_bag(conn, id, &items, &currency)?;
+                Ok(appended)
+            })
+            .await
+    }
+
+    /// Atomically claims mailbox attachments: mailbox CAS, progression, bag and currency
+    /// either all commit or all remain unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_mail_claim(
+        &self,
+        id: i64,
+        expected_mailbox: Option<Vec<u8>>,
+        mailbox: Vec<u8>,
+        level: i32,
+        exp: i64,
+        job_level: i32,
+        job_exp: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE mailbox SET payload = ?2 WHERE role_id = ?1 AND payload IS ?3",
+                    rusqlite::params![id, mailbox, expected_mailbox],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Commit("mailbox revision conflict".into()));
+                }
+                conn.execute(
+                    "UPDATE role SET level = ?1, exp = ?2, job_level = ?3, job_exp = ?4
+                     WHERE id = ?5",
+                    rusqlite::params![level, exp, job_level, job_exp, id],
+                )?;
+                replace_bag(conn, id, &items, &currency)?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Loads the opaque skill-plan blob for a role.
+    pub async fn load_skill_info(&self, id: i64) -> Result<Option<Vec<u8>>, DbError> {
+        self.db
+            .read(move |conn| {
+                let raw = conn
+                    .query_row("SELECT skill_info FROM role WHERE id = ?1", [id], |row| {
+                        row.get::<_, Option<Vec<u8>>>(0)
+                    })
+                    .optional()?
+                    .flatten();
+                Ok(raw)
+            })
+            .await
+    }
+
+    /// Atomically replaces the skill-plan blob when the prior revision still matches.
+    pub async fn save_skill_info(
+        &self,
+        id: i64,
+        expected: Option<Vec<u8>>,
+        skill_info: Vec<u8>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE role SET skill_info = ?2 WHERE id = ?1 AND skill_info IS ?3",
+                    rusqlite::params![id, skill_info, expected],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Commit("skill-info revision conflict".into()));
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// Loads the opaque dungeon-progress JSON blob for a role.
+    pub async fn load_dungeon_state(&self, id: i64) -> Result<Option<Vec<u8>>, DbError> {
+        self.db
+            .read(move |conn| {
+                let raw = conn
+                    .query_row(
+                        "SELECT dungeon_state FROM role WHERE id = ?1",
+                        [id],
+                        |row| row.get::<_, Option<Vec<u8>>>(0),
+                    )
+                    .optional()?
+                    .flatten();
+                Ok(raw)
+            })
+            .await
+    }
+
+    /// Atomically replaces dungeon progress when the prior revision still matches.
+    pub async fn save_dungeon_state(
+        &self,
+        id: i64,
+        expected: Option<Vec<u8>>,
+        state: Vec<u8>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE role SET dungeon_state = ?2 WHERE id = ?1 AND dungeon_state IS ?3",
+                    rusqlite::params![id, state, expected],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Commit("dungeon-state revision conflict".into()));
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// Stages a settlement before any asset mutation. Returns the already-staged
+    /// payload on conflict so a retry uses the original reward roll.
+    pub async fn stage_dungeon_settlement(
+        &self,
+        run_key: String,
+        role_id: i64,
+        payload: &DungeonSettlementPayload,
+        now: i64,
+    ) -> Result<Option<Vec<u8>>, DbError> {
+        let bytes =
+            serde_json::to_vec(payload).map_err(|error| DbError::Commit(error.to_string()))?;
+        self.db
+            .write(move |conn| {
+                let inserted = conn.execute(
+                    "INSERT OR IGNORE INTO dungeon_settlement_journal(run_key, role_id, payload, created)
+                     VALUES(?1, ?2, ?3, ?4)",
+                    (&run_key, role_id, &bytes, now),
+                )?;
+                if inserted != 0 {
+                    return Ok(None);
+                }
+                let existing = conn.query_row(
+                    "SELECT payload FROM dungeon_settlement_journal WHERE run_key = ?1 AND role_id = ?2",
+                    (&run_key, role_id),
+                    |row| row.get::<_, Vec<u8>>(0),
+                )?;
+                Ok(Some(existing))
+            })
+            .await
+    }
+
+    pub async fn pending_dungeon_journal(
+        &self,
+        role_id: i64,
+    ) -> Result<Vec<DungeonJournalRow>, DbError> {
+        self.db
+            .read(move |conn| {
+                let mut statement = conn.prepare(
+                    "SELECT run_key, role_id, payload, created FROM dungeon_settlement_journal
+                     WHERE role_id = ?1 ORDER BY created, run_key",
+                )?;
+                let rows = statement.query_map([role_id], |row| {
+                    Ok(DungeonJournalRow {
+                        run_key: row.get(0)?,
+                        role_id: row.get(1)?,
+                        payload: row.get(2)?,
+                        created: row.get(3)?,
+                    })
+                })?;
+                let mut journals = Vec::new();
+                for row in rows {
+                    journals.push(row?);
+                }
+                Ok(journals)
+            })
+            .await
+    }
+
+    pub async fn clear_dungeon_journal(&self, run_key: &str, role_id: i64) -> Result<(), DbError> {
+        let run_key = run_key.to_owned();
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "DELETE FROM dungeon_settlement_journal WHERE run_key = ?1 AND role_id = ?2",
+                    (run_key, role_id),
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn has_dungeon_entitlement(
+        &self,
+        run_key: &str,
+        role_id: i64,
+    ) -> Result<bool, DbError> {
+        let run_key = run_key.to_owned();
+        self.db
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM dungeon_entitlement WHERE run_key = ?1 AND role_id = ?2)",
+                    (run_key, role_id),
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+    }
+
+    /// Dungeon record, progression, bag rewards and entitlement commit as one role transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_dungeon_settlement(
+        &self,
+        id: i64,
+        run_key: String,
+        settled_at: i64,
+        expected_state: Option<Vec<u8>>,
+        state: Vec<u8>,
+        level: i32,
+        exp: i64,
+        job_level: i32,
+        job_exp: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE role SET dungeon_state = ?3, level = ?4, exp = ?5,
+                        job_level = ?6, job_exp = ?7
+                     WHERE id = ?1 AND dungeon_state IS ?8",
+                    rusqlite::params![
+                        id, run_key, state, level, exp, job_level, job_exp, expected_state
+                    ],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Commit(
+                        "dungeon settlement revision conflict".into(),
+                    ));
+                }
+                replace_bag(conn, id, &items, &currency)?;
+                conn.execute(
+                    "INSERT INTO dungeon_entitlement(run_key, role_id, settled_at) VALUES(?1, ?2, ?3)",
+                    (run_key, id, settled_at),
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Territory reward outbox: progression, bag and outbox clearance commit together.
+    pub async fn save_territory_reward(
+        &self,
+        instance_id: i64,
+        role_id: i64,
+        payload: crate::territory::TerritoryRewardPayload,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE role SET level = ?1, exp = ?2, job_level = ?3, job_exp = ?4 WHERE id = ?5",
+                    rusqlite::params![
+                        payload.level,
+                        payload.exp,
+                        payload.job_level,
+                        payload.job_exp,
+                        role_id
+                    ],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Rejected);
+                }
+                replace_bag(conn, role_id, &payload.items, &payload.currency)?;
+                let removed = conn.execute(
+                    "DELETE FROM territory_reward WHERE instance_id = ?1 AND role_id = ?2",
+                    (instance_id, role_id),
+                )?;
+                if removed != 1 {
+                    return Err(DbError::Commit("territory reward outbox entry missing".into()));
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// Atomically replaces several dungeon-state blobs with per-role revisions.
+    pub async fn save_dungeon_states(
+        &self,
+        updates: Vec<(i64, Option<Vec<u8>>, Vec<u8>)>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                for (id, expected, state) in updates {
+                    let changed = conn.execute(
+                        "UPDATE role SET dungeon_state = ?2 WHERE id = ?1 AND dungeon_state IS ?3",
+                        rusqlite::params![id, state, expected],
+                    )?;
+                    if changed != 1 {
+                        return Err(DbError::Commit(format!(
+                            "dungeon-state revision conflict for role {id}"
+                        )));
+                    }
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// Persists a card-plan rename or login repair without replacing the bag.
+    pub async fn save_card_plans(&self, id: i64, plans: Vec<u8>) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE role SET card_plans = ?1 WHERE id = ?2",
+                    rusqlite::params![plans, id],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Atomically commits the card layout and its saved plan selection (`CardService`).
+    pub async fn save_card_state(
+        &self,
+        id: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+        plans: Vec<u8>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE role SET card_plans = ?1 WHERE id = ?2",
+                    rusqlite::params![plans, id],
+                )?;
+                replace_bag(conn, id, &items, &currency)?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Talent state and its paid bag/currency changes commit together.
+    pub async fn save_talent_upgrade(
+        &self,
+        id: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+        talents: Vec<u8>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE role SET season_talent = ?1 WHERE id = ?2",
+                    rusqlite::params![talents, id],
+                )?;
+                replace_bag(conn, id, &items, &currency)?;
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn save_new_activity(
+        &self,
+        id: i64,
+        expected: Option<Vec<u8>>,
+        activity: Vec<u8>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE role SET new_activity_info = ?2 WHERE id = ?1 AND new_activity_info IS ?3",
+                    rusqlite::params![id, activity, expected],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Commit("new-activity revision conflict".into()));
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// New-activity claim state, progression and rewards commit together.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_new_activity_claim(
+        &self,
+        id: i64,
+        expected: Option<Vec<u8>>,
+        activity: Vec<u8>,
+        level: i32,
+        exp: i64,
+        job_level: i32,
+        job_exp: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE role SET new_activity_info = ?2 WHERE id = ?1 AND new_activity_info IS ?3",
+                    rusqlite::params![id, activity, expected],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Commit("new-activity revision conflict".into()));
+                }
+                conn.execute(
+                    "UPDATE role SET level = ?1, exp = ?2, job_level = ?3, job_exp = ?4
+                     WHERE id = ?5",
+                    rusqlite::params![level, exp, job_level, job_exp, id],
+                )?;
+                replace_bag(conn, id, &items, &currency)?;
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn load_mvp_info(&self, id: i64) -> Result<(i64, i64, i64, i64, i64, i64), DbError> {
+        self.db
+            .read(move |conn| {
+                let info = conn
+                    .query_row(
+                        "SELECT player_id, first_num, end_num, join_num, team_num, last_time
+                         FROM mvp_player WHERE player_id = ?1",
+                        [id],
+                        |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, i64>(2)?,
+                                row.get::<_, i64>(3)?,
+                                row.get::<_, i64>(4)?,
+                                row.get::<_, i64>(5)?,
+                            ))
+                        },
+                    )
+                    .optional()?
+                    .unwrap_or((id, 0, 0, 0, 0, 0));
+                Ok(info)
+            })
+            .await
+    }
+
+    pub async fn load_activity_epoch(&self, id: i64) -> Result<Option<(i64, i64)>, DbError> {
+        self.db
+            .read(move |conn| {
+                let epoch = conn
+                    .query_row(
+                        "SELECT daily_epoch, weekly_epoch FROM role_activity_epoch WHERE role_id = ?1",
+                        [id],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                    )
+                    .optional()?;
+                Ok(epoch)
+            })
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_progression_activity(
+        &self,
+        id: i64,
+        daily: Vec<u8>,
+        stage: Vec<u8>,
+        growth: Vec<u8>,
+        daily_epoch: i64,
+        weekly_epoch: i64,
+        task_update: Option<(Option<Vec<u8>>, Vec<u8>)>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE role SET daily_activity=?1,stage_rewards=?2,growth_class=?3 WHERE id=?4",
+                    rusqlite::params![daily, stage, growth, id],
+                )?;
+                if let Some((expected, bytes)) = task_update {
+                    let changed = conn.execute(
+                        "UPDATE role SET task_book=?2 WHERE id=?1 AND task_book IS ?3",
+                        rusqlite::params![id, bytes, expected],
+                    )?;
+                    if changed != 1 {
+                        return Err(DbError::Commit("task-book revision conflict".into()));
+                    }
+                }
+                save_activity_epoch_in(conn, id, daily_epoch, weekly_epoch)?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Daily/stage/growth claim state and its rewards commit together.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_progression_activity_claim(
+        &self,
+        id: i64,
+        daily: Vec<u8>,
+        stage: Vec<u8>,
+        growth: Vec<u8>,
+        level: i32,
+        exp: i64,
+        job_level: i32,
+        job_exp: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE role SET daily_activity=?1,stage_rewards=?2,growth_class=?3,
+                     level=?4,exp=?5,job_level=?6,job_exp=?7 WHERE id=?8",
+                    rusqlite::params![daily, stage, growth, level, exp, job_level, job_exp, id],
+                )?;
+                replace_bag(conn, id, &items, &currency)?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// The active plan's stats and the 5067 plan blob in one transaction
+    /// (`CharacterService.CommitStatsAsync`).
+    pub async fn save_stats_and_plans(
+        &self,
+        id: i64,
+        stats: [i32; 6],
+        plans: Vec<u8>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE role SET stat_str = ?1, stat_agi = ?2, stat_vit = ?3, stat_int = ?4,
+                                     stat_dex = ?5, stat_luk = ?6, stat_plans = ?7
+                     WHERE id = ?8",
+                    rusqlite::params![
+                        stats[0], stats[1], stats[2], stats[3], stats[4], stats[5], plans, id
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+}
+
+/// Upserts the independent daily/weekly rollover epochs inside an existing transaction.
+pub fn save_activity_epoch_in(
+    conn: &rusqlite::Connection,
+    role_id: i64,
+    daily_epoch: i64,
+    weekly_epoch: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO role_activity_epoch(role_id, daily_epoch, weekly_epoch) VALUES(?1, ?2, ?3)
+         ON CONFLICT(role_id) DO UPDATE SET daily_epoch=excluded.daily_epoch, weekly_epoch=excluded.weekly_epoch",
+        rusqlite::params![role_id, daily_epoch, weekly_epoch],
+    )?;
+    Ok(())
+}
+
+fn replace_bag(
+    conn: &rusqlite::Connection,
+    id: i64,
+    items: &[ItemRow],
+    currency: &[(i32, i64)],
+) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM item WHERE role_id = ?1", [id])?;
+    for item in items {
+        conn.execute(
+            "INSERT INTO item
+             (role_id, guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                id,
+                item.guid,
+                item.entry,
+                item.stack,
+                item.pack,
+                item.sort,
+                item.expire_tm,
+                item.is_locked,
+                item.grid,
+                serde_json::to_string(&item.attrs).unwrap(),
+                serde_json::to_string(&item.enchantments).unwrap(),
+            ],
+        )?;
+    }
+    conn.execute("DELETE FROM currency WHERE role_id = ?1", [id])?;
+    for (entry, amount) in currency {
+        conn.execute(
+            "INSERT INTO currency (role_id, entry, amount) VALUES (?1, ?2, ?3)",
+            rusqlite::params![id, entry, amount],
+        )?;
+    }
+    Ok(())
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod purchase_tests {
+    use super::*;
+    use crate::DbConfig;
+
+    #[tokio::test]
+    async fn item_use_count_and_assets_commit_or_roll_back_together() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3-item-use-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db.clone(), 6);
+        let role = store
+            .create(NewRole {
+                account: "user",
+                area: 1,
+                name: "User",
+                sex: 1,
+                career: 1000,
+                hair: 0,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        let item = ItemRow {
+            guid: 1,
+            entry: 501,
+            stack: 2,
+            pack: 1,
+            sort: 1,
+            expire_tm: 0,
+            is_locked: false,
+            grid: 0,
+            attrs: Default::default(),
+            enchantments: Default::default(),
+        };
+        store
+            .save_item_use(
+                role.id,
+                vec![item.clone()],
+                vec![(7, 5)],
+                vec![8, 0, 1],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        db.write(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_item_use BEFORE UPDATE OF item_use_times ON role
+                 BEGIN SELECT RAISE(ABORT, 'item use rollback test'); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(store
+            .save_item_use(
+                role.id,
+                vec![ItemRow {
+                    stack: 1,
+                    ..item.clone()
+                }],
+                vec![(7, 4)],
+                vec![8, 0, 2],
+                Some((2, 10, 1, 5)),
+                None,
+            )
+            .await
+            .is_err());
+        assert_eq!(store.load_items(role.id).await.unwrap(), vec![item.clone()]);
+        assert_eq!(store.load_currency(role.id).await.unwrap(), vec![(7, 5)]);
+        assert_eq!(
+            store.load_item_use_times(role.id).await.unwrap(),
+            Some(vec![8, 0, 1])
+        );
+        assert_eq!(store.get(role.id).await.unwrap().unwrap().level, 1);
+        db.write(|conn| {
+            conn.execute_batch("DROP TRIGGER fail_item_use;")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        store
+            .save_item_use(
+                role.id,
+                vec![ItemRow { stack: 1, ..item }],
+                vec![(7, 4)],
+                vec![8, 0, 2],
+                Some((2, 10, 1, 5)),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.load_items(role.id).await.unwrap()[0].stack, 1);
+        assert_eq!(store.load_currency(role.id).await.unwrap(), vec![(7, 4)]);
+        assert_eq!(
+            store.load_item_use_times(role.id).await.unwrap(),
+            Some(vec![8, 0, 2])
+        );
+        let progress = store.get(role.id).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                progress.level,
+                progress.exp,
+                progress.job_level,
+                progress.job_exp
+            ),
+            (2, 10, 1, 5)
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn purchase_commit_rolls_back_bag_currency_and_shop_together() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3-shop-rollback-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db.clone(), 6);
+        let role = store
+            .create(NewRole {
+                account: "shopper",
+                area: 1,
+                name: "Shopper",
+                sex: 1,
+                career: 1000,
+                hair: 0,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        let item = ItemRow {
+            guid: 1,
+            entry: 501,
+            stack: 1,
+            pack: 1,
+            sort: 1,
+            expire_tm: 0,
+            is_locked: false,
+            grid: 0,
+            attrs: Default::default(),
+            enchantments: Default::default(),
+        };
+        store
+            .save_purchase(
+                role.id,
+                vec![item.clone()],
+                vec![(1, 50)],
+                br#"{"bought":{}}"#.to_vec(),
+            )
+            .await
+            .unwrap();
+        db.write(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_shop BEFORE UPDATE OF shop ON role
+                 BEGIN SELECT RAISE(ABORT, 'shop rollback test'); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(store
+            .save_purchase(
+                role.id,
+                vec![ItemRow {
+                    stack: 4,
+                    ..item.clone()
+                }],
+                vec![(1, 10)],
+                br#"{"bought":{"9801":{"count":1,"period":"20261211"}}}"#.to_vec(),
+            )
+            .await
+            .is_err());
+        assert_eq!(store.load_items(role.id).await.unwrap(), vec![item.clone()]);
+        assert_eq!(store.load_currency(role.id).await.unwrap(), vec![(1, 50)]);
+        assert_eq!(
+            store.get(role.id).await.unwrap().unwrap().shop,
+            Some(br#"{"bought":{}}"#.to_vec())
+        );
+        db.write(|conn| {
+            conn.execute_batch("DROP TRIGGER fail_shop;")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        store
+            .save_purchase(
+                role.id,
+                vec![ItemRow { stack: 4, ..item }],
+                vec![(1, 10)],
+                br#"{"bought":{"9801":{"count":1,"period":"20261211"}}}"#.to_vec(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.load_items(role.id).await.unwrap()[0].stack, 4);
+        assert_eq!(store.load_currency(role.id).await.unwrap(), vec![(1, 10)]);
+        assert!(
+            store
+                .get(role.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .shop
+                .unwrap()
+                .len()
+                > 20
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn purchase_receipt_commits_with_assets_and_replay_does_not_reapply() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3-shop-receipt-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db.clone(), 6);
+        let role = store
+            .create(NewRole {
+                account: "shopper",
+                area: 1,
+                name: "Shopper",
+                sex: 1,
+                career: 1000,
+                hair: 0,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        let item = ItemRow {
+            guid: 1,
+            entry: 501,
+            stack: 1,
+            pack: 1,
+            sort: 1,
+            expire_tm: 0,
+            is_locked: false,
+            grid: 0,
+            attrs: Default::default(),
+            enchantments: Default::default(),
+        };
+        let receipt = EconomyCommit {
+            operation_id: "shop-receipt-1".into(),
+            actor_account: role.account.clone(),
+            actor_role: role.id,
+            command_kind: "cd13a/npc-shop-buy".into(),
+            request_fingerprint: "request".into(),
+            source_key: "shop:1:1".into(),
+            intent_hash: "intent".into(),
+            intent_payload: b"{}".to_vec(),
+            outcome: b"{}".to_vec(),
+            child_receipts: Vec::new(),
+            before_revisions: "[]".into(),
+            after_revisions: "[]".into(),
+            leg_count: 3,
+            effective_utc_ms: 1,
+        };
+        assert!(matches!(
+            store
+                .save_purchase_with_receipt(
+                    role.id,
+                    vec![item.clone()],
+                    vec![(1, 50)],
+                    br#"{"bought":{}}"#.to_vec(),
+                    receipt.clone(),
+                )
+                .await
+                .unwrap(),
+            EconomyAppend::Committed(_)
+        ));
+        assert!(matches!(
+            store
+                .save_purchase_with_receipt(
+                    role.id,
+                    vec![ItemRow {
+                        stack: 9,
+                        ..item.clone()
+                    }],
+                    vec![(1, 0)],
+                    br#"{"bought":{"x":1}}"#.to_vec(),
+                    receipt,
+                )
+                .await
+                .unwrap(),
+            EconomyAppend::Replay(_)
+        ));
+        assert_eq!(store.load_items(role.id).await.unwrap(), vec![item]);
+        assert_eq!(store.load_currency(role.id).await.unwrap(), vec![(1, 50)]);
+        let count: i64 = db
+            .read(|conn| {
+                Ok(
+                    conn.query_row("SELECT COUNT(*) FROM operation_receipt", [], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn schema_twelve_upgrade_adds_shop_and_parties_without_replacing_roles() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3-shop-migration-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let path = dir.join("prontera.db");
+        let db = Arc::new(Db::open(DbConfig::new(&path)).unwrap());
+        let store = RoleStore::new(db.clone(), 6);
+        let role = store
+            .create(NewRole {
+                account: "shopper",
+                area: 1,
+                name: "Shopper",
+                sex: 1,
+                career: 1000,
+                hair: 0,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        db.write(|conn| {
+            conn.execute_batch(
+                "DROP TABLE party_member; DROP TABLE party; \
+                 ALTER TABLE role DROP COLUMN shop; PRAGMA user_version = 12;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(db);
+        let db = Arc::new(Db::open(DbConfig::new(&path)).unwrap());
+        let store = RoleStore::new(db, 6);
+        let migrated = store.get(role.id).await.unwrap().unwrap();
+        assert_eq!(migrated.name, "Shopper");
+        assert_eq!(migrated.shop, None);
+        let version = store
+            .db
+            .read(|conn| Ok(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))?))
+            .await
+            .unwrap();
+        assert_eq!(version, crate::SCHEMA_VERSION);
+        let party_tables = store
+            .db
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master \
+                     WHERE type = 'table' AND name IN ('party', 'party_member')",
+                    [],
+                    |row| row.get::<_, i32>(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(party_tables, 2);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DbConfig;
+
+    #[tokio::test]
+    async fn creates_and_reads_a_role() {
+        let dir =
+            std::env::temp_dir().join(format!("ro3roles-{}-{}", std::process::id(), now_secs()));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db, 6);
+        let role = store
+            .create(NewRole {
+                account: "player1",
+                area: 1,
+                name: "Hero",
+                sex: 1,
+                career: 1000,
+                hair: 7,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(role.name, "Hero");
+        assert_eq!(role.scene_entry, SPAWN_SCENE_ENTRY);
+        assert_eq!(role.stats, [1, 1, 1, 1, 1, 1]);
+        assert_eq!(role.exp, 0);
+        assert_eq!(role.job_level, 1);
+        assert_eq!(role.job_exp, 0);
+        assert_eq!(role.bonus_points, 0);
+        assert_eq!(role.stat_plans, None);
+        store.save_stats(role.id, [9, 8, 7, 6, 5, 4]).await.unwrap();
+        assert_eq!(
+            store.get(role.id).await.unwrap().unwrap().stats,
+            [9, 8, 7, 6, 5, 4]
+        );
+        store
+            .save_stats_and_plans(role.id, [2, 3, 4, 5, 6, 7], vec![1, 2, 3])
+            .await
+            .unwrap();
+        let saved = store.get(role.id).await.unwrap().unwrap();
+        assert_eq!(saved.stats, [2, 3, 4, 5, 6, 7]);
+        assert_eq!(saved.stat_plans, Some(vec![1, 2, 3]));
+        store
+            .save_auto_decompose(role.id, vec![4, 5, 6])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get(role.id).await.unwrap().unwrap().auto_decompose,
+            Some(vec![4, 5, 6])
+        );
+        store
+            .save_power_record(role.id, vec![7, 8, 9])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get(role.id).await.unwrap().unwrap().power_record,
+            Some(vec![7, 8, 9])
+        );
+        store
+            .save_card_plans(role.id, vec![10, 11, 12])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get(role.id).await.unwrap().unwrap().card_plans,
+            Some(vec![10, 11, 12])
+        );
+        let levels = EquipLevels {
+            strength: [(1, 2), (2, 1)].into(),
+            refine: [(3, 4)].into(),
+            luck: [(3, 250)].into(),
+            craft_info: [(
+                3001,
+                EquipCraftInfo {
+                    rank: 3,
+                    equip_type: 1,
+                    orange_guarantee: 10,
+                    red_guarantee: 299,
+                    craft_count: 3,
+                },
+            )]
+            .into(),
+            craft_rank_count: [(3, 3)].into(),
+            equip_plans: [(
+                0,
+                EquipPlan {
+                    items_equip_grid: [(3, 2)].into(),
+                    plan_name: "One".into(),
+                },
+            )]
+            .into(),
+            current_equip_plan: 0,
+            inited: true,
+        };
+        let blob = serde_json::to_vec(&levels).unwrap();
+        assert!(String::from_utf8_lossy(&blob).contains("\"Strength\""));
+        store
+            .save_equip_upgrade(role.id, Vec::new(), vec![(7, 49)], blob)
+            .await
+            .unwrap();
+        let saved = store.get(role.id).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<EquipLevels>(saved.equip_levels.as_deref().unwrap()).unwrap(),
+            levels
+        );
+        assert_eq!(store.load_currency(role.id).await.unwrap(), vec![(7, 49)]);
+        let items = vec![
+            ItemRow {
+                guid: 1,
+                entry: 501,
+                stack: 5,
+                pack: 1,
+                sort: 1,
+                expire_tm: 0,
+                is_locked: false,
+                grid: 0,
+                attrs: Default::default(),
+                enchantments: Default::default(),
+            },
+            ItemRow {
+                guid: 2,
+                entry: 502,
+                stack: 1,
+                pack: 2,
+                sort: 1,
+                expire_tm: 99,
+                is_locked: true,
+                grid: 3,
+                attrs: [(100, 11), (140, 7), (80, 22)].into(),
+                enchantments: [(
+                    7001,
+                    ItemEnchantment {
+                        attr: [(2, 3), (14, 2)].into(),
+                        get_time: 12345,
+                    },
+                )]
+                .into(),
+            },
+        ];
+        store
+            .save_kill(role.id, 2, 20, 3, 5, items.clone(), vec![(7, 50)])
+            .await
+            .unwrap();
+        assert_eq!(store.load_currency(role.id).await.unwrap(), vec![(7, 50)]);
+        assert_eq!(store.load_items(role.id).await.unwrap(), items);
+        let enchanted = serde_json::to_string(&items[1].enchantments).unwrap();
+        assert!(enchanted.contains("\"Attr\"") && enchanted.contains("\"GetTime\""));
+        store
+            .save_bag(role.id, items.clone(), vec![(7, 50)])
+            .await
+            .unwrap();
+        assert_eq!(store.load_items(role.id).await.unwrap(), items);
+        store
+            .save_card_state(role.id, items.clone(), vec![(7, 50)], vec![21, 22, 23])
+            .await
+            .unwrap();
+        let saved = store.get(role.id).await.unwrap().unwrap();
+        assert_eq!(saved.card_plans, Some(vec![21, 22, 23]));
+        assert_eq!(store.load_items(role.id).await.unwrap(), items);
+        assert_eq!(store.load_currency(role.id).await.unwrap(), vec![(7, 50)]);
+        let saved = store.get(role.id).await.unwrap().unwrap();
+        assert_eq!(
+            (saved.level, saved.exp, saved.job_level, saved.job_exp),
+            (2, 20, 3, 5)
+        );
+        // The bag is replaced, not appended, by the next kill's commit.
+        let replaced = vec![ItemRow {
+            guid: 3,
+            entry: 501,
+            stack: 2,
+            pack: 1,
+            sort: 1,
+            expire_tm: 0,
+            is_locked: false,
+            grid: 0,
+            attrs: Default::default(),
+            enchantments: Default::default(),
+        }];
+        store
+            .save_kill(role.id, 2, 20, 3, 5, replaced.clone(), vec![(7, 70)])
+            .await
+            .unwrap();
+        assert_eq!(store.load_currency(role.id).await.unwrap(), vec![(7, 70)]);
+        assert_eq!(store.load_items(role.id).await.unwrap(), replaced);
+        assert_eq!(store.for_account("player1").await.unwrap().len(), 1);
+        assert_eq!(
+            store
+                .create(NewRole {
+                    account: "player1",
+                    area: 1,
+                    name: "hero",
+                    sex: 2,
+                    career: 1000,
+                    hair: 3,
+                    spawn: Spawn::default(),
+                })
+                .await,
+            Err(CreateRoleError::NameTaken)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn saves_the_complete_return_location_in_one_statement() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3-position-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db, 6);
+        let role = store
+            .create(NewRole {
+                account: "player1",
+                area: 1,
+                name: "Traveler",
+                sex: 1,
+                career: 1000,
+                hair: 7,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        store
+            .save_position(role.id, 20222, 11.5, 22.5, 33.5, 270.0)
+            .await
+            .unwrap();
+        let saved = store.get(role.id).await.unwrap().unwrap();
+        assert_eq!(saved.scene_entry, 20222);
+        assert_eq!(
+            (saved.pos_x, saved.pos_y, saved.pos_z, saved.face),
+            (11.5, 22.5, 33.5, 270.0)
+        );
+        store
+            .save_position(role.id, 30333, 0.0, 0.0, 0.0, 0.0)
+            .await
+            .unwrap();
+        let reopened = RoleStore::new(
+            Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap()),
+            6,
+        );
+        let saved = reopened.get(role.id).await.unwrap().unwrap();
+        assert_eq!(saved.scene_entry, 30333);
+        assert_eq!(
+            (saved.pos_x, saved.pos_y, saved.pos_z, saved.face),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+        reopened
+            .db
+            .write(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER reject_position BEFORE UPDATE ON role
+                     WHEN NEW.scene_entry = -1 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(reopened
+            .save_position(role.id, -1, 99.0, 99.0, 99.0, 99.0)
+            .await
+            .is_err());
+        let unchanged = reopened.get(role.id).await.unwrap().unwrap();
+        assert_eq!(unchanged.scene_entry, 30333);
+        assert_eq!(
+            (
+                unchanged.pos_x,
+                unchanged.pos_y,
+                unchanged.pos_z,
+                unchanged.face
+            ),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn dungeon_state_cas_and_v21_upgrade_preserve_the_blob() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3-dungeon-state-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let path = dir.join("prontera.db");
+        let db = Arc::new(Db::open(DbConfig::new(&path)).unwrap());
+        let store = RoleStore::new(db.clone(), 6);
+        let role = store
+            .create(NewRole {
+                account: "dungeon",
+                area: 1,
+                name: "DungeonRunner",
+                sex: 1,
+                career: 1000,
+                hair: 0,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.load_dungeon_state(role.id).await.unwrap(), None);
+        let first = br#"{"JobPosition":11,"FirstSetted":true}"#.to_vec();
+        store
+            .save_dungeon_state(role.id, None, first.clone())
+            .await
+            .unwrap();
+        assert!(store
+            .save_dungeon_state(role.id, None, br#"{"JobPosition":12}"#.to_vec())
+            .await
+            .is_err());
+        assert_eq!(
+            store.load_dungeon_state(role.id).await.unwrap(),
+            Some(first.clone())
+        );
+        let second_role = store
+            .create(NewRole {
+                account: "dungeon",
+                area: 1,
+                name: "DungeonRunner2",
+                sex: 1,
+                career: 1000,
+                hair: 0,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        assert!(store
+            .save_dungeon_states(vec![
+                (
+                    role.id,
+                    Some(first.clone()),
+                    br#"{"JobPosition":12}"#.to_vec()
+                ),
+                (second_role.id, Some(b"stale".to_vec()), b"{}".to_vec()),
+            ])
+            .await
+            .is_err());
+        assert_eq!(
+            store.load_dungeon_state(role.id).await.unwrap(),
+            Some(first.clone())
+        );
+        store
+            .save_dungeon_states(vec![
+                (
+                    role.id,
+                    Some(first.clone()),
+                    br#"{"JobPosition":12}"#.to_vec(),
+                ),
+                (second_role.id, None, b"{}".to_vec()),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load_dungeon_state(role.id).await.unwrap(),
+            Some(br#"{"JobPosition":12}"#.to_vec())
+        );
+        assert_eq!(
+            store.load_dungeon_state(second_role.id).await.unwrap(),
+            Some(b"{}".to_vec())
+        );
+        db.write(|conn| {
+            conn.execute_batch("PRAGMA user_version = 21;")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(db);
+
+        let reopened = RoleStore::new(Arc::new(Db::open(DbConfig::new(&path)).unwrap()), 6);
+        assert_eq!(
+            reopened.load_dungeon_state(role.id).await.unwrap(),
+            Some(br#"{"JobPosition":12}"#.to_vec())
+        );
+        let expected = reopened.load_dungeon_state(role.id).await.unwrap();
+        let reward_state =
+            br#"{"JobPosition":12,"Records":{"1:1":{"Passed":true,"FastestMs":5}}}"#.to_vec();
+        let reward_item = ItemRow {
+            guid: 1,
+            entry: 501,
+            stack: 2,
+            pack: 1,
+            sort: 1,
+            expire_tm: 0,
+            is_locked: false,
+            grid: 0,
+            attrs: Default::default(),
+            enchantments: Default::default(),
+        };
+        reopened.db.write(|conn| {
+            conn.execute_batch("CREATE TRIGGER fail_dungeon_item BEFORE INSERT ON item BEGIN SELECT RAISE(ABORT, 'injected'); END;")?;
+            Ok(())
+        }).await.unwrap();
+        assert!(reopened
+            .save_dungeon_settlement(
+                role.id,
+                "run-1".into(),
+                100,
+                expected.clone(),
+                reward_state.clone(),
+                2,
+                10,
+                2,
+                5,
+                vec![reward_item.clone()],
+                vec![(7, 5)]
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            reopened.load_dungeon_state(role.id).await.unwrap(),
+            expected
+        );
+        assert_eq!(reopened.get(role.id).await.unwrap().unwrap().level, 1);
+        assert!(reopened.load_items(role.id).await.unwrap().is_empty());
+        reopened
+            .db
+            .write(|conn| {
+                conn.execute_batch("DROP TRIGGER fail_dungeon_item;")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        reopened
+            .save_dungeon_settlement(
+                role.id,
+                "run-1".into(),
+                100,
+                expected,
+                reward_state.clone(),
+                2,
+                10,
+                2,
+                5,
+                vec![reward_item.clone()],
+                vec![(7, 5)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.load_dungeon_state(role.id).await.unwrap(),
+            Some(reward_state.clone())
+        );
+        assert_eq!(
+            reopened.load_items(role.id).await.unwrap(),
+            vec![reward_item.clone()]
+        );
+        assert_eq!(reopened.load_currency(role.id).await.unwrap(), vec![(7, 5)]);
+        assert!(reopened
+            .has_dungeon_entitlement("run-1", role.id)
+            .await
+            .unwrap());
+        assert!(!reopened
+            .has_dungeon_entitlement("run-2", role.id)
+            .await
+            .unwrap());
+        let journal_payload = DungeonSettlementPayload {
+            expected_state: Some(reward_state.clone()),
+            state: reward_state.clone(),
+            level: 3,
+            exp: 20,
+            job_level: 3,
+            job_exp: 10,
+            items: vec![reward_item.clone()],
+            currency: vec![(7, 10)],
+            rewards: [(501, 2), (7, 5)].into(),
+            delta_version: 1,
+            granted_exp: 0,
+            granted_job_exp: 0,
+            scene: 30333,
+            dungeon_id: 99,
+        };
+        assert!(reopened
+            .stage_dungeon_settlement("run-2".into(), role.id, &journal_payload, 200)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(reopened
+            .stage_dungeon_settlement("run-2".into(), role.id, &journal_payload, 200)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            reopened
+                .pending_dungeon_journal(role.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        reopened
+            .save_dungeon_settlement(
+                role.id,
+                "run-2".into(),
+                200,
+                journal_payload.expected_state,
+                journal_payload.state,
+                journal_payload.level,
+                journal_payload.exp,
+                journal_payload.job_level,
+                journal_payload.job_exp,
+                journal_payload.items,
+                journal_payload.currency,
+            )
+            .await
+            .unwrap();
+        reopened
+            .clear_dungeon_journal("run-2", role.id)
+            .await
+            .unwrap();
+        assert!(reopened
+            .pending_dungeon_journal(role.id)
+            .await
+            .unwrap()
+            .is_empty());
+        let version = reopened
+            .db
+            .read(|conn| Ok(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))?))
+            .await
+            .unwrap();
+        assert_eq!(version, crate::SCHEMA_VERSION);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

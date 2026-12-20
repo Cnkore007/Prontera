@@ -1,0 +1,29 @@
+{
+  "locale": "zh-CN",
+  "game": "RO3",
+  "client_version": "pending-authorized-export",
+  "base_text_table": "Localization_en",
+  "source": {
+    "kind": "pending_authorized_client_export",
+    "rights_basis": "运营提供授权导出；原始文本不随仓库分发"
+  },
+  "translation": {
+    "authors": [],
+    "reviewers": [],
+    "license": "GPL-3.0-or-later",
+    "upstream_refs": [
+      {
+        "project": "PandasWS/Pandas",
+        "url": "https://github.com/PandasWS/Pandas",
+        "used_for": "术语与格式参考"
+      },
+      {
+        "project": "rAthena",
+        "url": "https://github.com/rathena/rathena",
+        "used_for": "术语与格式参考"
+      }
+    ]
+  },
+  "status": "scaffold",
+  "notes": "尚未导入合法客户端文本，不包含任何游戏原文或未审校译文。"
+}

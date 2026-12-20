@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ro3-proto",
+    "crates/ro3-crypto",
+    "crates/ro3-private-files",
+    "crates/ro3-net",
+    "crates/ro3-metrics",
+    "crates/ro3-db",
+    "crates/ro3-data",
+    "crates/ro3-http",
+    "crates/ro3-micro",
+    "crates/ro3-world",
+    "crates/ro3-server",
+    "crates/ro3-bot",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+authors = ["Prontera contributors"]
+repository = "https://github.com/Cnkore007/Prontera"
+
+[workspace.dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+csv = "1"
+flate2 = "1"
+hex = "0.4"
+parking_lot = "0.12"
+pbkdf2 = "0.12"
+prost = "0.13"
+prost-types = "0.13"
+rand = "0.8"
+rmpv = "1"
+rsa = "0.9"
+rusqlite = { version = "0.32", features = ["bundled", "serde_json", "chrono"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# Local crates are path dependencies, not workspace packages.

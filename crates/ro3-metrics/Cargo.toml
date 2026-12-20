@@ -1,0 +1,10 @@
+[package]
+name = "ro3-metrics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Process-lifetime counters and fixed histograms for operator metrics"
+
+[dependencies]
+serde.workspace = true
+parking_lot.workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "ro3-data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Client config tables and scene-editor map data for the RO3 server"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+csv.workspace = true
+tracing.workspace = true

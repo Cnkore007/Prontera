@@ -1,0 +1,16 @@
+[package]
+name = "ro3-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Phonest frame codec, encrypted channel and TCP listeners"
+
+[dependencies]
+ro3-proto = { path = "../ro3-proto" }
+ro3-crypto = { path = "../ro3-crypto" }
+ro3-metrics = { path = "../ro3-metrics" }
+tokio.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+serde.workspace = true
