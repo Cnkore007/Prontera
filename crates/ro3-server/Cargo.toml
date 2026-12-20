@@ -1,0 +1,34 @@
+[package]
+name = "ro3-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Prontera server binary"
+
+[[bin]]
+name = "prontera-server"
+path = "src/main.rs"
+
+[dependencies]
+ro3-proto = { path = "../ro3-proto" }
+ro3-crypto = { path = "../ro3-crypto" }
+ro3-private-files = { path = "../ro3-private-files" }
+ro3-metrics = { path = "../ro3-metrics" }
+ro3-net = { path = "../ro3-net" }
+ro3-db = { path = "../ro3-db" }
+ro3-data = { path = "../ro3-data" }
+ro3-http = { path = "../ro3-http" }
+ro3-micro = { path = "../ro3-micro" }
+ro3-world = { path = "../ro3-world" }
+axum.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap = { version = "4", features = ["derive"] }

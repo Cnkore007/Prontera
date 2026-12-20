@@ -1,0 +1,30 @@
+[package]
+name = "ro3-bot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Protocol bot used for integration tests and load checks"
+
+[[bin]]
+name = "prontera-bot"
+path = "src/main.rs"
+
+[dependencies]
+ro3-proto = { path = "../ro3-proto" }
+ro3-net = { path = "../ro3-net" }
+ro3-micro = { path = "../ro3-micro" }
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+hex.workspace = true
+prost.workspace = true
+rand.workspace = true
+rmpv.workspace = true
+rsa.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

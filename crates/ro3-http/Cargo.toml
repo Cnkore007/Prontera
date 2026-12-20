@@ -1,0 +1,20 @@
+[package]
+name = "ro3-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SDK login, server list, gate key and operator HTTP endpoints"
+
+[dependencies]
+ro3-db = { path = "../ro3-db" }
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+pbkdf2.workspace = true
+rand.workspace = true
+hex.workspace = true
+parking_lot.workspace = true

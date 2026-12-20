@@ -1,0 +1,1743 @@
+//! SQLite persistence for Prontera.
+//!
+//! The design follows the guarantees the original server established:
+//!
+//! * one process owns `prontera.db` in WAL mode with `synchronous=FULL`;
+//! * every runtime write goes through a single writer thread, grouped into one
+//!   transaction per batch (savepoint per job, so one failure does not discard the batch);
+//! * reads use bounded, read-only pools (`PRAGMA query_only=ON`), separate from writes.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
+use tokio::sync::{mpsc, oneshot};
+
+pub mod accounts;
+pub mod economy;
+#[cfg(test)]
+mod economy_tests;
+pub mod guild;
+pub mod guild_campfire;
+pub mod guild_caravan;
+pub mod guild_market;
+pub mod league;
+pub mod party;
+pub mod roles;
+pub mod social;
+pub mod territory;
+pub mod territory_escort;
+pub mod territory_season;
+pub mod war_machines;
+
+pub use accounts::{AccountStore, LoginOutcome};
+pub use economy::{
+    append_economy_receipt, append_economy_receipt_in, EconomyAppend, EconomyCommit, EconomyReceipt,
+};
+pub use guild::{
+    ExpiredFounding, GuildApplicationRow, GuildBuildingRow, GuildFoundingRow, GuildLogParam,
+    GuildLogRow, GuildMemberRow, GuildRow, GuildStore, HelperDecision,
+};
+pub use guild_campfire::GuildCampfireStore;
+pub use guild_caravan::{GuildCaravanMemberRow, GuildCaravanStore, GuildCaravanVersionRow};
+pub use guild_market::{
+    GuildMarketBalanceUpdate, GuildMarketGuildResources, GuildMarketStore, GUILD_MARKET_ROW_ID,
+};
+pub use league::{
+    GuildLeagueEntryRow, GuildLeagueOutcomeRow, GuildLeaguePairRow, GuildLeagueStore,
+};
+pub use party::{PartyMember, PartyRow, PartyStore, PARTY_CAPACITY};
+pub use roles::{
+    DungeonJournalRow, DungeonSettlementPayload, EquipCraftInfo, EquipLevels, EquipPlan,
+    ItemEnchantment, ItemRow, NewRole, RoleRow, RoleStore, Spawn,
+};
+pub use social::{FriendStore, MailboxStore, PrivateChatStore, PRIVATE_CHAT_RETENTION_SECONDS};
+pub use territory::{
+    TerritoryAuctionBidRow, TerritoryAuctionRoundRow, TerritoryAutoBidRow, TerritoryOwnerRow,
+    TerritoryQueueRow, TerritoryRewardPayload, TerritoryRewardRow, TerritoryStore,
+};
+pub use territory_escort::{EscortStore, TERRITORY_ESCORT_SCHEMA_SQL};
+pub use territory_season::{
+    TerritorySeasonArchiveRow, TerritorySeasonRoleRow, TerritorySeasonStore,
+    TERRITORY_SEASON_SCHEMA_SQL,
+};
+pub use war_machines::WarMachineStore;
+
+/// Schema version written to `PRAGMA user_version`.
+pub const SCHEMA_VERSION: i32 = 51;
+
+/// Minimum auto-assigned player role ID.
+///
+/// The client allocates local scene NPCs (`SetMatchMapClientNPC`, `m_bIsLocal = true`)
+/// starting at small sequential integers (`1, 2, 3, ...`) inside the same `LC_UnitManager`
+/// map that holds the local player. Starting player IDs at `100_000_001` avoids colliding
+/// with client-local NPCs and config IDs while staying well inside signed 32-bit, exact
+/// `f64`, and below server NPC (`1 << 40`) / monster (`1 << 41`) namespaces.
+pub const ROLE_ID_SEQUENCE_FLOOR: i64 = 100_000_000;
+
+/// Birth point of a new role (Prontera field 08), matching the client's `SpawnScenePos`.
+pub const SPAWN_SCENE_ENTRY: i64 = 10111;
+pub const SPAWN_X: f32 = 156.0;
+pub const SPAWN_Z: f32 = 192.0;
+
+#[derive(Debug, Clone)]
+pub struct DbConfig {
+    pub path: PathBuf,
+    pub read_pool: usize,
+    pub panel_pool: usize,
+    pub busy_timeout: Duration,
+    pub max_group_jobs: usize,
+    pub max_group_wait: Duration,
+}
+
+impl DbConfig {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            read_pool: 4,
+            panel_pool: 2,
+            busy_timeout: Duration::from_secs(5),
+            max_group_jobs: 64,
+            max_group_wait: Duration::from_millis(25),
+        }
+    }
+}
+
+type JobValue = Box<dyn std::any::Any + Send + 'static>;
+type JobRun = Box<dyn FnOnce(&Connection) -> Result<JobValue, DbError> + Send + 'static>;
+
+struct Job {
+    run: JobRun,
+    done: oneshot::Sender<Result<JobValue, DbError>>,
+}
+
+/// Handle to the database. Cloneable; all clones share the writer and read pools.
+#[derive(Clone)]
+pub struct Db {
+    inner: Arc<DbInner>,
+}
+
+struct DbInner {
+    tx: mpsc::Sender<Job>,
+    reads: Pool,
+    panel_reads: Pool,
+    metrics: DbMetrics,
+}
+
+#[derive(Default)]
+pub struct DbMetrics {
+    pub jobs_total: AtomicU64,
+    pub groups_total: AtomicU64,
+    pub group_jobs_max: AtomicU64,
+    pub failures_total: AtomicU64,
+    pub last_group_us: AtomicU64,
+}
+
+impl DbMetrics {
+    pub fn snapshot(&self) -> MetricsSnapshot {
+        MetricsSnapshot {
+            jobs_total: self.jobs_total.load(Ordering::Relaxed),
+            groups_total: self.groups_total.load(Ordering::Relaxed),
+            group_jobs_max: self.group_jobs_max.load(Ordering::Relaxed),
+            failures_total: self.failures_total.load(Ordering::Relaxed),
+            last_group_us: self.last_group_us.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct MetricsSnapshot {
+    pub jobs_total: u64,
+    pub groups_total: u64,
+    pub group_jobs_max: u64,
+    pub failures_total: u64,
+    pub last_group_us: u64,
+}
+
+impl Db {
+    /// Opens (or creates) the database, applies migrations, and starts the writer thread.
+    pub fn open(config: DbConfig) -> Result<Self, DbError> {
+        let in_memory = config.path == Path::new(":memory:");
+        if !in_memory {
+            if let Some(parent) = config
+                .path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                ro3_private_files::ensure_private_dir(parent)?;
+            }
+            ro3_private_files::ensure_private_file(&config.path)?;
+        }
+        let mut conn = Connection::open(&config.path)?;
+        configure(&conn, &config, false)?;
+        if !in_memory {
+            restrict_db_files(&config.path)?;
+        }
+        migrate(&mut conn)?;
+        configure(&conn, &config, false)?;
+        if !in_memory {
+            restrict_db_files(&config.path)?;
+        }
+
+        let reads = Pool::new(&config.path, config.read_pool, config.busy_timeout)?;
+        let panel_reads = Pool::new(&config.path, config.panel_pool, config.busy_timeout)?;
+        if !in_memory {
+            restrict_db_files(&config.path)?;
+        }
+        let (tx, rx) = mpsc::channel::<Job>(1024);
+
+        std::thread::Builder::new()
+            .name("ro3-db-writer".into())
+            .spawn(move || writer_loop(conn, rx, config.max_group_jobs))
+            .map_err(DbError::Io)?;
+
+        Ok(Self {
+            inner: Arc::new(DbInner {
+                tx,
+                reads,
+                panel_reads,
+                metrics: DbMetrics::default(),
+            }),
+        })
+    }
+
+    /// Runs `f` inside the writer's next transaction, after it commits. The returned
+    /// future resolves only once the statement is durable.
+    pub async fn write<T, F>(&self, f: F) -> Result<T, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, DbError> + Send + 'static,
+    {
+        let (done, wait) = oneshot::channel();
+        let job = Job {
+            run: Box::new(move |conn| {
+                let value = f(conn)?;
+                Ok(Box::new(value) as JobValue)
+            }),
+            done,
+        };
+        self.inner.tx.send(job).await.map_err(|_| DbError::Closed)?;
+        self.inner
+            .metrics
+            .jobs_total
+            .fetch_add(1, Ordering::Relaxed);
+        let value = wait.await.map_err(|_| DbError::Closed)??;
+        value
+            .downcast::<T>()
+            .map(|boxed| *boxed)
+            .map_err(|_| DbError::Join("write result type mismatch".into()))
+    }
+
+    /// Returns the durable server opening time, initializing it on the first write.
+    /// Later starts never move the day boundary; corrupt values fail closed.
+    pub async fn get_or_set_server_open_time(&self, now_secs: u64) -> Result<u64, DbError> {
+        const KEY: &str = "server_open_time_secs";
+        self.write(move |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO server_state(key, value) VALUES(?1, ?2)",
+                (KEY, now_secs.to_string()),
+            )?;
+            let value: String = conn.query_row(
+                "SELECT value FROM server_state WHERE key = ?1",
+                [KEY],
+                |row| row.get(0),
+            )?;
+            value
+                .parse::<u64>()
+                .map_err(|_| DbError::ServerState(format!("invalid {KEY}: {value:?}")))
+        })
+        .await
+    }
+
+    /// Reads through the gameplay read pool.
+    pub async fn read<T, F>(&self, f: F) -> Result<T, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, DbError> + Send + 'static,
+    {
+        self.inner.reads.run(f).await
+    }
+
+    /// Reads through the isolated panel pool so admin queries cannot starve gameplay.
+    pub async fn read_panel<T, F>(&self, f: F) -> Result<T, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, DbError> + Send + 'static,
+    {
+        self.inner.panel_reads.run(f).await
+    }
+
+    pub fn metrics(&self) -> MetricsSnapshot {
+        self.inner.metrics.snapshot()
+    }
+
+    /// Waits for every queued write to commit. Used by tests and graceful shutdown.
+    pub async fn flush(&self) -> Result<(), DbError> {
+        self.write(|_| Ok(())).await
+    }
+}
+
+fn configure(conn: &Connection, config: &DbConfig, read_only: bool) -> Result<(), DbError> {
+    conn.busy_timeout(config.busy_timeout)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=FULL;
+         PRAGMA foreign_keys=ON;
+         PRAGMA temp_store=MEMORY;",
+    )?;
+    if read_only {
+        conn.execute_batch("PRAGMA query_only=ON;")?;
+    }
+    Ok(())
+}
+
+fn restrict_db_files(path: &std::path::Path) -> std::io::Result<()> {
+    ro3_private_files::restrict_private_file_if_exists(path)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        ro3_private_files::restrict_private_file_if_exists(std::path::Path::new(&sidecar))?;
+    }
+    Ok(())
+}
+
+fn migrate(conn: &mut Connection) -> Result<(), DbError> {
+    let version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(DbError::SchemaTooNew(version));
+    }
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if version < 1 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS account (
+                name          TEXT PRIMARY KEY,
+                password_hash BLOB NOT NULL,
+                salt          BLOB NOT NULL,
+                created_utc   TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS account_name_nocase ON account(name COLLATE NOCASE);
+
+            CREATE TABLE IF NOT EXISTS auth_token (
+                token       TEXT PRIMARY KEY,
+                kind        TEXT NOT NULL,
+                account     TEXT NOT NULL,
+                expires_utc INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS auth_token_account ON auth_token(account);
+
+            CREATE TABLE IF NOT EXISTS account_ban (
+                account     TEXT PRIMARY KEY,
+                reason      TEXT NOT NULL DEFAULT '',
+                banned_utc  TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS role (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                account         TEXT NOT NULL,
+                area            INTEGER NOT NULL,
+                name            TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                sex             INTEGER NOT NULL,
+                career          INTEGER NOT NULL,
+                level           INTEGER NOT NULL DEFAULT 1,
+                hair            INTEGER NOT NULL DEFAULT 0,
+                create_time     INTEGER NOT NULL,
+                last_login_time INTEGER NOT NULL,
+                scene_entry     INTEGER NOT NULL,
+                pos_x           REAL NOT NULL,
+                pos_y           REAL NOT NULL DEFAULT 0,
+                pos_z           REAL NOT NULL,
+                face            REAL NOT NULL DEFAULT 0,
+                settings        BLOB
+            );
+            CREATE INDEX IF NOT EXISTS role_account ON role(account);
+
+            CREATE TABLE IF NOT EXISTS server_state (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS login_audit (
+                id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                account   TEXT NOT NULL,
+                source    TEXT NOT NULL,
+                address   TEXT NOT NULL,
+                ok        INTEGER NOT NULL,
+                at_utc    INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS login_audit_account ON login_audit(account, at_utc);
+            "#,
+        )?;
+    }
+    if version < 2 {
+        // Allocated base stats STR..LUK (`RoleProgress.Stats`, default 1 each).
+        // A partially migrated or rewound v1 database may already contain one or
+        // more of these columns; replaying v2 must remain idempotent.
+        for column in [
+            "stat_str", "stat_agi", "stat_vit", "stat_int", "stat_dex", "stat_luk",
+        ] {
+            let has_column = tx.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('role') WHERE name = ?1",
+                [column],
+                |row| row.get::<_, i32>(0),
+            )? > 0;
+            if !has_column {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE role ADD COLUMN {column} INTEGER NOT NULL DEFAULT 1;"
+                ))?;
+            }
+        }
+    }
+    if version < 3 {
+        // Level progression (`RoleProgress.Exp`/`JobLevel`/`JobExp`/`BonusPoints`) and the
+        // 5067 stat-plan blob (`StatPlanState.Info`; the active plan stays in stat_*).
+        tx.execute_batch(
+            r#"
+            ALTER TABLE role ADD COLUMN exp INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE role ADD COLUMN job_level INTEGER NOT NULL DEFAULT 1;
+            ALTER TABLE role ADD COLUMN job_exp INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE role ADD COLUMN bonus_points INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE role ADD COLUMN stat_plans BLOB;
+            "#,
+        )?;
+    }
+    if version < 4 {
+        // The role's bag (`Accounts/ItemStore.cs`): one row per item instance. The pack and
+        // sort columns are the 5009 DBPackInfo contents; `expire_tm` is 0 for a permanent item.
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS item (
+                role_id   INTEGER NOT NULL,
+                guid      INTEGER NOT NULL,
+                entry     INTEGER NOT NULL,
+                stack     INTEGER NOT NULL,
+                pack      INTEGER NOT NULL,
+                sort      INTEGER NOT NULL,
+                expire_tm INTEGER NOT NULL DEFAULT 0,
+                is_locked INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(role_id, guid)
+            );
+            CREATE INDEX IF NOT EXISTS item_role ON item(role_id, pack, sort);
+            "#,
+        )?;
+    }
+    if version < 5 {
+        // The currency map of `DBItemsInfo.currency`: one balance per item entry.
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS currency (
+                role_id INTEGER NOT NULL,
+                entry   INTEGER NOT NULL,
+                amount  INTEGER NOT NULL,
+                PRIMARY KEY(role_id, entry)
+            );
+            "#,
+        )?;
+    }
+    if version < 6 {
+        // The equipment grid (`InvItem.Grid`): 0 is the bag, 1..8 the worn slots of pack 2.
+        tx.execute_batch(
+            r#"
+            ALTER TABLE item ADD COLUMN grid INTEGER NOT NULL DEFAULT 0;
+            "#,
+        )?;
+    }
+    if version < 7 {
+        // Numeric ItemBaseInfo.itemInfos (`InvItem.Attrs`): rolled stats, entries and specials.
+        tx.execute_batch(
+            r#"
+            ALTER TABLE item ADD COLUMN attrs TEXT;
+            "#,
+        )?;
+    }
+    if version < 8 {
+        // Auto-decompose filters (`Profile.AutoDecompose`), published in 5009 field 80.
+        tx.execute_batch(
+            r#"
+            ALTER TABLE role ADD COLUMN auto_decompose BLOB;
+            "#,
+        )?;
+    }
+    if version < 9 {
+        // Current and historical player power (`PowerService.Record`), four big-endian int64s.
+        tx.execute_batch(
+            r#"
+            ALTER TABLE role ADD COLUMN power_record BLOB;
+            "#,
+        )?;
+    }
+    if version < 10 {
+        // Per-grid strength, refine and refine luck (`CharacterService.EquipLevels`).
+        tx.execute_batch(
+            r#"
+            ALTER TABLE role ADD COLUMN equip_levels BLOB;
+            "#,
+        )?;
+    }
+    if version < 11 {
+        // Per-instance equipment enchantments (`InvItem.Enchantments`), keyed by row id.
+        tx.execute_batch(
+            r#"
+            ALTER TABLE item ADD COLUMN enchantments TEXT;
+            "#,
+        )?;
+    }
+    if version < 12 {
+        // Saved equipment-card layouts (`CardService`'s DBStorageHoleInfo protobuf blob).
+        tx.execute_batch(
+            r#"
+            ALTER TABLE role ADD COLUMN card_plans BLOB;
+            "#,
+        )?;
+    }
+    if version < 13 {
+        tx.execute_batch("ALTER TABLE role ADD COLUMN shop BLOB;")?;
+    }
+    if version < 14 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE party (
+                team_id          INTEGER PRIMARY KEY,
+                revision         INTEGER NOT NULL,
+                leader           INTEGER NOT NULL,
+                created          INTEGER NOT NULL,
+                target_id        INTEGER NOT NULL,
+                min_battle_point INTEGER NOT NULL,
+                description      TEXT NOT NULL,
+                area             TEXT NOT NULL,
+                play_book_id     INTEGER NOT NULL
+            );
+            CREATE TABLE party_member (
+                guid       INTEGER PRIMARY KEY REFERENCES role(id),
+                team_id    INTEGER NOT NULL REFERENCES party(team_id) ON DELETE CASCADE,
+                team_index INTEGER NOT NULL CHECK(team_index BETWEEN 0 AND 4),
+                joined     INTEGER NOT NULL,
+                card       TEXT NOT NULL,
+                UNIQUE(team_id, team_index)
+            );
+            "#,
+        )?;
+    }
+    if version < 15 {
+        // A database may have been rewound by an older test/tool that only lowered
+        // `user_version`; do not fail if the column is already present.
+        let has_task_book = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('role') WHERE name = 'task_book'",
+            [],
+            |row| row.get::<_, i32>(0),
+        )? > 0;
+        if !has_task_book {
+            tx.execute_batch("ALTER TABLE role ADD COLUMN task_book BLOB;")?;
+        }
+    }
+    if version < 16 {
+        // Social storage is local to ro3-db: bidirectional friend links,
+        // directional applications, and one opaque mailbox blob per role.
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS friend_link (
+                owner    INTEGER NOT NULL,
+                other    INTEGER NOT NULL,
+                since    INTEGER NOT NULL,
+                intimacy INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(owner, other)
+            );
+            CREATE TABLE IF NOT EXISTS friend_application (
+                target   INTEGER NOT NULL,
+                applicant INTEGER NOT NULL,
+                created  INTEGER NOT NULL,
+                PRIMARY KEY(target, applicant)
+            );
+            CREATE TABLE IF NOT EXISTS mailbox (
+                role_id INTEGER PRIMARY KEY,
+                payload BLOB NOT NULL
+            );
+            "#,
+        )?;
+    }
+    if version < 17 {
+        // Core economy receipt storage. Asset legs and the upstream retention
+        // extensions are deliberately outside this slice.
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS economy_meta (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                realm_id TEXT NOT NULL UNIQUE,
+                next_sequence INTEGER NOT NULL CHECK(next_sequence>=0),
+                retained_floor INTEGER NOT NULL DEFAULT 0 CHECK(retained_floor=0)
+            );
+            CREATE TABLE IF NOT EXISTS operation_receipt (
+                operation_id TEXT PRIMARY KEY,
+                realm_id TEXT NOT NULL,
+                commit_seq INTEGER NOT NULL UNIQUE,
+                actor_account TEXT NOT NULL,
+                actor_role INTEGER NOT NULL,
+                command_kind TEXT NOT NULL,
+                request_fingerprint TEXT NOT NULL,
+                intent_hash TEXT NOT NULL,
+                intent_payload BLOB NOT NULL,
+                source_key TEXT NOT NULL UNIQUE,
+                recorded_utc_ms INTEGER NOT NULL,
+                effective_utc_ms INTEGER NOT NULL,
+                outcome BLOB NOT NULL,
+                child_receipts BLOB NOT NULL,
+                before_revisions TEXT NOT NULL,
+                after_revisions TEXT NOT NULL,
+                leg_count INTEGER NOT NULL CHECK(leg_count>=0 AND (command_kind<>'npc-shop-buy' OR leg_count>0))
+            );
+            CREATE TABLE IF NOT EXISTS operation_source (
+                realm_id TEXT NOT NULL,
+                source_key TEXT NOT NULL,
+                operation_id TEXT NOT NULL,
+                PRIMARY KEY(realm_id,source_key),
+                FOREIGN KEY(operation_id) REFERENCES operation_receipt(operation_id)
+            );
+            CREATE INDEX IF NOT EXISTS operation_source_key ON operation_source(source_key);
+            "#,
+        )?;
+        let mut realm_bytes = [0_u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut realm_bytes);
+        let realm_id = hex::encode(realm_bytes);
+        tx.execute(
+            "INSERT OR IGNORE INTO economy_meta(singleton,realm_id,next_sequence,retained_floor)
+             VALUES(1,?1,0,0)",
+            [realm_id],
+        )?;
+    }
+    if version < 18 {
+        for column in ["season_talent", "new_activity_info"] {
+            let has_column = tx.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('role') WHERE name = ?1",
+                [column],
+                |row| row.get::<_, i32>(0),
+            )? > 0;
+            if !has_column {
+                tx.execute_batch(&format!("ALTER TABLE role ADD COLUMN {column} BLOB;"))?;
+            }
+        }
+    }
+    if version < 19 {
+        for column in ["daily_activity", "stage_rewards", "growth_class"] {
+            let has_column = tx.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('role') WHERE name = ?1",
+                [column],
+                |row| row.get::<_, i32>(0),
+            )? > 0;
+            if !has_column {
+                tx.execute_batch(&format!("ALTER TABLE role ADD COLUMN {column} BLOB;"))?;
+            }
+        }
+    }
+    if version < 20 {
+        let has_column = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('role') WHERE name = 'skill_info'",
+            [],
+            |row| row.get::<_, i32>(0),
+        )? > 0;
+        if !has_column {
+            tx.execute_batch("ALTER TABLE role ADD COLUMN skill_info BLOB;")?;
+        }
+    }
+    if version < 21 {
+        // Offline private-message outbox. Payloads stay opaque here; the world
+        // layer owns the Tencent.IM protobuf contract.
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS private_chat (
+                message_id TEXT PRIMARY KEY,
+                sender_id INTEGER NOT NULL,
+                recipient_id INTEGER NOT NULL,
+                payload BLOB NOT NULL,
+                send_time INTEGER NOT NULL,
+                delivered INTEGER NOT NULL DEFAULT 0 CHECK(delivered IN (0, 1))
+            );
+            CREATE INDEX IF NOT EXISTS private_chat_recipient
+                ON private_chat(recipient_id, sender_id, delivered, send_time);
+            "#,
+        )?;
+    }
+    if version < 22 {
+        let has_column = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('role') WHERE name = 'dungeon_state'",
+            [],
+            |row| row.get::<_, i32>(0),
+        )? > 0;
+        if !has_column {
+            tx.execute_batch("ALTER TABLE role ADD COLUMN dungeon_state BLOB;")?;
+        }
+    }
+    if version < 23 {
+        let has_column = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('role') WHERE name = 'guild_id'",
+            [],
+            |row| row.get::<_, i32>(0),
+        )? > 0;
+        if !has_column {
+            tx.execute_batch("ALTER TABLE role ADD COLUMN guild_id INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS guild (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                announce TEXT NOT NULL DEFAULT '',
+                icon BLOB NOT NULL,
+                leader_id INTEGER NOT NULL REFERENCES role(id),
+                created INTEGER NOT NULL,
+                status INTEGER NOT NULL DEFAULT 2
+            );
+            CREATE TABLE IF NOT EXISTS guild_member (
+                guild_id INTEGER NOT NULL REFERENCES guild(id) ON DELETE CASCADE,
+                role_id INTEGER PRIMARY KEY REFERENCES role(id),
+                name TEXT NOT NULL,
+                career INTEGER NOT NULL,
+                level INTEGER NOT NULL,
+                power INTEGER NOT NULL DEFAULT 0,
+                joined INTEGER NOT NULL,
+                official INTEGER NOT NULL,
+                last_login INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS guild_member_guild ON guild_member(guild_id, joined);
+            "#,
+        )?;
+    }
+    if version < 24 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS guild_application (
+                guild_id INTEGER NOT NULL REFERENCES guild(id) ON DELETE CASCADE,
+                role_id INTEGER PRIMARY KEY REFERENCES role(id),
+                name TEXT NOT NULL,
+                career INTEGER NOT NULL,
+                level INTEGER NOT NULL,
+                power INTEGER NOT NULL DEFAULT 0,
+                applied INTEGER NOT NULL,
+                UNIQUE(guild_id, role_id)
+            );
+            CREATE INDEX IF NOT EXISTS guild_application_guild
+                ON guild_application(guild_id, applied);
+            "#,
+        )?;
+    }
+    if version < 25 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS guild_permission (
+                guild_id INTEGER NOT NULL REFERENCES guild(id) ON DELETE CASCADE,
+                official INTEGER NOT NULL,
+                right_id INTEGER NOT NULL,
+                PRIMARY KEY(guild_id, official, right_id)
+            );
+            CREATE TABLE IF NOT EXISTS guild_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL REFERENCES guild(id) ON DELETE CASCADE,
+                kind INTEGER NOT NULL,
+                cfg_id INTEGER NOT NULL,
+                players TEXT NOT NULL,
+                param TEXT NOT NULL,
+                time INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS guild_log_guild ON guild_log(guild_id, kind, id);
+            "#,
+        )?;
+    }
+    if version < 26 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS dungeon_entitlement (
+                run_key TEXT NOT NULL,
+                role_id INTEGER NOT NULL REFERENCES role(id),
+                settled_at INTEGER NOT NULL,
+                PRIMARY KEY(run_key, role_id)
+            );
+            "#,
+        )?;
+    }
+    if version < 27 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS dungeon_settlement_journal (
+                run_key TEXT NOT NULL,
+                role_id INTEGER NOT NULL REFERENCES role(id),
+                payload BLOB NOT NULL,
+                created INTEGER NOT NULL,
+                PRIMARY KEY(run_key, role_id)
+            );
+            "#,
+        )?;
+    }
+    if version < 28 {
+        // Founding responders share `guild_application`: kind 0 is a normal enter application,
+        // kind 1 a response to a guild being founded. A role may wait in several foundings at
+        // once, so the v24 role-keyed table is rebuilt with a (guild_id, role_id) key. Normal
+        // callers keep their one-application-per-role behavior in `GuildStore::apply`.
+        let has_kind = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('guild_application') WHERE name = 'kind'",
+            [],
+            |row| row.get::<_, i32>(0),
+        )? > 0;
+        if !has_kind {
+            tx.execute_batch(
+                r#"
+                DROP INDEX IF EXISTS guild_application_guild;
+                ALTER TABLE guild_application RENAME TO guild_application_v27;
+                CREATE TABLE guild_application (
+                    guild_id INTEGER NOT NULL REFERENCES guild(id) ON DELETE CASCADE,
+                    role_id INTEGER NOT NULL REFERENCES role(id),
+                    name TEXT NOT NULL,
+                    career INTEGER NOT NULL,
+                    level INTEGER NOT NULL,
+                    power INTEGER NOT NULL DEFAULT 0,
+                    applied INTEGER NOT NULL,
+                    kind INTEGER NOT NULL DEFAULT 0 CHECK(kind IN (0, 1)),
+                    PRIMARY KEY(guild_id, role_id)
+                );
+                INSERT INTO guild_application(
+                    guild_id, role_id, name, career, level, power, applied, kind
+                )
+                SELECT guild_id, role_id, name, career, level, power, applied, 0
+                FROM guild_application_v27;
+                DROP TABLE guild_application_v27;
+                "#,
+            )?;
+        }
+        tx.execute_batch(
+            r#"
+            CREATE INDEX IF NOT EXISTS guild_application_guild
+                ON guild_application(guild_id, kind, applied);
+            CREATE INDEX IF NOT EXISTS guild_application_role
+                ON guild_application(role_id, kind);
+            "#,
+        )?;
+        for (column, definition) in [
+            ("helper_deadline", "INTEGER NOT NULL DEFAULT 0"),
+            ("auto_create_helper", "INTEGER NOT NULL DEFAULT 0"),
+            ("founding_item", "INTEGER NOT NULL DEFAULT 0"),
+            ("founding_count", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let has_column = tx.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('guild') WHERE name = ?1",
+                [column],
+                |row| row.get::<_, i32>(0),
+            )? > 0;
+            if !has_column {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE guild ADD COLUMN {column} {definition};"
+                ))?;
+            }
+        }
+    }
+    if version < 29 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS territory_ownership(
+                zone_id INTEGER PRIMARY KEY,
+                guild_id INTEGER NOT NULL,
+                changed INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS territory_ownership_guild
+                ON territory_ownership(guild_id, zone_id);
+            "#,
+        )?;
+    }
+    if version < 30 {
+        // Territory auction escrow (`FactionWorldService.Auctions.cs`). Guilds keep two
+        // treasuries so refunds return to the treasury a bid was originally escrowed from.
+        for (column, definition) in [
+            ("auction_materials", "INTEGER NOT NULL DEFAULT 0"),
+            ("materials", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let has_column = tx.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('guild') WHERE name = ?1",
+                [column],
+                |row| row.get::<_, i32>(0),
+            )? > 0;
+            if !has_column {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE guild ADD COLUMN {column} {definition};"
+                ))?;
+            }
+        }
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS territory_auction_round(
+                round_id  INTEGER PRIMARY KEY,
+                final_end INTEGER NOT NULL,
+                settled   INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS territory_auction_zone(
+                round_id   INTEGER NOT NULL,
+                zone_id    INTEGER NOT NULL,
+                seat_count INTEGER NOT NULL,
+                PRIMARY KEY(round_id, zone_id)
+            );
+            CREATE TABLE IF NOT EXISTS territory_auction_bid(
+                round_id  INTEGER NOT NULL,
+                zone_id   INTEGER NOT NULL,
+                guild_id  INTEGER NOT NULL,
+                amount    INTEGER NOT NULL,
+                bid_time  INTEGER NOT NULL,
+                legacy    INTEGER NOT NULL DEFAULT 0,
+                occupier  INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(round_id, zone_id, guild_id)
+            );
+            CREATE INDEX IF NOT EXISTS territory_auction_bid_guild
+                ON territory_auction_bid(guild_id, round_id);
+            CREATE INDEX IF NOT EXISTS territory_auction_bid_round
+                ON territory_auction_bid(round_id, zone_id);
+            "#,
+        )?;
+    }
+    if version < 31 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS territory_auction_auto(
+                round_id INTEGER NOT NULL,
+                guild_id INTEGER NOT NULL,
+                zone_id INTEGER NOT NULL,
+                initial_bid INTEGER NOT NULL,
+                max_bid INTEGER NOT NULL,
+                style INTEGER NOT NULL,
+                state INTEGER NOT NULL,
+                next_bid INTEGER NOT NULL,
+                creator INTEGER NOT NULL,
+                PRIMARY KEY(round_id, guild_id)
+            );
+            CREATE INDEX IF NOT EXISTS territory_auction_auto_due
+                ON territory_auction_auto(state, next_bid, round_id);
+            "#,
+        )?;
+    }
+    if version < 32 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS territory_queue(
+                role_id INTEGER PRIMARY KEY,
+                zone_id INTEGER NOT NULL,
+                scene_entry INTEGER NOT NULL,
+                x REAL NOT NULL,
+                y REAL NOT NULL,
+                z REAL NOT NULL,
+                joined INTEGER NOT NULL,
+                enter_at INTEGER NOT NULL DEFAULT 0,
+                away_since INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS territory_queue_zone
+                ON territory_queue(zone_id, joined);
+            "#,
+        )?;
+    }
+    if version < 33 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS territory_reward(
+                instance_id INTEGER NOT NULL,
+                role_id INTEGER NOT NULL,
+                payload BLOB NOT NULL,
+                created INTEGER NOT NULL,
+                PRIMARY KEY(instance_id, role_id)
+            );
+            CREATE INDEX IF NOT EXISTS territory_reward_role
+                ON territory_reward(role_id, instance_id);
+            "#,
+        )?;
+    }
+    if version < 34 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS guild_tech(
+                guild_id INTEGER NOT NULL,
+                season INTEGER NOT NULL,
+                tech_id INTEGER NOT NULL,
+                level INTEGER NOT NULL,
+                PRIMARY KEY(guild_id, season, tech_id)
+            );
+            "#,
+        )?;
+    }
+    if version < 35 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS guild_building(
+                guild_id INTEGER NOT NULL,
+                building_type INTEGER NOT NULL,
+                level INTEGER NOT NULL,
+                PRIMARY KEY(guild_id, building_type)
+            );
+            "#,
+        )?;
+    }
+    if version < 36 {
+        let has_column = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('guild') WHERE name = 'contribution'",
+            [],
+            |row| row.get::<_, i32>(0),
+        )? > 0;
+        if !has_column {
+            tx.execute_batch(
+                "ALTER TABLE guild ADD COLUMN contribution INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        let has_column = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('guild_building') WHERE name = 'end_time'",
+            [],
+            |row| row.get::<_, i32>(0),
+        )? > 0;
+        if !has_column {
+            tx.execute_batch(
+                "ALTER TABLE guild_building ADD COLUMN end_time INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+    }
+    if version < 37 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS guild_league_entry(
+                tournament_index INTEGER NOT NULL,
+                guild_id INTEGER NOT NULL,
+                strength INTEGER NOT NULL,
+                rank INTEGER NOT NULL,
+                PRIMARY KEY(tournament_index, guild_id)
+            );
+            CREATE INDEX IF NOT EXISTS guild_league_entry_rank
+                ON guild_league_entry(tournament_index, rank);
+            "#,
+        )?;
+    }
+    if version < 38 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS guild_league_pair(
+                tournament_index INTEGER NOT NULL,
+                tier INTEGER NOT NULL,
+                group_order INTEGER NOT NULL,
+                pair_order INTEGER NOT NULL,
+                blue_guild_id INTEGER NOT NULL,
+                red_guild_id INTEGER NOT NULL,
+                PRIMARY KEY(tournament_index, tier, group_order, pair_order)
+            );
+            CREATE INDEX IF NOT EXISTS guild_league_pair_guild
+                ON guild_league_pair(tournament_index, blue_guild_id, red_guild_id);
+            "#,
+        )?;
+    }
+    if version < 39 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS guild_league_outcome(
+                tournament_index INTEGER NOT NULL,
+                round INTEGER NOT NULL,
+                pair_order INTEGER NOT NULL,
+                winner_guild_id INTEGER NOT NULL,
+                loser_guild_id INTEGER NOT NULL,
+                ended INTEGER NOT NULL,
+                PRIMARY KEY(tournament_index, round, pair_order)
+            );
+            "#,
+        )?;
+    }
+    if version < 40 {
+        for (column, definition) in [
+            ("activity_week", "INTEGER NOT NULL DEFAULT 0"),
+            ("cur_activity", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_activity", "INTEGER NOT NULL DEFAULT 0"),
+            ("funds", "INTEGER NOT NULL DEFAULT 0"),
+            ("prestige", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let has_column = tx.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('guild') WHERE name = ?1",
+                [column],
+                |row| row.get::<_, i32>(0),
+            )? > 0;
+            if !has_column {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE guild ADD COLUMN {column} {definition};"
+                ))?;
+            }
+        }
+    }
+    if version < 41 {
+        for (column, definition) in [
+            ("broad_email_day", "INTEGER NOT NULL DEFAULT 0"),
+            ("broad_email_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("next_broad_email_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let has_column = tx.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('guild') WHERE name = ?1",
+                [column],
+                |row| row.get::<_, i32>(0),
+            )? > 0;
+            if !has_column {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE guild ADD COLUMN {column} {definition};"
+                ))?;
+            }
+        }
+    }
+    if version < 42 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS guild_campfire(
+                guild_id INTEGER PRIMARY KEY,
+                state BLOB NOT NULL
+            );
+            "#,
+        )?;
+    }
+    if version < 43 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS guild_caravan_member(
+                role_id INTEGER PRIMARY KEY,
+                state BLOB NOT NULL,
+                revision INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS guild_caravan_version(
+                guild_id INTEGER PRIMARY KEY,
+                day INTEGER NOT NULL,
+                revision INTEGER NOT NULL
+            );
+            "#,
+        )?;
+    }
+    if version < 44 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS guild_market(
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                state BLOB NOT NULL
+            );
+            "#,
+        )?;
+    }
+    if version < 45 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS war_machine_guild(
+                guild_id INTEGER PRIMARY KEY,
+                state BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS war_machine_room(
+                room_id INTEGER PRIMARY KEY,
+                state BLOB NOT NULL
+            );
+            "#,
+        )?;
+    }
+    if version < 46 {
+        tx.execute_batch(territory_escort::TERRITORY_ESCORT_SCHEMA_SQL)?;
+    }
+    if version < 47 {
+        tx.execute_batch(territory_season::TERRITORY_SEASON_SCHEMA_SQL)?;
+    }
+    if version < 48 {
+        tx.execute_batch(league::LEAGUE_SCHEMA_SQL)?;
+    }
+    if version < 49 {
+        let has_column = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('role') WHERE name = 'item_use_times'",
+            [],
+            |row| row.get::<_, i32>(0),
+        )? > 0;
+        if !has_column {
+            tx.execute_batch("ALTER TABLE role ADD COLUMN item_use_times BLOB;")?;
+        }
+    }
+    if version < 50 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS role_activity_epoch(
+                role_id INTEGER PRIMARY KEY REFERENCES role(id) ON DELETE CASCADE,
+                daily_epoch INTEGER NOT NULL DEFAULT 0,
+                weekly_epoch INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS guild_right_template(
+                right_id INTEGER NOT NULL,
+                official INTEGER NOT NULL,
+                PRIMARY KEY(right_id, official)
+            );
+            CREATE TABLE IF NOT EXISTS mvp_player(
+                player_id INTEGER PRIMARY KEY REFERENCES role(id) ON DELETE CASCADE,
+                first_num INTEGER NOT NULL DEFAULT 0,
+                end_num INTEGER NOT NULL DEFAULT 0,
+                join_num INTEGER NOT NULL DEFAULT 0,
+                team_num INTEGER NOT NULL DEFAULT 0,
+                last_time INTEGER NOT NULL DEFAULT 0
+            );
+            "#,
+        )?;
+        let has_column = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('guild') WHERE name = 'permissions_initialized'",
+            [],
+            |row| row.get::<_, i32>(0),
+        )? > 0;
+        if !has_column {
+            tx.execute_batch(
+                "ALTER TABLE guild ADD COLUMN permissions_initialized INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        tx.execute_batch(
+            "UPDATE guild SET permissions_initialized=1
+             WHERE id IN (SELECT DISTINCT guild_id FROM guild_permission);",
+        )?;
+    }
+    if version < 51 {
+        tx.execute(
+            "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'role' AND seq < ?1",
+            [ROLE_ID_SEQUENCE_FLOOR],
+        )?;
+        tx.execute(
+            "INSERT INTO sqlite_sequence(name, seq)
+             SELECT 'role', ?1
+             WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'role')",
+            [ROLE_ID_SEQUENCE_FLOOR],
+        )?;
+    }
+    tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn writer_loop(mut conn: Connection, mut rx: mpsc::Receiver<Job>, max_jobs: usize) {
+    loop {
+        let Some(first) = rx.blocking_recv() else {
+            return;
+        };
+        let mut jobs = vec![first];
+        let started = Instant::now();
+        while jobs.len() < max_jobs {
+            match rx.try_recv() {
+                Ok(job) => jobs.push(job),
+                Err(_) => break,
+            }
+            if started.elapsed() >= Duration::from_millis(25) {
+                break;
+            }
+        }
+        let batch_len = jobs.len() as u64;
+        let mut tx: Transaction =
+            match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(tx) => tx,
+                Err(error) => {
+                    tracing::error!(%error, "could not begin a write transaction");
+                    for job in jobs {
+                        let _ = job.done.send(Err(DbError::Commit(error.to_string())));
+                    }
+                    continue;
+                }
+            };
+        let mut results = Vec::with_capacity(jobs.len());
+        for job in jobs.drain(..) {
+            let Job { run, done } = job;
+            let result = match tx.savepoint() {
+                Ok(mut savepoint) => match run(&savepoint) {
+                    Ok(value) => match savepoint.commit() {
+                        Ok(()) => Ok(value),
+                        Err(error) => Err(DbError::from(error)),
+                    },
+                    Err(error) => {
+                        let _ = savepoint.rollback();
+                        Err(error)
+                    }
+                },
+                Err(error) => Err(DbError::from(error)),
+            };
+            results.push((done, result));
+        }
+        // Values are released to callers only after the group commit is durable, so a
+        // reply can never describe a state that a crash would lose.
+        match tx.commit() {
+            Ok(()) => {
+                for (done, result) in results {
+                    let _ = done.send(result);
+                }
+            }
+            Err(error) => {
+                let message = error.to_string();
+                tracing::error!(%error, jobs = batch_len, "group commit failed");
+                for (done, _) in results {
+                    let _ = done.send(Err(DbError::Commit(message.clone())));
+                }
+            }
+        }
+    }
+}
+
+/// A fixed set of read-only connections, handed out round-robin.
+struct Pool {
+    conns: Vec<Arc<Mutex<Connection>>>,
+    next: AtomicUsize,
+}
+
+impl Pool {
+    fn new(path: &Path, size: usize, busy_timeout: Duration) -> Result<Self, DbError> {
+        let mut conns = Vec::with_capacity(size.max(1));
+        for _ in 0..size.max(1) {
+            let conn = Connection::open(path)?;
+            conn.busy_timeout(busy_timeout)?;
+            conn.execute_batch("PRAGMA query_only=ON; PRAGMA foreign_keys=ON;")?;
+            conns.push(Arc::new(Mutex::new(conn)));
+        }
+        Ok(Self {
+            conns,
+            next: AtomicUsize::new(0),
+        })
+    }
+
+    async fn run<T, F>(&self, f: F) -> Result<T, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, DbError> + Send + 'static,
+    {
+        let index = self.next.fetch_add(1, Ordering::Relaxed) % self.conns.len();
+        // SAFETY-free indexing: the modulo above keeps the index in range.
+        let conn = self.conns[index].clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn.lock();
+            f(&guard)
+        })
+        .await
+        .map_err(|error| DbError::Join(error.to_string()))?
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DbError {
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("database schema version {0} is newer than this binary")]
+    SchemaTooNew(i32),
+    #[error("database writer is closed")]
+    Closed,
+    #[error("write rejected")]
+    Rejected,
+    #[error("join: {0}")]
+    Join(String),
+    #[error("commit failed: {0}")]
+    Commit(String),
+    #[error("invalid credentials")]
+    InvalidCredentials,
+    #[error("account banned")]
+    Banned,
+    #[error("role name already exists")]
+    NameTaken,
+    #[error("too many roles on this account")]
+    TooManyRoles,
+    #[error("role not found")]
+    RoleNotFound,
+    #[error("party {0} changed concurrently")]
+    PartyConflict(i64),
+    #[error("invalid party: {0}")]
+    InvalidParty(String),
+    #[error("party json: {0}")]
+    PartyJson(#[from] serde_json::Error),
+    #[error("economy conflict or corrupt receipt: {0}")]
+    EconomyConflict(String),
+    #[error("mailbox: {0}")]
+    Mailbox(String),
+    #[error("server state: {0}")]
+    ServerState(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn migrations_are_idempotent_and_writes_commit() {
+        let dir =
+            std::env::temp_dir().join(format!("ro3db-{}-{}", std::process::id(), rand_suffix()));
+        let path = dir.join("prontera.db");
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        db.write(|conn| {
+            conn.execute("INSERT INTO server_state(key, value) VALUES('a','1')", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let value = db
+            .read(|conn| {
+                let v: String =
+                    conn.query_row("SELECT value FROM server_state WHERE key='a'", [], |row| {
+                        row.get(0)
+                    })?;
+                Ok(v)
+            })
+            .await
+            .unwrap();
+        assert_eq!(value, "1");
+        let version = db
+            .read(|conn| Ok(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))?))
+            .await
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        drop(db);
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        db.flush().await.unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn item_use_times_v49_migration_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3db-use-times-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let path = dir.join("prontera.db");
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        drop(db);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE role DROP COLUMN item_use_times;
+                 PRAGMA user_version = 48;",
+            )
+            .unwrap();
+        }
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        let columns = db
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('role') WHERE name = 'item_use_times'",
+                    [],
+                    |row| row.get::<_, i32>(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(columns, 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn database_directory_and_sidecars_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "ro3db-modes-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let path = dir.join("prontera.db");
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        db.write(|conn| {
+            conn.execute(
+                "INSERT INTO server_state(key, value) VALUES('mode','1')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = dir.join(format!("prontera.db{suffix}"));
+            assert_eq!(
+                std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn server_open_time_survives_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3db-open-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let path = dir.join("prontera.db");
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        assert_eq!(db.get_or_set_server_open_time(1_000).await.unwrap(), 1_000);
+        assert_eq!(db.get_or_set_server_open_time(2_000).await.unwrap(), 1_000);
+        drop(db);
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        assert_eq!(db.get_or_set_server_open_time(3_000).await.unwrap(), 1_000);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn corrupt_server_open_time_fails_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3db-open-corrupt-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let path = dir.join("prontera.db");
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        db.write(|conn| {
+            conn.execute(
+                "INSERT INTO server_state(key, value) VALUES('server_open_time_secs', 'bad')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            db.get_or_set_server_open_time(1_000).await,
+            Err(DbError::ServerState(_))
+        ));
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn migrates_v1_database_with_existing_stat_column_idempotently() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3db-v1-partial-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prontera.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE role (id INTEGER PRIMARY KEY);
+                 ALTER TABLE role ADD COLUMN stat_str INTEGER NOT NULL DEFAULT 1;
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        let (version, stat_columns) = db
+            .read(|conn| {
+                let version: i32 =
+                    conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+                let stat_columns: i32 = conn.query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('role')
+                     WHERE name IN ('stat_str','stat_agi','stat_vit','stat_int','stat_dex','stat_luk')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((version, stat_columns))
+            })
+            .await
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(stat_columns, 6);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn migrates_v14_database_to_v15_idempotently() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3db-v14-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let path = dir.join("prontera.db");
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        drop(db);
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE role DROP COLUMN task_book;
+                 INSERT INTO account(name, password_hash, salt, created_utc)
+                 VALUES('v14-user', X'01', X'02', '2026-01-01T00:00:00Z');
+                 INSERT INTO role(id, account, area, name, sex, career, hair, create_time, last_login_time, scene_entry, pos_x, pos_y, pos_z, face)
+                 VALUES(42, 'v14-user', 1, 'LegacyHero', 1, 1000, 1, 100, 100, 10111, 0.0, 0.0, 0.0, 0.0);
+                 PRAGMA user_version = 14;",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        let (version, has_column, task_book_is_null, has_skill_info, role_name) = db
+            .read(|conn| {
+                let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+                let has_column: i32 = conn.query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('role') WHERE name = 'task_book'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let has_skill_info: i32 = conn.query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('role') WHERE name = 'skill_info'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let (name, task_book): (String, Option<Vec<u8>>) = conn.query_row(
+                    "SELECT name, task_book FROM role WHERE id = 42",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                Ok((
+                    version,
+                    has_column,
+                    task_book.is_none(),
+                    has_skill_info,
+                    name,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(has_column, 1);
+        assert!(task_book_is_null);
+        assert_eq!(has_skill_info, 1);
+        assert_eq!(role_name, "LegacyHero");
+        drop(db);
+
+        // Simulate a database whose user_version was rewound while task_book already exists.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 14;").unwrap();
+        }
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        let version = db
+            .read(|conn| Ok(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))?))
+            .await
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn migrates_v29_auction_treasury_schema_idempotently() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3db-v29-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let path = dir.join("prontera.db");
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        drop(db);
+
+        // Rewind to a v29 shape: no treasury columns, no auction tables.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE guild DROP COLUMN materials;
+                 ALTER TABLE guild DROP COLUMN auction_materials;
+                 DROP TABLE territory_auction_bid;
+                 DROP TABLE territory_auction_zone;
+                 DROP TABLE territory_auction_round;
+                 PRAGMA user_version = 29;",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        let snapshot = db
+            .read(|conn| {
+                let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+                let columns: i32 = conn.query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('guild')
+                     WHERE name IN ('materials', 'auction_materials')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let tables: i32 = conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+                     AND name IN ('territory_auction_round', 'territory_auction_zone',
+                                  'territory_auction_bid')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((version, columns, tables))
+            })
+            .await
+            .unwrap();
+        assert_eq!(snapshot, (SCHEMA_VERSION, 2, 3));
+        drop(db);
+
+        // Rewind with the columns already present: the ALTERs must stay idempotent.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 29;").unwrap();
+        }
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        db.flush().await.unwrap();
+        let version = db
+            .read(|conn| Ok(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))?))
+            .await
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn v51_seeds_role_id_sequence_above_client_local_npcs() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3db-role-seq-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let path = dir.join("test.db");
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        let next_id: i64 = db
+            .write(|conn| {
+                conn.execute(
+                    "INSERT INTO role(account, area, name, sex, career, create_time, last_login_time, scene_entry, pos_x, pos_y, pos_z)
+                     VALUES('acc', 1, 'HighIdHero', 1, 1000, 1, 1, 10111, 0.0, 0.0, 0.0)",
+                    [],
+                )?;
+                Ok(conn.last_insert_rowid())
+            })
+            .await
+            .unwrap();
+        assert_eq!(next_id, ROLE_ID_SEQUENCE_FLOOR + 1);
+        assert!(next_id < (1i64 << 40));
+        assert!(i32::try_from(next_id).is_ok());
+        drop(db);
+
+        // Re-running migration on a higher sequence must never lower it.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 50;").unwrap();
+        }
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        let seq: i64 = db
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT seq FROM sqlite_sequence WHERE name = 'role'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(seq, ROLE_ID_SEQUENCE_FLOOR + 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn rand_suffix() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        format!("{nanos}-{seq}")
+    }
+}

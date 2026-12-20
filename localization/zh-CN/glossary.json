@@ -1,0 +1,24 @@
+{
+  "status": "reference_only",
+  "notes": "RO1 私服项目术语参考，不代表 RO3 官方译名；运行时不会读取此文件。",
+  "sources": [
+    "https://github.com/PandasWS/Pandas",
+    "https://github.com/rAthena-ZhCN/rAthenaZhCN"
+  ],
+  "terms": {
+    "Prontera": "普隆德拉",
+    "Payon": "斐扬",
+    "Geffen": "吉芬",
+    "Aldebaran": "艾尔帕兰",
+    "Morroc": "梦罗克",
+    "Sword": "剑",
+    "Staff": "杖",
+    "Bow": "弓",
+    "Dagger": "短剑",
+    "Potion": "药水",
+    "Red Potion": "红色药水",
+    "Orange Potion": "橙色药水",
+    "Yellow Potion": "黄色药水",
+    "White Potion": "白色药水"
+  }
+}

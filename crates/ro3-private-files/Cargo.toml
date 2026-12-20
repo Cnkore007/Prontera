@@ -1,0 +1,11 @@
+[package]
+name = "ro3-private-files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Owner-only permissions for RO3 server data, keys and SQLite files"
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }

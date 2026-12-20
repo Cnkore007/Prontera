@@ -1,0 +1,535 @@
+//! Game message routes: one owner per message id, and the stage a message needs.
+//!
+//! Mirrors `server/Game/Messaging/MessageRoutes.cs`: routes are declared once at
+//! startup, a duplicate id is an error, and every id not declared early requires a role in
+//! the world. The admission mode is carried with the route for the ownership model that
+//! follows; the world loop does not reserve work yet.
+
+use std::collections::HashMap;
+
+/// How far a game connection has come. `Connected` is the attached account before the role
+/// screen (the client may already create and select roles there).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SessionStage {
+    Connected,
+    RoleScreen,
+    World,
+}
+
+/// How a message is admitted before its handler runs (upstream `RouteAdmission`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteAdmission {
+    /// Takes the realm reservation.
+    Default,
+    /// Changes only the sender's role.
+    Role,
+    /// Changes only the sender's account (role creation on the role screen).
+    Account,
+    /// Reserves exactly what it changes itself.
+    Economic,
+    /// Continues work another operation already owns (scene load, logout, heartbeat).
+    Runtime,
+}
+
+/// One routed message id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteSpec {
+    pub id: u32,
+    pub owner: &'static str,
+    pub admission: RouteAdmission,
+}
+
+/// The route table, built once at loop start.
+#[derive(Debug, Default)]
+pub struct MessageRoutes {
+    exact: HashMap<u32, RouteSpec>,
+    early: HashMap<u32, SessionStage>,
+}
+
+impl MessageRoutes {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Declares a message the client may send from `stage` on.
+    pub fn allow_from(&mut self, stage: SessionStage, id: u32) {
+        self.early
+            .entry(id)
+            .and_modify(|current| {
+                if stage < *current {
+                    *current = stage;
+                }
+            })
+            .or_insert(stage);
+    }
+
+    /// Maps a message id to its owner. A duplicate id is refused.
+    pub fn map(
+        &mut self,
+        id: u32,
+        owner: &'static str,
+        admission: RouteAdmission,
+    ) -> Result<(), String> {
+        if let Some(existing) = self.exact.get(&id) {
+            return Err(format!(
+                "message {id} is routed twice ({} and {owner})",
+                existing.owner
+            ));
+        }
+        self.exact.insert(
+            id,
+            RouteSpec {
+                id,
+                owner,
+                admission,
+            },
+        );
+        Ok(())
+    }
+
+    /// The earliest stage that accepts a message: the lowest it is declared for, else the world.
+    pub fn required_stage(&self, id: u32) -> SessionStage {
+        self.early.get(&id).copied().unwrap_or(SessionStage::World)
+    }
+
+    pub fn accepts(&self, stage: SessionStage, id: u32) -> bool {
+        stage >= self.required_stage(id)
+    }
+
+    pub fn route(&self, id: u32) -> Option<&RouteSpec> {
+        self.exact.get(&id)
+    }
+
+    pub fn admission(&self, id: u32) -> RouteAdmission {
+        self.route(id)
+            .map(|route| route.admission)
+            .unwrap_or(RouteAdmission::Default)
+    }
+
+    pub fn owner(&self, id: u32) -> &'static str {
+        self.route(id)
+            .map(|route| route.owner)
+            .unwrap_or("unrouted")
+    }
+
+    pub fn len(&self) -> usize {
+        self.exact.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+    }
+}
+
+/// The messages this port currently handles, with their upstream owners where one exists.
+pub fn core_routes() -> Result<MessageRoutes, String> {
+    use super::msg_id;
+    use RouteAdmission::*;
+    let mut routes = MessageRoutes::new();
+    // NW_NetworkManager pings as soon as it connects, before the account signs in.
+    routes.allow_from(SessionStage::Connected, msg_id::HEARTBEAT);
+    // LC_LoginManager on the role screen.
+    for id in [
+        msg_id::LOGIN_ROLE_CREATE,
+        msg_id::LOGIN_ROLE_SELECT,
+        msg_id::UPLOAD_CLIENT_SDK_INFO,
+        msg_id::LOGOUT,
+    ] {
+        routes.allow_from(SessionStage::RoleScreen, id);
+    }
+
+    routes.map(msg_id::HEARTBEAT, "core/daily", Runtime)?;
+    routes.map(msg_id::LOGIN_ROLE_CREATE, "core/handler", Account)?;
+    routes.map(msg_id::LOGIN_ROLE_SELECT, "core/handler", Runtime)?;
+    routes.map(msg_id::UPLOAD_CLIENT_SDK_INFO, "core/handler", Runtime)?;
+    routes.map(msg_id::LOGOUT, "core/handover", Runtime)?;
+    routes.map(msg_id::PRE_SWITCH_ROLE, "core/handler", Runtime)?;
+    routes.map(msg_id::CLIENT_ENTER_MAIN_UI, "core/handler", Role)?;
+    routes.map(msg_id::PLAYER_ASSET, "core/assets", Role)?;
+    routes.map(msg_id::AUTO_SYNC_SETTINGS, "core/handler", Role)?;
+    routes.map(msg_id::SAVE_SETTING, "core/handler", Role)?;
+    routes.map(msg_id::SCENE_LOADED, "core/scene", Runtime)?;
+    routes.map(msg_id::CHANGE_VIEW_CFG, "core/view", Role)?;
+    routes.map(msg_id::NPC_INTERACTION, "npc/interaction", Role)?;
+    routes.map(msg_id::QUERY_CURRENT_NPC, "npc/query", Role)?;
+    routes.map(super::tasks::TASK_ACCEPT, "tasks/accept", Role)?;
+    routes.map(super::tasks::TASK_GIVE_UP, "tasks/give-up", Role)?;
+    routes.map(super::tasks::TASK_RESET, "tasks/reset", Role)?;
+    routes.map(super::tasks::TASK_DELIVERY, "tasks/delivery", Role)?;
+    routes.map(super::tasks::TASK_FOLLOW, "tasks/follow", Role)?;
+    routes.map(super::tasks::CLIENT_NPC_INTERACT, "tasks/dialog", Role)?;
+    routes.map(super::tasks::TASK_NPC_CHAT, "tasks/npc-chat", Role)?;
+    routes.map(
+        super::tasks::TASK_SELECT_BRANCH,
+        "tasks/select-branch",
+        Role,
+    )?;
+    routes.map(super::tasks::CLIENT_ENTER_AREA, "tasks/enter-area", Role)?;
+    routes.map(
+        super::tasks::TRIGGER_TASK_EVENT,
+        "tasks/trigger-event",
+        Role,
+    )?;
+    routes.map(
+        super::tasks::TASK_TRACK_TELEPORT,
+        "tasks/track-teleport",
+        Economic,
+    )?;
+    routes.map(super::tasks::FINISH_PYD_TASK, "tasks/finish-pyd", Role)?;
+    routes.map(
+        super::msg_id::DUNGEON_CLAIM_FIRST_PASS,
+        "dungeon/first-pass",
+        Economic,
+    )?;
+    routes.map(msg_id::BUY_COMMODITY, "shop/buy", Role)?;
+    routes.map(msg_id::BATCH_BUY_COMMODITY, "shop/batch", Role)?;
+    routes.map(super::shop::ITEM_EXCHANGE, "shop/exchange", Role)?;
+    routes.map(msg_id::CHANGE_FACE, "core/face", Role)?;
+    routes.map(msg_id::WALK, "core/handler", Role)?;
+    // A revive on an ordinary map changes only this role (HP/SP and a move in its own map),
+    // but battle modes reserve the realm for it (`WorldMessages.ReliveAsync`).
+    routes.map(msg_id::REVIVE, "territory", Economic)?;
+    routes.map(msg_id::USE_SKILL, "combat/cast", Role)?;
+    routes.map(msg_id::SKILL_PLAN_UPDATE, "skills/plan-update", Role)?;
+    routes.map(msg_id::SKILL_SWITCH_PLAN, "skills/switch-plan", Role)?;
+    routes.map(msg_id::SKILL_LOAD, "skills/load", Role)?;
+    routes.map(msg_id::SKILL_RESET_PLAN, "skills/reset-plan", Role)?;
+    routes.map(msg_id::SKILL_RENAME_PLAN, "skills/rename-plan", Role)?;
+    routes.map(msg_id::SKILL_QUEUE_UPDATE, "skills/queue-update", Role)?;
+    routes.map(msg_id::SKILL_SWITCH_GENRE, "skills/switch-genre", Role)?;
+    routes.map(msg_id::ALLOCATE_ATTR_POINT, "character/stats", Role)?;
+    routes.map(msg_id::RESET_ATTR_POINT, "character/stats", Role)?;
+    routes.map(msg_id::CHANGE_STAT_PLAN, "character/stats", Role)?;
+    routes.map(msg_id::RENAME_STAT_PLAN, "character/stats", Role)?;
+    routes.map(msg_id::TRANSFORM_JOB, "character/jobs", Role)?;
+    routes.map(msg_id::CARD_LEVEL_UP, "character/cards", Role)?;
+    routes.map(msg_id::CARD_STAR_UP, "character/cards", Role)?;
+    routes.map(msg_id::CLAIM_MAIL, "social/mail", Economic)?;
+    routes.map(msg_id::MVP_BRIEF_INFO, "activities/mvp", Role)?;
+    routes.map(msg_id::SEASON_TALENT_UPGRADE, "character/talents", Role)?;
+    routes.map(msg_id::SEASON_TALENT_SET_PLAN, "character/talents", Role)?;
+    routes.map(msg_id::SEASON_TALENT_RENAME_PLAN, "character/talents", Role)?;
+    routes.map(msg_id::GET_ACTIVITY_LIST, "activities/new", Role)?;
+    routes.map(msg_id::GET_ACTIVITY_REWARD, "activities/new", Economic)?;
+    routes.map(msg_id::COMMON_ACTIVITY, "activities/new", Economic)?;
+    routes.map(msg_id::STAGE_REWARD_GAIN, "activities/daily", Economic)?;
+    routes.map(msg_id::GROWTH_CLASS_REWARD, "activities/growth", Economic)?;
+    routes.map(msg_id::SORT_BAG, "character/bag", Role)?;
+    routes.map(msg_id::USE_ITEM, "character/bag", Role)?;
+    routes.map(msg_id::COMBINE_ITEM, "character/equipment", Role)?;
+    routes.map(msg_id::DECOMPOSE_ITEM, "character/equipment", Role)?;
+    routes.map(msg_id::ITEM_LOCK_DECOMPOSE, "character/equipment", Role)?;
+    routes.map(msg_id::AUTO_DECOMPOSE_SETTING, "character/equipment", Role)?;
+    routes.map(msg_id::APPRAISE_EQUIP, "character/equipment", Role)?;
+    routes.map(msg_id::EQUIP_OPR, "character/equipment", Role)?;
+    routes.map(msg_id::STRENGTHEN_EQUIP, "character/equipment", Role)?;
+    routes.map(msg_id::REFINE_EQUIP, "character/equipment", Role)?;
+    routes.map(msg_id::ENCHANT_EQUIP, "character/equipment", Role)?;
+    routes.map(msg_id::CRAFT_EQUIP, "character/equipment", Role)?;
+    routes.map(msg_id::SWITCH_EQUIP_PLAN, "character", Role)?;
+    routes.map(msg_id::CHANGE_EQUIP_PLAN_NAME, "character", Role)?;
+    routes.map(msg_id::INSERT_CARD, "character/cards", Role)?;
+    routes.map(msg_id::REMOVE_CARD, "character/cards", Role)?;
+    routes.map(msg_id::TRANSFER_CARD, "character/cards", Role)?;
+    routes.map(msg_id::SWITCH_CARD_PLAN, "character/cards", Role)?;
+    routes.map(msg_id::CHANGE_CARD_PLAN_NAME, "character/cards", Role)?;
+    routes.map(msg_id::REMOVE_BUFF, "combat/buff", Role)?;
+    routes.map(msg_id::IM_USER_SIG, "social/chat", Role)?;
+    routes.map(msg_id::JOIN_CHAT_CHANNEL, "social/chat", Role)?;
+    routes.map(msg_id::CHAT_TUNNEL_UP, "social/chat", Role)?;
+    routes.map(msg_id::TEAM_CREATE, "team/create", Role)?;
+    routes.map(msg_id::TEAM_LEAVE, "team/leave", Role)?;
+    routes.map(msg_id::TEAM_INVITE, "team/invite", Role)?;
+    routes.map(msg_id::TEAM_INVITEE_RESP, "team/invite-response", Role)?;
+    routes.map(msg_id::TEAM_OPERATE, "team/operate", Role)?;
+    routes.map(msg_id::GUILD_ENTER_HOME, "guilds/home", Role)?;
+    routes.map(msg_id::GUILD_CONVENE, "guilds/rally", Economic)?;
+    routes.map(msg_id::GUILD_CONFIRM_CONVENE, "guilds/rally", Economic)?;
+    routes.map(msg_id::GUILD_BROAD_EMAIL, "guilds/mail", Economic)?;
+    routes.map(
+        super::guild_campfire::MSG_GUILD_CAMPFIRE_INFO,
+        "guilds/campfire",
+        Role,
+    )?;
+    routes.map(
+        super::guild_campfire::MSG_GUILD_CAMPFIRE_PLAYER_INFO,
+        "guilds/campfire",
+        Role,
+    )?;
+    routes.map(
+        super::guild_campfire::MSG_GUILD_CAMPFIRE_ACCELERANT,
+        "guilds/campfire",
+        Economic,
+    )?;
+    routes.map(
+        super::guild_caravan::MSG_GUILD_CARAVAN_SHOW,
+        "guilds/caravan",
+        Role,
+    )?;
+    routes.map(
+        super::guild_caravan::MSG_GUILD_CARAVAN_SUBMIT,
+        "guilds/caravan",
+        Economic,
+    )?;
+    routes.map(
+        super::guild_caravan::MSG_GUILD_CARAVAN_WANT_HELP,
+        "guilds/caravan",
+        Economic,
+    )?;
+    routes.map(
+        super::guild_caravan::MSG_GUILD_CARAVAN_HELP_LIST,
+        "guilds/caravan",
+        Role,
+    )?;
+    routes.map(
+        super::guild_caravan::MSG_GUILD_CARAVAN_REFRESH,
+        "guilds/caravan",
+        Economic,
+    )?;
+    routes.map(
+        super::guild_caravan::MSG_GUILD_CARAVAN_HELP_OTHER,
+        "guilds/caravan",
+        Economic,
+    )?;
+    routes.map(
+        super::guild_caravan::MSG_GUILD_CARAVAN_DEPART,
+        "guilds/caravan",
+        Economic,
+    )?;
+    routes.map(
+        super::war_machines::MSG_GUILD_WARTIME_STORE_PREPAY,
+        "guilds/war-machines",
+        Economic,
+    )?;
+    routes.map(
+        super::war_machines::MSG_GUILD_WARTIME_STORE_CANCEL_USE,
+        "guilds/war-machines",
+        Economic,
+    )?;
+    routes.map(
+        super::war_machines::MSG_GUILD_ATTACK_CITY_BUILD,
+        "guilds/war-machines",
+        Economic,
+    )?;
+    routes.map(
+        super::war_machines::MSG_GUILD_WARTIME_STORE_NTF,
+        "guilds/war-machines",
+        Role,
+    )?;
+    routes.map(
+        super::war_vehicles::MSG_GUILD_VEHICLE_USE,
+        "war/vehicles",
+        Economic,
+    )?;
+    routes.map(
+        super::war_vehicles::MSG_CHANGE_VEHICLE_SEAT,
+        "war/vehicles",
+        Role,
+    )?;
+    routes.map(
+        super::war_vehicles::MSG_USE_INTERACT_ACTION,
+        "war/machines",
+        Role,
+    )?;
+    routes.map(
+        super::war_vehicles::MSG_SYNC_VEHICLE_REQ,
+        "war/vehicles",
+        Role,
+    )?;
+    routes.map(super::guild_market::MSG_MARKET_BOOTH, "guilds/market", Role)?;
+    routes.map(
+        super::guild_market::MSG_MARKET_LIST,
+        "guilds/market",
+        Economic,
+    )?;
+    routes.map(
+        super::guild_market::MSG_MARKET_UNLIST,
+        "guilds/market",
+        Economic,
+    )?;
+    routes.map(super::guild_market::MSG_MARKET_ITEMS, "guilds/market", Role)?;
+    routes.map(
+        super::guild_market::MSG_MARKET_BUY,
+        "guilds/market",
+        Economic,
+    )?;
+    routes.map(
+        super::guild_market::MSG_MARKET_SELL_RECORDS,
+        "guilds/market",
+        Role,
+    )?;
+    routes.map(
+        super::guild_market::MSG_MARKET_BUY_RECORDS,
+        "guilds/market",
+        Role,
+    )?;
+    routes.map(
+        super::guild_market::MSG_MARKET_UPDATE,
+        "guilds/market",
+        Economic,
+    )?;
+    routes.map(
+        super::territory_escort::MSG_ESCORT_PLAY_TIME,
+        "territory/escort",
+        Role,
+    )?;
+    routes.map(
+        super::territory_escort::MSG_ESCORT_STAGE,
+        "territory/escort",
+        Role,
+    )?;
+    routes.map(
+        super::territory_escort::MSG_ESCORT_SCORE,
+        "territory/escort",
+        Role,
+    )?;
+    routes.map(
+        super::territory_escort::MSG_ESCORT_CART,
+        "territory/escort",
+        Economic,
+    )?;
+    routes.map(
+        super::territory_escort::MSG_ESCORT_CLAIM,
+        "territory/escort",
+        Economic,
+    )?;
+    routes.map(
+        super::territory_escort::MSG_ESCORT_SUBMIT,
+        "territory/escort",
+        Economic,
+    )?;
+    routes.map(
+        super::territory_season::GLORY_RANK_REWARD_MESSAGE,
+        "territory/season",
+        Economic,
+    )?;
+    Ok(routes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_routes_are_unique_and_admit_by_stage() {
+        let routes = core_routes().expect("no duplicate ids");
+        assert!(routes.len() >= 12);
+        assert!(routes.accepts(SessionStage::Connected, super::super::msg_id::HEARTBEAT));
+        assert!(!routes.accepts(SessionStage::Connected, super::super::msg_id::WALK));
+        assert!(routes.accepts(
+            SessionStage::RoleScreen,
+            super::super::msg_id::LOGIN_ROLE_CREATE
+        ));
+        assert!(!routes.accepts(SessionStage::RoleScreen, super::super::msg_id::SCENE_LOADED));
+        assert!(routes.accepts(SessionStage::World, super::super::msg_id::SCENE_LOADED));
+        assert_eq!(
+            routes.required_stage(super::super::msg_id::SAVE_SETTING),
+            SessionStage::World
+        );
+        assert_eq!(
+            routes.admission(super::super::msg_id::LOGIN_ROLE_CREATE),
+            RouteAdmission::Account
+        );
+        assert_eq!(routes.owner(super::super::msg_id::WALK), "core/handler");
+        assert_eq!(
+            routes.owner(super::super::msg_id::NPC_INTERACTION),
+            "npc/interaction"
+        );
+        assert_eq!(
+            routes.owner(super::super::msg_id::QUERY_CURRENT_NPC),
+            "npc/query"
+        );
+        assert_eq!(
+            routes.admission(super::super::msg_id::NPC_INTERACTION),
+            RouteAdmission::Role
+        );
+        assert_eq!(
+            routes.admission(super::super::msg_id::QUERY_CURRENT_NPC),
+            RouteAdmission::Role
+        );
+        assert_eq!(
+            routes.owner(super::super::msg_id::GUILD_BROAD_EMAIL),
+            "guilds/mail"
+        );
+        assert_eq!(
+            routes.admission(super::super::msg_id::GUILD_BROAD_EMAIL),
+            RouteAdmission::Economic
+        );
+        assert_eq!(
+            routes.owner(super::super::guild_market::MSG_MARKET_BOOTH),
+            "guilds/market"
+        );
+        assert_eq!(
+            routes.admission(super::super::guild_market::MSG_MARKET_BUY),
+            RouteAdmission::Economic
+        );
+        for (id, owner) in [
+            (super::super::tasks::TASK_ACCEPT, "tasks/accept"),
+            (super::super::tasks::TASK_DELIVERY, "tasks/delivery"),
+            (super::super::tasks::CLIENT_NPC_INTERACT, "tasks/dialog"),
+        ] {
+            assert_eq!(routes.owner(id), owner);
+            assert_eq!(routes.admission(id), RouteAdmission::Role);
+            assert_eq!(routes.required_stage(id), SessionStage::World);
+            assert!(!routes.accepts(SessionStage::Connected, id));
+            assert!(!routes.accepts(SessionStage::RoleScreen, id));
+            assert!(routes.accepts(SessionStage::World, id));
+        }
+        assert_eq!(
+            routes.owner(super::super::msg_id::BUY_COMMODITY),
+            "shop/buy"
+        );
+        assert_eq!(
+            routes.owner(super::super::msg_id::BATCH_BUY_COMMODITY),
+            "shop/batch"
+        );
+        assert_eq!(
+            routes.admission(super::super::msg_id::BUY_COMMODITY),
+            RouteAdmission::Role
+        );
+        assert_eq!(
+            routes.admission(super::super::msg_id::BATCH_BUY_COMMODITY),
+            RouteAdmission::Role
+        );
+        for id in [
+            super::super::msg_id::IM_USER_SIG,
+            super::super::msg_id::JOIN_CHAT_CHANNEL,
+            super::super::msg_id::CHAT_TUNNEL_UP,
+        ] {
+            assert_eq!(routes.owner(id), "social/chat");
+            assert_eq!(routes.admission(id), RouteAdmission::Role);
+            assert_eq!(routes.required_stage(id), SessionStage::World);
+        }
+    }
+
+    #[test]
+    fn item_exchange_route_is_role_admitted_and_world_only() {
+        let mut routes = core_routes().expect("no duplicate ids");
+        let id = super::super::shop::ITEM_EXCHANGE;
+        assert_eq!(routes.owner(id), "shop/exchange");
+        assert_eq!(routes.admission(id), RouteAdmission::Role);
+        assert_eq!(routes.required_stage(id), SessionStage::World);
+        assert!(!routes.accepts(SessionStage::Connected, id));
+        assert!(!routes.accepts(SessionStage::RoleScreen, id));
+        assert!(routes.accepts(SessionStage::World, id));
+        assert!(routes
+            .map(id, "duplicate/exchange", RouteAdmission::Role)
+            .is_err());
+    }
+
+    #[test]
+    fn duplicate_routes_are_refused() {
+        let mut routes = MessageRoutes::new();
+        routes.map(31082, "a", RouteAdmission::Role).unwrap();
+        let error = routes.map(31082, "b", RouteAdmission::Role).unwrap_err();
+        assert!(error.contains("routed twice"));
+    }
+
+    #[test]
+    fn the_earliest_declared_stage_wins() {
+        let mut routes = MessageRoutes::new();
+        routes.allow_from(SessionStage::World, 42);
+        routes.allow_from(SessionStage::Connected, 42);
+        assert_eq!(routes.required_stage(42), SessionStage::Connected);
+    }
+}
