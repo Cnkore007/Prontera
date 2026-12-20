@@ -62,6 +62,9 @@ const TARGET_COLLECT: i64 = 103050;
 const TARGET_SUBMIT: i64 = 103051;
 const TARGET_CLIENT_INTERACT: i64 = 103046;
 const TARGET_PYD_DOWNLOAD: i64 = 106701;
+const TARGET_AFK_TIME: i64 = 106901;
+const TARGET_RESTRICT_USE: i64 = 106906;
+const TARGET_CONNECT_AFK: i64 = 106014;
 const ACTION_CONSUME_ITEM: i64 = 20;
 const ERROR_TASK_MISSING: i32 = 100;
 const ERROR_TASK_EXISTS: i32 = 101;
@@ -169,6 +172,9 @@ fn required(target: &[i64]) -> i64 {
             target.get(1).copied().unwrap_or(0)
         }
         Some(TARGET_JOB_CHANGE | TARGET_TASK_DONE | TARGET_JOB_RANK) => 1,
+        Some(TARGET_AFK_TIME) => target.get(1).copied().unwrap_or(0),
+        Some(TARGET_RESTRICT_USE) => target.get(2).copied().unwrap_or(0),
+        Some(TARGET_CONNECT_AFK) => target.get(1).copied().unwrap_or(0),
         Some(TARGET_PYD_DOWNLOAD) => 1,
         Some(TARGET_COLLECT | TARGET_SUBMIT | TARGET_CLIENT_INTERACT) => {
             target.get(2).copied().unwrap_or(0)
@@ -198,6 +204,9 @@ fn supported_target(target: &[i64]) -> bool {
                 | TARGET_SUBMIT
                 | TARGET_CLIENT_INTERACT
                 | TARGET_PYD_DOWNLOAD
+                | TARGET_AFK_TIME
+                | TARGET_RESTRICT_USE
+                | TARGET_CONNECT_AFK
         )
     )
 }
@@ -485,6 +494,112 @@ pub(crate) fn evaluate_passive_tasks(
     changed
 }
 
+/// `106901` reads today's Bonus Time seconds for daily tracking quests and lifetime
+/// `SumHighMultiplierTime` for ordinary quests; `106906` is vigor spent today.
+pub(crate) fn evaluate_day_counter_tasks(
+    defs: &HashMap<i64, TaskDef>,
+    book: &mut DbTaskInfo,
+    afk_seconds: Option<i64>,
+    lifetime_afk_seconds: Option<i64>,
+    vigor_spent: Option<i64>,
+) -> Vec<TaskInfo> {
+    let mut changed = Vec::new();
+    for info in book.infos.values_mut() {
+        if info.status != TASK_RUNNING {
+            continue;
+        }
+        let Some(def) = defs.get(&info.task_id) else {
+            continue;
+        };
+        let afk_seconds = if def.task_type == 5 {
+            afk_seconds
+        } else {
+            lifetime_afk_seconds
+        };
+        let mut advanced = false;
+        for (index, target) in def.targets.iter().enumerate() {
+            if index >= info.complete_num.len() {
+                continue;
+            }
+            let value = match target.first().copied() {
+                Some(TARGET_AFK_TIME) => afk_seconds.map(|seconds| seconds.div_euclid(60) * 60),
+                Some(TARGET_RESTRICT_USE) => vigor_spent,
+                _ => continue,
+            };
+            let Some(value) = value else {
+                continue;
+            };
+            let needed = required(target);
+            if needed <= 0 {
+                continue;
+            }
+            let next = info.complete_num[index].max(value.max(0).min(needed));
+            if info.complete_num[index] != next {
+                info.complete_num[index] = next;
+                advanced = true;
+            }
+        }
+        if advanced {
+            if !def.targets.is_empty()
+                && def.targets.iter().all(|target| supported_target(target))
+                && def.targets.iter().enumerate().all(|(index, target)| {
+                    info.complete_num.get(index).copied().unwrap_or(0) >= required(target)
+                })
+            {
+                info.status = TASK_FINISH;
+            }
+            changed.push(info.clone());
+        }
+    }
+    changed
+}
+
+pub(crate) fn advance_party_afk_targets(
+    defs: &HashMap<i64, TaskDef>,
+    book: &mut DbTaskInfo,
+    minutes: i64,
+) -> Vec<TaskInfo> {
+    if minutes <= 0 {
+        return Vec::new();
+    }
+    let mut changed = Vec::new();
+    for info in book.infos.values_mut() {
+        if info.status != TASK_RUNNING {
+            continue;
+        }
+        let Some(def) = defs.get(&info.task_id) else {
+            continue;
+        };
+        let mut advanced = false;
+        for (index, target) in def.targets.iter().enumerate() {
+            if index >= info.complete_num.len()
+                || target.len() != 2
+                || target[0] != TARGET_CONNECT_AFK
+            {
+                continue;
+            }
+            let needed = required(target);
+            if needed <= 0 || info.complete_num[index] >= needed {
+                continue;
+            }
+            info.complete_num[index] = info.complete_num[index].saturating_add(minutes).min(needed);
+            advanced = true;
+        }
+        if advanced {
+            if !def.targets.is_empty()
+                && def.targets.iter().all(|target| supported_target(target))
+                && def.targets.iter().enumerate().all(|(index, target)| {
+                    info.complete_num.get(index).copied().unwrap_or(0) >= required(target)
+                })
+            {
+                info.status = TASK_FINISH;
+            }
+            changed.push(info.clone());
+        }
+    }
+    changed
+}
+
 pub(crate) fn advance_interact_targets(
     book: &mut DbTaskInfo,
     defs: &HashMap<i64, TaskDef>,
@@ -663,7 +778,7 @@ fn normalize(index: &TaskIndex, book: &mut DbTaskInfo) -> bool {
     book.encode_to_vec() != before
 }
 
-async fn load_task_book(
+pub(crate) async fn load_task_book(
     state: &LoopState,
     role: i64,
 ) -> Result<(DbTaskInfo, Option<Vec<u8>>), ro3_db::DbError> {
@@ -694,7 +809,7 @@ async fn load_task_book(
     Ok((book, stored_raw))
 }
 
-async fn save_task_book(
+pub(crate) async fn save_task_book(
     db: &ro3_db::Db,
     role: i64,
     expected: Option<Vec<u8>>,
@@ -1051,6 +1166,63 @@ impl LoopState {
             book.complete_task_num.entry(def.id).or_insert(0);
             accepted.push(def.id);
         }
+        for row in self.world_data.data().table("DailyActivityConfig").values() {
+            let activity_id = ro3_data::int(row, "_iID") as i32;
+            let weekly_count = ro3_data::int(row, "_iCount");
+            let Some(activity) = role.daily_activity.activity_data.get(&activity_id) else {
+                continue;
+            };
+            if activity_id <= 0
+                || weekly_count <= 0
+                || i64::from(activity.task_complete_times) >= weekly_count
+                || activity.activity_state != 1
+            {
+                continue;
+            }
+            let Some(tasks) = row
+                .get("_kTaskProgress")
+                .and_then(serde_json::Value::as_array)
+            else {
+                continue;
+            };
+            for task_id in tasks.iter().filter_map(ro3_data::int_value) {
+                let Some(def) = defs.get(&task_id) else {
+                    continue;
+                };
+                if def.task_type != 5
+                    || book.infos.get(&def.id).is_some_and(active)
+                    || delivered(book, def.id)
+                    || !def.pre.iter().all(|pre| delivered(book, *pre))
+                    || !accept_actions_supported(self.world_data.data(), def)
+                {
+                    continue;
+                }
+                let context = crate::FunctionContext {
+                    data: self.world_data.data(),
+                    role: &role.row,
+                    items: &role.items,
+                    currency: &role.currency,
+                    task_book: Some(book),
+                    server_start_secs: self.config.server_open_time_secs,
+                    now_secs: crate::now_secs(),
+                };
+                if def.condition != 0 && !crate::function_condition(&context, def.condition, 0) {
+                    continue;
+                }
+                book.infos.insert(
+                    def.id,
+                    TaskInfo {
+                        task_id: def.id,
+                        status: TASK_RUNNING,
+                        complete_num: vec![0; def.targets.len().max(1)],
+                        start_time: crate::now_secs() as i64,
+                        ..Default::default()
+                    },
+                );
+                book.complete_task_num.entry(def.id).or_insert(0);
+                accepted.push(def.id);
+            }
+        }
         accepted
     }
 
@@ -1217,7 +1389,26 @@ impl LoopState {
                     &role_snapshot.items,
                 )
                 .is_empty();
-                if !auto_accepted.is_empty() || passive_changed {
+                let afk_seconds: (i64, i64) = self.wild_afk.get(&role_id).map_or((0, 0), |state| {
+                    (
+                        state.consumed_today_seconds,
+                        state.info.sum_high_multiplier_time,
+                    )
+                });
+                let vigor_spent = self.life_jobs.get(&role_id).map_or(0, |runtime| {
+                    runtime
+                        .state
+                        .daily_energy_used(crate::now_secs() as i64, self.config.utc_offset_seconds)
+                });
+                let day_counter_changed = !evaluate_day_counter_tasks(
+                    &self.task_index.defs,
+                    &mut book,
+                    Some(afk_seconds.0),
+                    Some(afk_seconds.1),
+                    Some(vigor_spent),
+                )
+                .is_empty();
+                if !auto_accepted.is_empty() || passive_changed || day_counter_changed {
                     let bytes = book.encode_to_vec();
                     match save_task_book(self.roles.db(), role_id, raw.clone(), bytes.clone()).await
                     {
@@ -2358,6 +2549,142 @@ mod tests {
         assert!(region_contains(&map, 5, [0.0, 0.0, 0.0]));
         assert!(!region_contains(&map, 5, [20.0, 0.0, 0.0]));
         assert!(!region_contains(&map, 6, [0.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn day_counter_objectives_clamp_committed_seconds_and_spending() {
+        let data = task_data(json!({
+            "1": {"_iTaskID": 1, "_iTaskType": 5, "_kProgressTarget": [[106901, 3600]]},
+            "2": {"_iTaskID": 2, "_iTaskType": 5, "_kProgressTarget": [[106906, 1004, 100]]}
+        }));
+        let defs = task_defs(&data);
+        let mut book = DbTaskInfo::default();
+        book.infos.insert(
+            1,
+            TaskInfo {
+                task_id: 1,
+                status: TASK_RUNNING,
+                complete_num: vec![0],
+                ..Default::default()
+            },
+        );
+        book.infos.insert(
+            2,
+            TaskInfo {
+                task_id: 2,
+                status: TASK_RUNNING,
+                complete_num: vec![0],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            evaluate_day_counter_tasks(&defs, &mut book, Some(1_800), Some(7_200), Some(50)).len(),
+            2
+        );
+        assert_eq!(book.infos[&1].complete_num, vec![1_800]);
+        assert_eq!(book.infos[&2].complete_num, vec![50]);
+        assert_eq!(
+            evaluate_day_counter_tasks(&defs, &mut book, Some(3_600), Some(7_200), Some(100)).len(),
+            2
+        );
+        assert_eq!(book.infos[&1].status, TASK_FINISH);
+        assert_eq!(book.infos[&2].status, TASK_FINISH);
+        assert!(
+            evaluate_day_counter_tasks(&defs, &mut book, Some(0), Some(7_200), Some(0)).is_empty()
+        );
+    }
+
+    #[test]
+    fn afk_target_uses_lifetime_seconds_unless_it_is_daily_tracking() {
+        let data = task_data(json!({
+            "1": {"_iTaskID": 1, "_iTaskType": 2, "_kProgressTarget": [[106901, 3600]]},
+            "2": {"_iTaskID": 2, "_iTaskType": 5, "_kProgressTarget": [[106901, 3600]]}
+        }));
+        let defs = task_defs(&data);
+        let mut book = DbTaskInfo::default();
+        for id in [1, 2] {
+            book.infos.insert(
+                id,
+                TaskInfo {
+                    task_id: id,
+                    status: TASK_RUNNING,
+                    complete_num: vec![0],
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            evaluate_day_counter_tasks(&defs, &mut book, Some(60), Some(7_200), None).len(),
+            2
+        );
+        assert_eq!(book.infos[&1].complete_num, vec![3_600]);
+        assert_eq!(book.infos[&1].status, TASK_FINISH);
+        assert_eq!(book.infos[&2].complete_num, vec![60]);
+        assert_eq!(book.infos[&2].status, TASK_RUNNING);
+    }
+
+    #[test]
+    fn party_afk_target_advances_in_whole_minutes() {
+        let data = task_data(json!({
+            "3": {"_iTaskID": 3, "_iTaskType": 19, "_kProgressTarget": [[106014, 5]]}
+        }));
+        let defs = task_defs(&data);
+        let mut book = DbTaskInfo::default();
+        book.infos.insert(
+            3,
+            TaskInfo {
+                task_id: 3,
+                status: TASK_RUNNING,
+                complete_num: vec![0],
+                ..Default::default()
+            },
+        );
+        assert_eq!(advance_party_afk_targets(&defs, &mut book, 2).len(), 1);
+        assert_eq!(book.infos[&3].complete_num, vec![2]);
+        assert_eq!(advance_party_afk_targets(&defs, &mut book, 5).len(), 1);
+        assert_eq!(book.infos[&3].status, TASK_FINISH);
+        assert_eq!(book.infos[&3].complete_num, vec![5]);
+    }
+
+    #[tokio::test]
+    async fn daily_tracking_tasks_are_auto_accepted_once_per_day() {
+        use std::sync::Arc;
+        let (mut state, _rx, cleanup) = crate::tests::dungeon_progress_state().await;
+        let root = cleanup.0.clone();
+        std::fs::write(
+            root.join("data/config/TaskConfig.json"),
+            br#"{"500130":{"_iTaskID":500130,"_iTaskType":5,"_kProgressTarget":[[106901,3600]]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/config/DailyActivityConfig.json"),
+            br#"{"106":{"_iID":106,"_iCount":1,"_kTaskProgress":[500130]}}"#,
+        )
+        .unwrap();
+        let data = ro3_data::GameData::load(root.join("data"));
+        state.task_index = TaskIndex::new(&data);
+        state.world_data = Arc::new(crate::WorldData::new(Arc::new(data)));
+        {
+            let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+            role.daily_activity.activity_data.insert(
+                106,
+                ro3_proto::romsg::DbDailyActivityData {
+                    activity_id: 106,
+                    activity_state: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut role = state.sessions[&1].role.as_ref().unwrap().clone();
+        let mut book = DbTaskInfo::default();
+        assert_eq!(state.auto_accept_tasks(&mut book, &role), vec![500130]);
+        assert!(state.auto_accept_tasks(&mut book, &role).is_empty());
+        book.complete_task_num.insert(500130, 1);
+        book.infos.remove(&500130);
+        assert!(state.auto_accept_tasks(&mut book, &role).is_empty());
+        let activity = role.daily_activity.activity_data.get_mut(&106).unwrap();
+        activity.task_complete_times = 1;
+        assert!(state.auto_accept_tasks(&mut book, &role).is_empty());
     }
 
     #[test]

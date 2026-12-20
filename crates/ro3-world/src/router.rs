@@ -167,6 +167,12 @@ pub fn core_routes() -> Result<MessageRoutes, String> {
     routes.map(msg_id::SCENE_LOADED, "core/scene", Runtime)?;
     routes.map(msg_id::CHANGE_VIEW_CFG, "core/view", Role)?;
     routes.map(msg_id::NPC_INTERACTION, "npc/interaction", Role)?;
+    routes.map(super::life_forge::SWITCH, "life/switch", Role)?;
+    routes.map(super::life_forge::START_FORGE, "life/forge", Role)?;
+    routes.map(super::life_forge::STUDY_RECIPE, "life/recipe", Role)?;
+    routes.map(super::life_forge::FORGE_TIME, "life/forge-time", Role)?;
+    routes.map(super::life_forge::HEALTH_ALL, "life/health", Role)?;
+    routes.map(super::life_forge::HEALTH_ONE, "life/health", Role)?;
     routes.map(msg_id::QUERY_CURRENT_NPC, "npc/query", Role)?;
     routes.map(super::tasks::TASK_ACCEPT, "tasks/accept", Role)?;
     routes.map(super::tasks::TASK_GIVE_UP, "tasks/give-up", Role)?;
@@ -222,6 +228,21 @@ pub fn core_routes() -> Result<MessageRoutes, String> {
     routes.map(msg_id::CARD_STAR_UP, "character/cards", Role)?;
     routes.map(msg_id::CLAIM_MAIL, "social/mail", Economic)?;
     routes.map(msg_id::MVP_BRIEF_INFO, "activities/mvp", Role)?;
+    routes.map(msg_id::MVP_AWARD_NUM, "activities/mvp", Role)?;
+    for message in [
+        super::wild_afk::INFO,
+        super::wild_afk::SAVE_CHARGE,
+        super::wild_afk::COLLECTION,
+        super::wild_afk::OFFLINE_REWARD,
+        super::wild_afk::MAGNIFICATION,
+        super::wild_afk::DUNGEON_START,
+        super::wild_afk::START,
+        super::wild_afk::PAUSE,
+        super::wild_afk::SNAPSHOT,
+        super::wild_afk::SET_AUTO_BATTLE,
+    ] {
+        routes.map(message, "activities/wild-afk", Role)?;
+    }
     routes.map(msg_id::SEASON_TALENT_UPGRADE, "character/talents", Role)?;
     routes.map(msg_id::SEASON_TALENT_SET_PLAN, "character/talents", Role)?;
     routes.map(msg_id::SEASON_TALENT_RENAME_PLAN, "character/talents", Role)?;

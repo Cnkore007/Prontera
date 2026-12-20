@@ -131,7 +131,28 @@ pub fn travel_arrival(
         None
     };
     let target = destination?;
-    let arrival = arrival.map(|arrival| ground(arrival, target));
+    let arrival = arrival.map(|arrival| {
+        let grounded = ground(arrival, target);
+        if req.interaction_id != INTERACT_PORTAL {
+            return grounded;
+        }
+        let Some(nav) = &target.nav else {
+            return grounded;
+        };
+        if nav.is_walkable(grounded.x, grounded.y, grounded.z) {
+            return grounded;
+        }
+        if let Some([x, y, z]) = nav.walkable_near(grounded.x, grounded.y, grounded.z) {
+            MapPoint {
+                x,
+                y,
+                z,
+                face: grounded.face,
+            }
+        } else {
+            grounded
+        }
+    });
     Some((scene, arrival))
 }
 
@@ -198,6 +219,38 @@ mod tests {
             dead: false,
             kafra_destination: true,
         }
+    }
+
+    fn nav_destination(blocked: &[(i32, i32)]) -> ro3_data::MapWorld {
+        let nav = Arc::new(
+            ro3_data::nav::NavGrid::from_bytes(&ro3_data::nav::synthetic_grid(
+                8,
+                8,
+                blocked,
+                &[],
+                0,
+                &[],
+            ))
+            .unwrap(),
+        );
+        ro3_data::MapWorld {
+            scene: 20,
+            nav: Some(nav),
+            ..Default::default()
+        }
+    }
+
+    fn landing_portal(x: f32, y: f32, z: f32, face: f32) -> WorldNpc {
+        let mut portal = npc();
+        portal.scene = 20;
+        portal.x = x;
+        portal.y = y;
+        portal.z = z;
+        portal.entry["FootholdPos_x"] = json!(0);
+        portal.entry["FootholdPos_y"] = json!(0);
+        portal.entry["FootholdPos_z"] = json!(0);
+        portal.entry["FootholdPosRot"] = json!(face);
+        portal
     }
 
     #[test]
@@ -344,6 +397,88 @@ mod tests {
         let (scene, arrival) = travel_arrival(&request, &map.npcs[0], &map, Some(&map)).unwrap();
         assert_eq!(scene, 20);
         assert_eq!(arrival.unwrap().y, 2.5);
+    }
+
+    #[test]
+    fn blocked_portal_arrival_uses_nearby_walkable_layer() {
+        let mut destination = nav_destination(&[(2, 2)]);
+        destination.npcs.push(landing_portal(2.5, 0.0, 2.5, 90.0));
+        let current = ro3_data::MapWorld {
+            scene: 10,
+            ..Default::default()
+        };
+        let (scene, arrival) =
+            travel_arrival(&req(), &npc(), &current, Some(&destination)).unwrap();
+        assert_eq!(scene, 20);
+        assert_eq!(
+            arrival,
+            Some(MapPoint {
+                x: 1.5,
+                y: 0.0,
+                z: 2.5,
+                face: 90.0,
+            })
+        );
+    }
+
+    #[test]
+    fn blocked_portal_arrival_does_not_jump_to_another_floor() {
+        let blocked: Vec<_> = (0..8).flat_map(|z| (0..8).map(move |x| (x, z))).collect();
+        let nav = Arc::new(
+            ro3_data::nav::NavGrid::from_bytes(&ro3_data::nav::synthetic_grid(
+                8,
+                8,
+                &blocked,
+                &[],
+                0,
+                &[(1, 2, true, 300)],
+            ))
+            .unwrap(),
+        );
+        let mut destination = ro3_data::MapWorld {
+            scene: 20,
+            nav: Some(nav),
+            ..Default::default()
+        };
+        destination.npcs.push(landing_portal(2.5, 0.0, 2.5, 90.0));
+        let current = ro3_data::MapWorld {
+            scene: 10,
+            ..Default::default()
+        };
+        let (scene, arrival) =
+            travel_arrival(&req(), &npc(), &current, Some(&destination)).unwrap();
+        assert_eq!(scene, 20);
+        assert_eq!(
+            arrival,
+            Some(MapPoint {
+                x: 2.5,
+                y: 0.0,
+                z: 2.5,
+                face: 90.0,
+            })
+        );
+    }
+
+    #[test]
+    fn walkable_portal_arrival_keeps_authored_grounded_position() {
+        let mut destination = nav_destination(&[]);
+        destination.npcs.push(landing_portal(2.25, 1.0, 3.75, 90.0));
+        let current = ro3_data::MapWorld {
+            scene: 10,
+            ..Default::default()
+        };
+        let (scene, arrival) =
+            travel_arrival(&req(), &npc(), &current, Some(&destination)).unwrap();
+        assert_eq!(scene, 20);
+        assert_eq!(
+            arrival,
+            Some(MapPoint {
+                x: 2.25,
+                y: 0.0,
+                z: 3.75,
+                face: 90.0,
+            })
+        );
     }
 
     #[test]

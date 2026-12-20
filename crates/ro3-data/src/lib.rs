@@ -1550,6 +1550,8 @@ mod tests {
         assert!(!data.skill_relation_for_race(&row, false, false, i32::MIN));
     }
 
+    static NEXT_SAMPLE_ROOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     fn sample_root() -> PathBuf {
         let root = std::env::temp_dir().join(format!(
             "ro3-data-test-{}-{}",
@@ -1558,6 +1560,10 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
+        ));
+        let root = root.with_extension(format!(
+            "{}",
+            NEXT_SAMPLE_ROOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         write(
             &root.join("config/Localization_en.json"),

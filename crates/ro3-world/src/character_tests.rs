@@ -633,6 +633,167 @@ async fn mvp_killing_blow_award_commits_before_death_and_result_notifications() 
 }
 
 #[tokio::test]
+async fn mvp_award_num_projects_and_persists_banks_before_reply() {
+    let mut fixture = fixture().await;
+    std::fs::write(
+        fixture.root.join("config/PublicParamConfig.json"),
+        br#"{"MvpJoinBankCap":70,"MvpSideBankCap":42}"#,
+    )
+    .unwrap();
+    fixture.state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        &fixture.root,
+    ))));
+    fixture
+        .state
+        .mvp_award_num(
+            1,
+            &ro3_proto::romsg::MvpAwardNumReq {
+                player_id: fixture.role_id,
+                area: 0,
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    let initial_frames = frames(&mut fixture.frames);
+    let response = initial_frames
+        .iter()
+        .find(|(id, _)| *id == msg_id::MVP_AWARD_NUM)
+        .unwrap();
+    let response = ro3_proto::romsg::MvpAwardNumRsp::decode(response.1.as_slice()).unwrap();
+    assert_eq!(response.result, 0);
+    let info = response.info.unwrap();
+    assert!(info.mvp_bank_initialized);
+    assert_eq!(
+        (
+            info.join_remain,
+            info.team_remain,
+            info.first_remain,
+            info.last_remain
+        ),
+        (5, 3, 3, 3)
+    );
+    let stored = fixture
+        .state
+        .roles
+        .load_mvp_info(fixture.role_id)
+        .await
+        .unwrap();
+    assert_eq!(stored.join_remain, Some(5));
+    assert_eq!(stored.last_remain, Some(3));
+    assert_eq!(
+        fixture.state.sessions[&1].role.as_ref().unwrap().mvp_info,
+        info
+    );
+    fixture
+        .state
+        .mvp_award_num(
+            1,
+            &ro3_proto::romsg::MvpAwardNumReq {
+                player_id: fixture.role_id + 1,
+                area: 0,
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    let frames = frames(&mut fixture.frames);
+    let response = frames
+        .iter()
+        .find(|(id, _)| *id == msg_id::MVP_AWARD_NUM)
+        .unwrap();
+    assert_eq!(
+        ro3_proto::romsg::MvpAwardNumRsp::decode(response.1.as_slice())
+            .unwrap()
+            .result,
+        ERROR_PARAMETER
+    );
+    assert_eq!(
+        fixture
+            .state
+            .roles
+            .load_mvp_info(fixture.role_id)
+            .await
+            .unwrap(),
+        stored
+    );
+}
+
+#[tokio::test]
+async fn mvp_killing_blow_spends_the_persisted_shared_bank_atomically() {
+    let mut fixture = fixture().await;
+    install_card_data(&fixture);
+    std::fs::write(
+        fixture.root.join("config/PublicParamConfig.json"),
+        br#"{"MvpJoinBankCap":70,"MvpSideBankCap":42}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.root.join("config/MultiverseGroupConfig.json"),
+        br#"{"910":{"_iType":0,"_iValue_default":904}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.root.join("config/AwardConfig.json"),
+        br#"{"904":[{"_kAward":[[701,2,0]]}]}"#,
+    )
+    .unwrap();
+    fixture.state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        &fixture.root,
+    ))));
+    let expected = fixture
+        .state
+        .roles
+        .load_mvp_info(fixture.role_id)
+        .await
+        .unwrap();
+    let mut next = expected;
+    next.join_remain = Some(5);
+    next.team_remain = Some(3);
+    next.first_remain = Some(3);
+    next.last_remain = Some(2);
+    next.end_num = 1;
+    next.last_time = now_ms() as i64;
+    fixture
+        .state
+        .roles
+        .save_mvp_info(ro3_db::MvpInfoUpdate { expected, next })
+        .await
+        .unwrap();
+    fixture.state.role_owner.insert(fixture.role_id, 1);
+    fixture.state.pending_kill_rewards.push(PendingKill {
+        role: fixture.role_id,
+        monster_uid: 999,
+        npc_id: 1,
+        monster_level: 1,
+        scene_entry: 10111,
+        mvp: Some(crate::mvp::Marker {
+            cfg_id: 9,
+            last_award: 910,
+            ui_level: 5,
+        }),
+    });
+    fixture.state.settle_kill_rewards().await;
+    let stored = fixture
+        .state
+        .roles
+        .load_mvp_info(fixture.role_id)
+        .await
+        .unwrap();
+    assert_eq!((stored.last_remain, stored.end_num), (Some(1), 2));
+    let frames = frames(&mut fixture.frames);
+    let result = frames
+        .iter()
+        .find(|(id, _)| *id == msg_id::MVP_RESULT_NOTIFY)
+        .unwrap();
+    let result = MvpResultNtf::decode(result.1.as_slice()).unwrap();
+    assert_eq!(result.awards[0].count, 2);
+    let info = result.player_info.unwrap();
+    assert_eq!((info.last_remain, info.end_num), (1, 2));
+    assert!(info.mvp_bank_initialized);
+}
+
+#[tokio::test]
 async fn talent_upgrade_commits_cost_plan_and_attributes_before_reply() {
     let mut fixture = fixture().await;
     install_card_data(&fixture);

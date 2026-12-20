@@ -1895,6 +1895,7 @@ impl LoopState {
                 shield: 0,
                 state: 0,
                 periodic_source: None,
+                cooked_food_attribute: None,
                 next_periodic_ms: 0,
             };
             self.sessions
@@ -4801,6 +4802,7 @@ mod tests {
                 shield: 0,
                 state: 0,
                 periodic_source: None,
+                cooked_food_attribute: None,
                 next_periodic_ms: 0,
             });
     }

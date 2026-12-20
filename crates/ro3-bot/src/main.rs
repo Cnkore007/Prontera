@@ -34,8 +34,8 @@ use ro3_proto::romsg::{
     EquipChangePlanNameResp, EquipCraftReq, EquipCraftResp, EquipItemOprReq, EquipItemOprResp,
     EquipSwitchPlanReq, EquipSwitchPlanResp, EquipmentCardInsertReq, EquipmentCardInsertResp,
     EquipmentCardRemoveReq, EquipmentCardRemoveResp, EquipmentCardTransferReq,
-    EquipmentCardTransferResp, FunctionOpenInfoIncrement, GetRewardNotify,
-    GetTerritoryWarsStageReq, GetTerritoryWarsStageResp, GuildBaseInfoChangeNtf,
+    EquipmentCardTransferResp, FunctionOpenInfoIncrement, GetHealthCostAllReq, GetHealthCostNtf,
+    GetRewardNotify, GetTerritoryWarsStageReq, GetTerritoryWarsStageResp, GuildBaseInfoChangeNtf,
     GuildBroadEmailReq, GuildBroadEmailResp, GuildChangeOfficialReq, GuildChangeOfficialResp,
     GuildCreateReq, GuildCreateResp, GuildEditReq, GuildEditResp, GuildEnterApplyChangeNtf,
     GuildEnterApplyOpeReq, GuildEnterApplyOpeResp, GuildEnterApplyReq, GuildEnterApplyResp,
@@ -50,20 +50,20 @@ use ro3_proto::romsg::{
     MatchReadyNotify, MatchReadyReminderNotify, MatchReadyReminderReq, MatchReadyReminderResp,
     MatchReadyReq, MatchReadyResp, MovementChangeNtf, MovementTransitionType, MovementType,
     MultiDungeonSetJobPositionGuideFlagReq, MultiDungeonSetJobPositionGuideFlagResp,
-    MultiDungeonSetJobPositionReq, MultiDungeonSetJobPositionResp, NotifyInvitee,
-    NpcInteractionReq, NpcInteractionRsp, OfficalRight, OnePropertyChange, PlanAttrPointChangeReq,
-    PlanAttrPointChangeResq, PlanAttrPointNameChangeReq, PlanAttrPointNameChangeResq,
-    PlanBaseProperty, PlayerAssetReq, PlayerAssetResp, PlayerChangePowerNtf, PlayerPowerPackageNtf,
-    PlayerTransformJobReq, PlayerTransformJobResp, QueryCurrentNpcReq, QueryCurrentNpcResp,
-    RefineEquipmentReq, RefineEquipmentRsp, RefineItemHelperStruct, RoleBaseInfo,
-    RoleBaseInfoIncrement, SceneLoadedReq, SceneLoadedResp, SendGuildMailReq, SkillData,
-    SkillGrowthSkillPlanUpdateReq, SkillGrowthSkillPlanUpdateResp, SkillHitInfo,
-    SkillLoadOperation, SkillLoadReq, SkillLoadResp, StartMatchReq, StartMatchResp,
+    MultiDungeonSetJobPositionReq, MultiDungeonSetJobPositionResp, MvpAwardNumReq, MvpAwardNumRsp,
+    NotifyInvitee, NpcInteractionReq, NpcInteractionRsp, OfficalRight, OnePropertyChange,
+    PlanAttrPointChangeReq, PlanAttrPointChangeResq, PlanAttrPointNameChangeReq,
+    PlanAttrPointNameChangeResq, PlanBaseProperty, PlayerAssetReq, PlayerAssetResp,
+    PlayerChangePowerNtf, PlayerPowerPackageNtf, PlayerTransformJobReq, PlayerTransformJobResp,
+    QueryCurrentNpcReq, QueryCurrentNpcResp, RefineEquipmentReq, RefineEquipmentRsp,
+    RefineItemHelperStruct, RoleBaseInfo, RoleBaseInfoIncrement, SceneLoadedReq, SceneLoadedResp,
+    SendGuildMailReq, SkillData, SkillGrowthSkillPlanUpdateReq, SkillGrowthSkillPlanUpdateResp,
+    SkillHitInfo, SkillLoadOperation, SkillLoadReq, SkillLoadResp, StartMatchReq, StartMatchResp,
     StorageholeChangeNameReq, StorageholeChangeNameResp, StrengthenEquipmentReq,
     StrengthenEquipmentRsp, SwitchSceneLineResp, TeamCreateReq, TeamCreateResp,
     TeamMemberChangeResp, TeamOperateReq, TeamOperateResp, TeamTotalDetailInfo, TeamType,
     TerritoryWarsGetGuildDataReq, TerritoryWarsGetGuildDataResp, TerritoryWarsGetMapDataReq,
-    TerritoryWarsGetMapDataResp, WalkReq,
+    TerritoryWarsGetMapDataResp, WalkReq, WildAfkInfoReq, WildAfkInfoRsp,
 };
 use ro3_proto::tencent_im::{
     DeleteHistoryMessageRequest, DeleteHistoryMessageResponse, GetHistoryMessageRequest,
@@ -268,6 +268,15 @@ struct Args {
     /// Verify the self entity's max HP (AttributeConfig 101) after the scene loads.
     #[arg(long)]
     expect_max_hp: Option<i64>,
+    /// Query 43011 and require the shared MVP bank as join,team,first,last.
+    #[arg(long, value_name = "JOIN,TEAM,FIRST,LAST")]
+    expect_mvp_bank: Option<String>,
+    /// Query 43401 and require a valid Bonus Time response.
+    #[arg(long)]
+    expect_afk: bool,
+    /// Query 33513 and require both life-job vigor-cost maps.
+    #[arg(long)]
+    expect_life_forge: bool,
     /// Stay the whole time and require a monster walk (31081) to arrive.
     #[arg(long)]
     expect_monster_move: bool,
@@ -1355,6 +1364,15 @@ async fn main() -> Result<()> {
             },
         )
         .await?;
+    }
+    if let Some(expected) = args.expect_mvp_bank.as_deref() {
+        mvp_bank_probe(&mut game, role.id, expected, timeout).await?;
+    }
+    if args.expect_afk {
+        wild_afk_probe(&mut game, timeout).await?;
+    }
+    if args.expect_life_forge {
+        life_forge_probe(&mut game, timeout).await?;
     }
     if let Some(delay) = args.reconnect_after_seconds {
         tokio::time::sleep(Duration::from_secs(delay)).await;
@@ -4244,6 +4262,101 @@ async fn create_role(
             id: info.id,
             name: info.name,
         });
+    }
+}
+
+async fn wild_afk_probe(wire: &mut Wire, timeout: Duration) -> Result<()> {
+    wire.send_raw(43401, &WildAfkInfoReq::default()).await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let (msg_id, body) = tokio::time::timeout_at(deadline, wire.next_game_message()).await??;
+        if msg_id != 43401 {
+            continue;
+        }
+        let response = WildAfkInfoRsp::decode(body.as_slice())?;
+        ensure!(
+            response.cur_afk_time >= 0,
+            "invalid Bonus Time response: {response:?}"
+        );
+        println!("Bonus Time verified: seconds={}", response.cur_afk_time);
+        return Ok(());
+    }
+}
+
+async fn life_forge_probe(wire: &mut Wire, timeout: Duration) -> Result<()> {
+    wire.send_raw(33513, &GetHealthCostAllReq::default())
+        .await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let (msg_id, body) = tokio::time::timeout_at(deadline, wire.next_game_message()).await??;
+        if msg_id != 33515 {
+            continue;
+        }
+        let response = GetHealthCostNtf::decode(body.as_slice())?;
+        ensure!(
+            response.result == 0
+                && !response.collect_health_cost.is_empty()
+                && !response.forge_health_cost.is_empty(),
+            "invalid life-job health response: {response:?}"
+        );
+        println!(
+            "Life forge verified: collections={} formulas={}",
+            response.collect_health_cost.len(),
+            response.forge_health_cost.len()
+        );
+        return Ok(());
+    }
+}
+
+async fn mvp_bank_probe(
+    wire: &mut Wire,
+    role_id: i64,
+    expected: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let parts = expected
+        .split(',')
+        .map(|value| {
+            value
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| anyhow!("invalid MVP bank value {value:?}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(parts.len() == 4, "MVP bank requires four values");
+    let [join, team, first, last] = [parts[0], parts[1], parts[2], parts[3]];
+    wire.send_raw(
+        43011,
+        &MvpAwardNumReq {
+            player_id: role_id,
+            area: 0,
+        },
+    )
+    .await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let (msg_id, body) = tokio::time::timeout_at(deadline, wire.next_game_message()).await??;
+        if msg_id != 43011 {
+            continue;
+        }
+        let response = MvpAwardNumRsp::decode(body.as_slice())?;
+        ensure!(response.result == 0, "MVP bank query failed: {response:?}");
+        let info = response
+            .info
+            .ok_or_else(|| anyhow!("MVP bank response has no info"))?;
+        ensure!(
+            info.player_id == role_id
+                && info.mvp_bank_initialized
+                && (
+                    info.join_remain,
+                    info.team_remain,
+                    info.first_remain,
+                    info.last_remain
+                ) == (join, team, first, last),
+            "MVP bank {info:?}, expected ({join},{team},{first},{last})"
+        );
+        println!("MVP bank verified: join={join} team={team} first={first} last={last}");
+        return Ok(());
     }
 }
 
