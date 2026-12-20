@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use pbkdf2::pbkdf2_hmac;
 use rand::RngCore;
+use rusqlite::OptionalExtension;
 use sha2::Sha256;
 use tokio::sync::oneshot;
 
@@ -192,6 +193,7 @@ impl AccountStore {
         let issued = token.clone();
         self.db
             .write(move |conn| {
+                conn.execute("DELETE FROM auth_token WHERE expires_utc <= ?1", [now])?;
                 conn.execute(
                     "INSERT INTO auth_token(token, kind, account, expires_utc) VALUES(?1, ?2, ?3, ?4)",
                     rusqlite::params![issued, kind, account, expires],
@@ -200,6 +202,48 @@ impl AccountStore {
             })
             .await?;
         Ok(token)
+    }
+
+    /// Atomically resolves and consumes a one-time token. SDK login tickets use this
+    /// path so replaying one ticket cannot mint an unbounded number of engine tokens.
+    pub async fn consume_token(&self, kind: &str, token: &str) -> Result<Option<String>, DbError> {
+        if token.is_empty() || token.len() > 128 {
+            return Ok(None);
+        }
+        let kind = kind.to_string();
+        let token = token.to_string();
+        let now = now_secs();
+        self.db
+            .write(move |conn| {
+                let account: Option<String> = conn
+                    .query_row(
+                        "SELECT account FROM auth_token
+                         WHERE token = ?1 AND kind = ?2 AND expires_utc > ?3",
+                        (&token, &kind, now),
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(account) = account else {
+                    return Ok(None);
+                };
+                let banned: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM account_ban WHERE account = ?1)",
+                    [&account],
+                    |row| row.get(0),
+                )?;
+                if banned {
+                    return Ok(None);
+                }
+                let removed = conn.execute(
+                    "DELETE FROM auth_token WHERE token = ?1 AND kind = ?2",
+                    (&token, &kind),
+                )?;
+                if removed != 1 {
+                    return Err(DbError::Commit("token consumption conflicted".into()));
+                }
+                Ok(Some(account))
+            })
+            .await
     }
 
     /// Resolves a token to its account, refusing unknown, expired and banned accounts.
@@ -350,6 +394,34 @@ mod tests {
         let token = store.issue_token("sdk", "player1", 16).await.unwrap();
         assert_eq!(
             store.resolve_token("sdk", &token).await.unwrap().as_deref(),
+            Some("player1")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sdk_tokens_are_single_use_but_engine_tokens_remain_resolvable() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3accounts-consume-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = AccountStore::new(db, true);
+        let sdk = store.issue_token("sdk", "player1", 16).await.unwrap();
+        assert_eq!(
+            store.consume_token("sdk", &sdk).await.unwrap().as_deref(),
+            Some("player1")
+        );
+        assert_eq!(store.consume_token("sdk", &sdk).await.unwrap(), None);
+
+        let engine = store.issue_token("engine", "player1", 16).await.unwrap();
+        assert_eq!(
+            store
+                .resolve_token("engine", &engine)
+                .await
+                .unwrap()
+                .as_deref(),
             Some("player1")
         );
         let _ = std::fs::remove_dir_all(dir);

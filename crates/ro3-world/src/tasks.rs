@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use prost::Message;
 use ro3_data::{int, progress::Progress, MapWorld};
 #[cfg(test)]
-use ro3_data::{MapPoint, WorldNpc, WorldNpcKind};
+use ro3_data::{MapPoint, MapRegion, WorldNpc, WorldNpcKind};
 use ro3_proto::romsg::{
     db_task_info_increment, ApiErrorMsg, ClientEnterAreaReq, ClientNpcInteractReq, DbSkillData,
     DbTaskInfo, DbTaskInfoIncrement, ErrorParam, FinishPydTaskReq, FinishPydTaskResp,
@@ -558,12 +558,29 @@ fn completed_targets(def: &TaskDef, info: &TaskInfo) -> bool {
             })
 }
 
-fn near(pos: [f32; 3], x: f32, z: f32) -> bool {
+fn within_horizontal_reach(pos: [f32; 3], x: f32, z: f32, reach_squared: f32) -> bool {
     pos.into_iter().all(|value| value.is_finite()) && x.is_finite() && z.is_finite() && {
         let dx = pos[0] - x;
         let dz = pos[2] - z;
-        dx * dx + dz * dz <= NPC_REACH_SQUARED
+        dx * dx + dz * dz <= reach_squared
     }
+}
+
+fn near(pos: [f32; 3], x: f32, z: f32) -> bool {
+    within_horizontal_reach(pos, x, z, NPC_REACH_SQUARED)
+}
+
+fn interaction_npc_near(map: &MapWorld, npc_id: i64, pos: [f32; 3]) -> bool {
+    map.npcs
+        .iter()
+        .filter(|npc| i64::from(npc.npc_id) == npc_id)
+        .any(|npc| within_horizontal_reach(pos, npc.x, npc.z, 15.0 * 15.0))
+}
+
+fn region_contains(map: &MapWorld, area_id: i64, pos: [f32; 3]) -> bool {
+    map.regions
+        .get(&area_id)
+        .is_some_and(|region| region.near(pos))
 }
 
 // Accept/delivery carry the configured NPC id, not the scene entity uid.
@@ -1627,10 +1644,8 @@ impl LoopState {
             return Ok(());
         }
         let map = self.world_data.map(scene);
-        if let Some(region) = map.regions.get(&req.area_id) {
-            if !region.near(pos) {
-                return Ok(());
-            }
+        if !region_contains(&map, req.area_id, pos) {
+            return Ok(());
         }
         let Some((mut book, raw)) = self.task_entry(session_id) else {
             return Ok(());
@@ -1662,13 +1677,7 @@ impl LoopState {
         if !loading && req.goal_count > 0 {
             let npc_id = req.task_id / 100;
             let map = self.world_data.map(scene);
-            let placed: Vec<_> = map.npcs.iter().filter(|npc| npc.npc_id == npc_id).collect();
-            let near = placed.is_empty()
-                || placed.iter().any(|npc| {
-                    let dx = pos[0] - npc.x;
-                    let dz = pos[2] - npc.z;
-                    dx * dx + dz * dz <= 15.0 * 15.0
-                });
+            let near = interaction_npc_near(&map, i64::from(npc_id), pos);
             if near {
                 let Some((mut book, raw)) = self.task_entry(session_id) else {
                     return Ok(());
@@ -2005,7 +2014,12 @@ impl LoopState {
             if def.deliver == 2 {
                 let map = self.world_data.map(scene);
                 if npc_position(&map, &def.deliver_args, one.npc_id, pos, loading).is_none() {
-                    self.task_delivery_error(session_id, automatic, ERROR_TASK_REQUIREMENTS, one.id);
+                    self.task_delivery_error(
+                        session_id,
+                        automatic,
+                        ERROR_TASK_REQUIREMENTS,
+                        one.id,
+                    );
                     continue;
                 }
             }
@@ -2314,6 +2328,36 @@ mod tests {
             spawn_groups: Vec::new(),
             regions: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn interaction_and_area_validation_fail_closed_when_authored_geometry_is_missing() {
+        let mut map = test_map();
+        assert!(interaction_npc_near(&map, 9, [0.0, 0.0, 0.0]));
+        assert!(!interaction_npc_near(&map, 10, [0.0, 0.0, 0.0]));
+        assert!(!interaction_npc_near(&map, 9, [16.0, 0.0, 0.0]));
+
+        map.npcs.clear();
+        assert!(!interaction_npc_near(&map, 9, [0.0, 0.0, 0.0]));
+        assert!(!region_contains(&map, 5, [0.0, 0.0, 0.0]));
+
+        map.regions.insert(
+            5,
+            MapRegion {
+                id: 5,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                width: 4.0,
+                length: 4.0,
+                actions: String::new(),
+                shape: 1,
+                direction: 0.0,
+            },
+        );
+        assert!(region_contains(&map, 5, [0.0, 0.0, 0.0]));
+        assert!(!region_contains(&map, 5, [20.0, 0.0, 0.0]));
+        assert!(!region_contains(&map, 6, [0.0, 0.0, 0.0]));
     }
 
     #[test]

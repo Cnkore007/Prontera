@@ -29,6 +29,10 @@ const ABSTRACT_CHARS: usize = 120;
 struct Mailbox {
     next_id: u64,
     letters: Vec<Letter>,
+    /// Durable SourceKey -> original mail id index. Tombstones intentionally
+    /// outlive letters so deletion or expiry cannot make a reward replayable.
+    #[serde(default)]
+    source_keys: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,18 +329,17 @@ impl MailService {
                 let mut mailbox = decode_mailbox(previous)?;
                 purge_expired(&mut mailbox, now);
                 if !source_key.is_empty() {
-                    if let Some(existing) = mailbox
-                        .letters
-                        .iter()
-                        .find(|letter| letter.source_key == source_key)
-                    {
+                    if let Some(existing) = mailbox.source_keys.get(&source_key) {
                         let payload = encode_mailbox(&mailbox)?;
-                        return Ok((payload, (existing.id.clone(), false)));
+                        return Ok((payload, (existing.clone(), false)));
                     }
                 }
                 let next = mailbox.next_id.saturating_add(1).max(now as u64);
                 mailbox.next_id = next;
                 let id = next.to_string();
+                if !source_key.is_empty() {
+                    mailbox.source_keys.insert(source_key.clone(), id.clone());
+                }
                 mailbox.letters.push(Letter {
                     id: id.clone(),
                     category: SYSTEM_MAIL_CATEGORY,
@@ -777,13 +780,31 @@ fn decode_mailbox(previous: Option<Vec<u8>>) -> Result<Mailbox, DbError> {
     let Some(payload) = previous.filter(|bytes| !bytes.is_empty()) else {
         return Ok(Mailbox::default());
     };
-    let mailbox: Mailbox = serde_json::from_slice(&payload)
+    let mut mailbox: Mailbox = serde_json::from_slice(&payload)
         .map_err(|error| DbError::Mailbox(format!("corrupt mailbox json: {error}")))?;
-    validate_mailbox(&mailbox)?;
+    validate_mailbox(&mut mailbox)?;
     Ok(mailbox)
 }
 
-fn validate_mailbox(mailbox: &Mailbox) -> Result<(), DbError> {
+fn validate_mailbox(mailbox: &mut Mailbox) -> Result<(), DbError> {
+    let mut source_key_by_id = std::collections::HashMap::new();
+    for (source_key, mail_id) in &mailbox.source_keys {
+        if source_key.is_empty() || source_key.len() > 256 {
+            return Err(DbError::Mailbox("invalid mail source key".into()));
+        }
+        let id = mail_id
+            .parse::<u64>()
+            .map_err(|_| DbError::Mailbox("invalid mail source key id".into()))?;
+        if id == 0 || id > mailbox.next_id {
+            return Err(DbError::Mailbox("invalid mail source key id".into()));
+        }
+        if source_key_by_id
+            .insert(mail_id.clone(), source_key.clone())
+            .is_some()
+        {
+            return Err(DbError::Mailbox("duplicate mail source key id".into()));
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     let mut seen_source_keys = std::collections::HashSet::new();
     let mut max_id = 0_u64;
@@ -791,8 +812,30 @@ fn validate_mailbox(mailbox: &Mailbox) -> Result<(), DbError> {
         if letter.id.is_empty() || !seen.insert(letter.id.clone()) {
             return Err(DbError::Mailbox("duplicate or empty mail id".into()));
         }
-        if !letter.source_key.is_empty() && !seen_source_keys.insert(letter.source_key.clone()) {
-            return Err(DbError::Mailbox("duplicate mail source key".into()));
+        if let Some(source_key) = source_key_by_id.get(&letter.id) {
+            if letter.source_key != *source_key {
+                return Err(DbError::Mailbox("conflicting mail source key".into()));
+            }
+        }
+        if !letter.source_key.is_empty() {
+            if letter.source_key.len() > 256 || !seen_source_keys.insert(letter.source_key.clone())
+            {
+                return Err(DbError::Mailbox(
+                    "duplicate or invalid mail source key".into(),
+                ));
+            }
+            match mailbox.source_keys.entry(letter.source_key.clone()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    // Mailboxes written before SourceKeys existed are migrated
+                    // before expiry purges their keyed letters.
+                    entry.insert(letter.id.clone());
+                }
+                std::collections::btree_map::Entry::Occupied(entry)
+                    if entry.get() == &letter.id => {}
+                std::collections::btree_map::Entry::Occupied(_) => {
+                    return Err(DbError::Mailbox("conflicting mail source key".into()));
+                }
+            }
         }
         let id = letter
             .id
@@ -1139,8 +1182,23 @@ mod tests {
                 session: Arc::new(Mutex::new(MicroSessionData {
                     handshake_token: 0,
                     account: Some(account.into()),
+                    ..Default::default()
                 })),
             }
+        }
+
+        fn restarted_service(&self) -> MailService {
+            MailService::with_clock(
+                self.roles.db().clone(),
+                self.roles.clone(),
+                self.active.clone(),
+                self.pushes.clone(),
+                {
+                    let now = self.now.clone();
+                    Arc::new(move || *now.lock())
+                },
+            )
+            .with_game_data(Arc::new(ro3_data::GameData::load(&self._root)))
         }
 
         async fn call(&self, account: &str, method: &str, params: Value) -> Value {
@@ -1769,6 +1827,140 @@ mod tests {
             letters[1]["SourceKey"],
             "guild-caravan:rollover:1:101:0:900"
         );
+        assert_eq!(
+            persisted["SourceKeys"]["guild-caravan:rollover:1:100:0:900"],
+            first
+        );
+        assert_eq!(
+            persisted["SourceKeys"]["guild-caravan:rollover:1:101:0:900"],
+            other
+        );
+    }
+
+    #[tokio::test]
+    async fn template_mail_source_key_survives_claim_deletion_and_restart() {
+        let fixture = Fixture::new().await.with_attachment_data();
+        let role = fixture.role("founder", "Founder").await;
+        let source_key = "season:101:role:100:reward";
+        let id = fixture
+            .service
+            .deliver_template_mail_with_source_key(
+                role,
+                1017,
+                vec![],
+                vec![MailAttachment {
+                    entry: 501,
+                    count: 2,
+                }],
+                source_key.into(),
+            )
+            .await
+            .unwrap();
+        fixture
+            .service
+            .claim(role, vec![id.clone()], 1_800_000_000)
+            .await
+            .unwrap();
+        fixture
+            .service
+            .delete_mail(
+                role,
+                &params(
+                    role,
+                    vec![(
+                        "MailIds",
+                        Value::Array(vec![Value::String(id.clone().into())]),
+                    )],
+                ),
+            )
+            .await
+            .unwrap();
+
+        let restarted = fixture.restarted_service();
+        let repeated = restarted
+            .deliver_template_mail_with_source_key(
+                role,
+                1017,
+                vec![],
+                vec![MailAttachment {
+                    entry: 501,
+                    count: 2,
+                }],
+                source_key.into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repeated, id);
+        assert_eq!(
+            restarted.claim(role, vec![id.clone()], 1_800_000_000).await,
+            Err(150)
+        );
+        let items = fixture.roles.load_items(role).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].stack, 2);
+        let persisted = restarted.mailbox.load(role).await.unwrap().unwrap();
+        let persisted: serde_json::Value = serde_json::from_slice(&persisted).unwrap();
+        assert!(persisted["Letters"].as_array().unwrap().is_empty());
+        assert_eq!(persisted["SourceKeys"][source_key], id);
+    }
+
+    #[tokio::test]
+    async fn template_mail_source_key_survives_expiry_and_legacy_mailboxes() {
+        let fixture = Fixture::new().await.with_attachment_data();
+        let role = fixture.role("founder", "Founder").await;
+        let source_key = "season:102:role:100:reward";
+        let id = fixture
+            .service
+            .deliver_template_mail_with_source_key(
+                role,
+                1017,
+                vec![],
+                vec![MailAttachment {
+                    entry: 501,
+                    count: 1,
+                }],
+                source_key.into(),
+            )
+            .await
+            .unwrap();
+        // Simulate a mailbox from before the durable SourceKeys index existed.
+        fixture
+            .service
+            .mailbox
+            .mutate(role, |previous| {
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(&previous.unwrap()).unwrap();
+                let _ = value.as_object_mut().unwrap().remove("SourceKeys");
+                Ok(serde_json::to_vec(&value).unwrap())
+            })
+            .await
+            .unwrap();
+        *fixture.now.lock() += 31 * 86_400;
+
+        let restarted = fixture.restarted_service();
+        let repeated = restarted
+            .deliver_template_mail_with_source_key(
+                role,
+                1017,
+                vec![],
+                vec![MailAttachment {
+                    entry: 501,
+                    count: 1,
+                }],
+                source_key.into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repeated, id);
+        assert_eq!(
+            restarted.claim(role, vec![id.clone()], 1_800_000_000).await,
+            Err(150)
+        );
+        assert!(fixture.roles.load_items(role).await.unwrap().is_empty());
+        let persisted = restarted.mailbox.load(role).await.unwrap().unwrap();
+        let persisted: serde_json::Value = serde_json::from_slice(&persisted).unwrap();
+        assert!(persisted["Letters"].as_array().unwrap().is_empty());
+        assert_eq!(persisted["SourceKeys"][source_key], id);
     }
 
     #[tokio::test]

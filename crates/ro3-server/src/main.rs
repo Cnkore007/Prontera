@@ -192,7 +192,10 @@ struct LocalizationConfig {
 }
 
 fn load_config(path: &std::path::Path) -> Result<Config> {
-    match std::fs::read_to_string(path) {
+    match ro3_data::read_regular_file(path, ro3_data::MAX_DATA_FILE_BYTES).and_then(|bytes| {
+        String::from_utf8(bytes)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    }) {
         Ok(text) => toml::from_str(&text).with_context(|| format!("parsing {}", path.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             warn!(path = %path.display(), "configuration not found; using defaults");
@@ -205,6 +208,10 @@ fn load_config(path: &std::path::Path) -> Result<Config> {
 fn validate_config(config: &Config) -> Result<()> {
     if !(1..=3600).contains(&config.server.drain_timeout_seconds) {
         bail!("server.drain_timeout_seconds must be from 1 to 3600");
+    }
+    // `tokio::time::interval` panics at zero; very long ticks also make a live server unusable.
+    if !(1..=1000).contains(&config.world.tick_ms) {
+        bail!("world.tick_ms must be from 1 to 1000");
     }
     Ok(())
 }
@@ -591,6 +598,48 @@ mod tests {
         assert!(validate_config(&config).is_err());
         config.server.drain_timeout_seconds = 3600;
         validate_config(&config).unwrap();
+    }
+
+    #[test]
+    fn world_tick_is_nonzero_and_bounded_before_world_start() {
+        let mut config = Config::default();
+        validate_config(&config).unwrap();
+        config.world.tick_ms = 0;
+        assert!(validate_config(&config).is_err());
+        config.world.tick_ms = 1;
+        validate_config(&config).unwrap();
+        config.world.tick_ms = 1000;
+        validate_config(&config).unwrap();
+        config.world.tick_ms = 1001;
+        assert!(validate_config(&config).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_loader_rejects_symlinks_and_oversize_files() {
+        let root = std::env::temp_dir().join(format!(
+            "ro3-server-config-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("real.toml");
+        std::fs::write(&target, "[server]\ndrain_timeout_seconds = 2\n").unwrap();
+        let link = root.join("prontera.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(load_config(&link).is_err());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_len(ro3_data::MAX_DATA_FILE_BYTES + 1)
+            .unwrap();
+        assert!(load_config(&target).is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

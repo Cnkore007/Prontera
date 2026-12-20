@@ -84,8 +84,23 @@ impl TextOverlay {
                 ..Default::default()
             };
         };
-        let path = dir.join(locale).join("text.json");
-        let bytes = match std::fs::read(&path) {
+        let path = match localized_text_path(dir, locale) {
+            Ok(path) => path,
+            Err(error) => {
+                warn!(locale, %error, "unsafe localization path; using base text");
+                return Self {
+                    locale: locale.to_string(),
+                    report: LocalizationReport {
+                        locale: locale.to_string(),
+                        missing: base.len(),
+                        categories: BTreeMap::new(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+            }
+        };
+        let bytes = match crate::read_regular_file(&path, crate::MAX_DATA_FILE_BYTES) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 info!(path = %path.display(), locale, "localization pack not found; using base text");
@@ -291,6 +306,18 @@ fn valid_locale(locale: &str) -> bool {
         && locale
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// The confined `text.json` path for a locale pack. Shared with the localization exporter so
+/// reads and writes cannot escape the configured pack root through locale traversal or links.
+pub fn localized_text_path(dir: &Path, locale: &str) -> std::io::Result<PathBuf> {
+    if !valid_locale(locale) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid localization locale",
+        ));
+    }
+    crate::confined_file(dir, &Path::new(locale).join("text.json"))
 }
 
 pub fn valid_translation(original: &str, translated: &str) -> bool {
@@ -967,6 +994,32 @@ mod tests {
         assert_eq!(overlay.report.missing, base.len());
         let traversal = TextOverlay::load(Some(&root), Some("../zh-CN"), &base);
         assert_eq!(traversal.report.translated, 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overlay_rejects_symlinked_packs_and_oversize_files() {
+        let root = std::env::temp_dir().join(format!("ro3-l10n-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        write_pack(&outside, "zh-CN", r#"{"1":"translated"}"#);
+        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+        let base = base();
+        let overlay = TextOverlay::load(Some(&root), Some("linked"), &base);
+        assert_eq!(overlay.report.translated, 0);
+
+        write_pack(&root, "huge", "{}");
+        let huge = root.join("huge/text.json");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&huge)
+            .unwrap()
+            .set_len(crate::MAX_DATA_FILE_BYTES + 1)
+            .unwrap();
+        let overlay = TextOverlay::load(Some(&root), Some("huge"), &base);
+        assert_eq!(overlay.report.translated, 0);
         let _ = std::fs::remove_dir_all(root);
     }
 

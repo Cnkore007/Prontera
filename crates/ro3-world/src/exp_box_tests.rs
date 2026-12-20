@@ -149,8 +149,8 @@ async fn make_fixture_with_limit(base_limit: i32) -> Fixture {
         pos: [156.0, 0.0, 192.0],
         face: 0.0,
         scene_loading: false,
-            scene_loading_deadline_ms: 0,
-            scene_recovery_required: false,
+        scene_loading_deadline_ms: 0,
+        scene_recovery_required: false,
         checkpoint: Checkpoint {
             id: created.id,
             revision: 0,

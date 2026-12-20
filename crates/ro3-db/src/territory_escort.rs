@@ -79,22 +79,43 @@ impl EscortStore {
             .await
     }
 
-    /// Reads the ledger and role rows in one read job, avoiding a mixed snapshot
-    /// when a writer commits between two independent reads.
+    /// Reads the ledger and role rows in one SQLite read transaction, avoiding a
+    /// mixed snapshot when a writer commits between the two queries.
     pub async fn load_snapshot(&self) -> Result<(Option<Vec<u8>>, Vec<(i64, Vec<u8>)>), DbError> {
+        self.load_snapshot_inner(None).await
+    }
+
+    #[cfg(test)]
+    async fn load_snapshot_with_barrier(
+        &self,
+        barrier: fn(),
+    ) -> Result<(Option<Vec<u8>>, Vec<(i64, Vec<u8>)>), DbError> {
+        self.load_snapshot_inner(Some(barrier)).await
+    }
+
+    async fn load_snapshot_inner(
+        &self,
+        barrier: Option<fn()>,
+    ) -> Result<(Option<Vec<u8>>, Vec<(i64, Vec<u8>)>), DbError> {
         self.db
-            .read(|conn| {
-                let ledger = conn
+            .read(move |conn| {
+                let tx = conn.unchecked_transaction()?;
+                let ledger = tx
                     .query_row(
                         "SELECT state FROM territory_escort WHERE id = 1",
                         [],
                         |row| row.get(0),
                     )
                     .optional()?;
-                let mut statement = conn
+                if let Some(barrier) = barrier {
+                    barrier();
+                }
+                let mut statement = tx
                     .prepare("SELECT role_id, state FROM territory_escort_role ORDER BY role_id")?;
                 let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
                 let roles = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(statement);
+                tx.commit()?;
                 Ok((ledger, roles))
             })
             .await
@@ -292,6 +313,61 @@ mod tests {
         );
         assert_eq!(store.load_role(11).await.unwrap(), Some(second_role));
         assert_eq!(store.load_role(12).await.unwrap(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn load_snapshot_holds_one_read_snapshot_across_a_concurrent_commit() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = temp_root("ro3db-territory-escort-snapshot");
+        let (_, db) = open(&root).await;
+        let store = EscortStore::new(db.clone());
+        store
+            .save_snapshot(
+                b"ledger-old".to_vec(),
+                vec![(11, b"role-old".to_vec())],
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        static BARRIER: std::sync::Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> =
+            std::sync::Mutex::new(None);
+        *BARRIER.lock().unwrap() = Some((started_tx, release_rx));
+        fn pause_between_reads() {
+            let (started_tx, release_rx) = BARRIER
+                .lock()
+                .unwrap()
+                .take()
+                .expect("snapshot test barrier must be armed");
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        }
+
+        let snapshot = tokio::spawn({
+            let store = store.clone();
+            async move { store.load_snapshot_with_barrier(pause_between_reads).await }
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        store
+            .save_snapshot(
+                b"ledger-new".to_vec(),
+                vec![(11, b"role-new".to_vec())],
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            snapshot.await.unwrap().unwrap(),
+            (
+                Some(b"ledger-old".to_vec()),
+                vec![(11, b"role-old".to_vec())]
+            )
+        );
     }
 
     #[tokio::test]

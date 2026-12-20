@@ -223,10 +223,14 @@ impl GameConnectionHandler {
                 return Ok(());
             }
         }
+        // Publish the disconnect context before awaiting the world. A socket may
+        // close while attach is in flight; its close callback must still resolve the
+        // session once the world commits the attachment.
+        let context = self.context(channel);
         let attached = if is_switch {
             self.shared
                 .world
-                .reattach_account(self.context(channel), account.clone(), channel.clone())
+                .reattach_account(context, account.clone(), channel.clone())
                 .await
         } else {
             self.shared
@@ -246,10 +250,6 @@ impl GameConnectionHandler {
         if !channel.is_open() {
             return Ok(());
         }
-        self.state.lock().context = ConnectionContext {
-            connection_id: self.session_id,
-            generation: channel.id(),
-        };
         self.state.lock().account = Some(account.clone());
 
         let response_type = if is_switch {

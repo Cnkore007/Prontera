@@ -16,6 +16,10 @@ pub const STARTING_STAT_POINTS: i64 = 48;
 
 /// Highest value one of the six allocated stats may reach (`CharacterService.MaxStat`).
 pub const MAX_STAT: i32 = 99;
+/// Defensive upper bound for table-driven base levels and loops.
+pub const MAX_BASE_LEVEL: i32 = 10_000;
+/// Defensive upper bound for job levels and free-level loops.
+pub const MAX_JOB_LEVEL: i32 = 100;
 
 /// A role's progression inside its levels: base level and EXP, job level and EXP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +47,7 @@ impl GameData {
         self.row("BaseLvLimitConfig", 10_000_i64.saturating_add(day))
             .map(|row| int(row, "_iBaseLimit") as i32)
             .unwrap_or(0)
-            .max(0)
+            .clamp(0, MAX_BASE_LEVEL)
     }
 
     /// EXP needed to leave `level` (`BaseLvConfig._iBaseExp`); 0 when the row is absent.
@@ -58,9 +62,9 @@ impl GameData {
     /// (`CharacterService.TotalPoints`).
     pub fn total_stat_points(&self, level: i32, bonus_points: i32) -> i64 {
         let mut total = STARTING_STAT_POINTS + i64::from(bonus_points);
-        for reached in 2..=level.max(1) {
+        for reached in 2..=level.clamp(1, MAX_BASE_LEVEL) {
             if let Some(row) = self.row("BaseLvConfig", i64::from(reached)) {
-                total += int(row, "_iStatusPoint");
+                total = total.saturating_add(int(row, "_iStatusPoint"));
             }
         }
         total
@@ -69,10 +73,10 @@ impl GameData {
     /// Points spent raising one stat from 1 to `value` (`BasePointConfig`: the cost of
     /// reaching each value, summed; `CharacterService.StatCost`).
     pub fn stat_cost(&self, value: i32) -> i64 {
-        let mut cost = 0;
-        for step in 2..=value.max(1) {
+        let mut cost = 0_i64;
+        for step in 2..=value.clamp(1, MAX_STAT) {
             if let Some(row) = self.row("BasePointConfig", i64::from(step)) {
-                cost += int(row, "_iStatusPoint");
+                cost = cost.saturating_add(int(row, "_iStatusPoint"));
             }
         }
         cost
@@ -80,7 +84,9 @@ impl GameData {
 
     /// Points spent by six allocated values.
     pub fn stat_plan_used(&self, stats: &[i32; 6]) -> i64 {
-        stats.iter().map(|value| self.stat_cost(*value)).sum()
+        stats.iter().fold(0_i64, |total, value| {
+            total.saturating_add(self.stat_cost(*value))
+        })
     }
 
     /// `JobConfig._iJobRank`, at least 1 (`CharacterService.JobRank`).
@@ -88,21 +94,24 @@ impl GameData {
         self.row("JobConfig", i64::from(career))
             .map(|row| int(row, "_iJobRank") as i32)
             .unwrap_or(1)
-            .max(1)
+            .clamp(1, 10)
     }
 
     /// A career's job level cap: `JobLvConfig[rank * 100 + 1]._iMaxJobLv`, else 10
     /// (`CharacterService.MaxJobLevel`).
     pub fn max_job_level(&self, career: i32) -> i32 {
-        let key = i64::from(self.job_rank(career)) * 100 + 1;
+        let key = i64::from(self.job_rank(career)).saturating_mul(100) + 1;
         self.row("JobLvConfig", key)
             .map(|row| int(row, "_iMaxJobLv") as i32)
             .unwrap_or(10)
+            .clamp(1, MAX_JOB_LEVEL)
     }
 
     /// Job EXP needed to leave `job_level` (`JobLvConfig[rank * 100 + job_level]._iJobeExp`).
     pub fn job_exp_need(&self, career: i32, job_level: i32) -> i64 {
-        let key = i64::from(self.job_rank(career)) * 100 + i64::from(job_level);
+        let key = i64::from(self.job_rank(career))
+            .saturating_mul(100)
+            .saturating_add(i64::from(job_level));
         self.row("JobLvConfig", key)
             .map(|row| int(row, "_iJobeExp"))
             .unwrap_or(0)
@@ -120,6 +129,8 @@ impl GameData {
         day: i64,
     ) -> Progress {
         let max_level = self.base_level_limit_on_day(day);
+        progress.level = progress.level.clamp(1, MAX_BASE_LEVEL);
+        progress.job_level = progress.job_level.clamp(1, MAX_JOB_LEVEL);
         progress.exp = progress.exp.saturating_add(base_exp.max(0));
         loop {
             let need = self.base_exp_need(progress.level);
@@ -298,6 +309,47 @@ mod tests {
         assert_eq!(progress.job_exp, 0);
         progress = data.apply_exp_on_day(1000, progress, 250, 0, 1);
         assert_eq!(progress.level, 4);
+    }
+
+    #[test]
+    fn malformed_level_caps_and_free_level_loops_are_bounded() {
+        let root = std::env::temp_dir().join(format!(
+            "ro3-progress-bounds-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        write(
+            &root.join("config/BaseLvLimitConfig.json"),
+            &json!({"10001": {"_iID": 10001, "_iBaseLimit": i32::MAX}}),
+        );
+        write(
+            &root.join("config/JobLvConfig.json"),
+            &json!({"101": {"_iID": 101, "_iMaxJobLv": i32::MAX, "_iJobeExp": 0}}),
+        );
+        let data = GameData::load(&root);
+        assert_eq!(data.base_level_limit_on_day(1), MAX_BASE_LEVEL);
+        assert_eq!(data.max_job_level(1000), MAX_JOB_LEVEL);
+        let progress = data.apply_exp_on_day(
+            1000,
+            Progress {
+                level: i32::MAX,
+                exp: 0,
+                job_level: i32::MAX,
+                job_exp: 0,
+            },
+            0,
+            0,
+            1,
+        );
+        assert_eq!(progress.level, MAX_BASE_LEVEL);
+        assert_eq!(progress.job_level, MAX_JOB_LEVEL);
+        assert_eq!(data.total_stat_points(i32::MAX, 0), STARTING_STAT_POINTS);
+        assert_eq!(data.stat_cost(i32::MAX), 0);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

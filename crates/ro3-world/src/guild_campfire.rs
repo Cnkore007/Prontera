@@ -1529,6 +1529,12 @@ fn campfire_stage_reward(
     })
 }
 
+fn encode_campfire_state(guild_id: i64, state: &GuildCampfireState) -> Result<Vec<u8>, ()> {
+    state.encode_json().map_err(|error| {
+        warn!(guild = guild_id, %error, "campfire state encode failed");
+    })
+}
+
 impl LoopState {
     pub(crate) fn campfire_scene(&self) -> i64 {
         let scene = self.guild_home_scene();
@@ -2389,33 +2395,22 @@ impl LoopState {
         Ok(())
     }
 
-    /// Commits the campfire state first, then the role reward (`save_kill` writes role
-    /// progress + bag/currency atomically). A role-save failure restores the previous
-    /// campfire state best-effort; the two stores are still separate writer jobs.
+    /// Commits campfire state and the role reward in one DB transaction. Memory is
+    /// updated only after both the state blob and progression/bag commit successfully.
     #[allow(clippy::too_many_arguments)]
     async fn commit_campfire_state_with_reward(
         &mut self,
         guild_id: i64,
         session_id: u64,
         role_id: i64,
-        previous: &GuildCampfireState,
         next: &GuildCampfireState,
         reward: &CampfireStagedReward,
     ) -> Result<bool, ()> {
         if !self.campfire_session_role_valid(session_id, role_id) {
             return Err(());
         }
-        self.save_campfire_state(guild_id, next).await?;
-        if self
-            .save_campfire_role_reward(role_id, reward)
-            .await
-            .is_err()
-        {
-            if self.save_campfire_state(guild_id, previous).await.is_err() {
-                warn!(guild = guild_id, "campfire state rollback failed");
-            }
-            return Err(());
-        }
+        self.save_campfire_state_with_reward(guild_id, next, role_id, reward)
+            .await?;
         self.guild_campfires.set_state(guild_id, next.clone());
         let levelled = self.apply_campfire_reward_memory(session_id, role_id, reward);
         self.publish_campfire_reward(session_id, levelled).await;
@@ -3034,7 +3029,6 @@ impl LoopState {
                     guild_id,
                     session_id,
                     role.row.id,
-                    &current,
                     &next,
                     &reward,
                 )
@@ -3747,17 +3741,64 @@ impl LoopState {
         guild_id: i64,
         state: &GuildCampfireState,
     ) -> Result<(), ()> {
-        let encoded = match state.encode_json() {
-            Ok(encoded) => encoded,
-            Err(error) => {
-                warn!(guild = guild_id, %error, "campfire state encode failed");
-                return Err(());
-            }
-        };
+        let encoded = encode_campfire_state(guild_id, state)?;
         match self.guild_campfire_store().save(guild_id, encoded).await {
             Ok(()) => Ok(()),
             Err(error) => {
                 warn!(guild = guild_id, %error, "campfire state save failed");
+                Err(())
+            }
+        }
+    }
+
+    async fn save_campfire_state_with_bag(
+        &self,
+        guild_id: i64,
+        state: &GuildCampfireState,
+        role_id: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+    ) -> Result<(), ()> {
+        let encoded = encode_campfire_state(guild_id, state)?;
+        match self
+            .guild_campfire_store()
+            .save_with_bag(guild_id, encoded, role_id, items, currency)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                warn!(guild = guild_id, role = role_id, %error, "campfire fuel commit failed");
+                Err(())
+            }
+        }
+    }
+
+    async fn save_campfire_state_with_reward(
+        &self,
+        guild_id: i64,
+        state: &GuildCampfireState,
+        role_id: i64,
+        reward: &CampfireStagedReward,
+    ) -> Result<(), ()> {
+        let encoded = encode_campfire_state(guild_id, state)?;
+        match self
+            .guild_campfire_store()
+            .save_with_reward(
+                guild_id,
+                encoded,
+                role_id,
+                reward.level,
+                reward.exp,
+                reward.job_level,
+                reward.job_exp,
+                reward.items.clone(),
+                reward.currency.clone(),
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                warn!(guild = guild_id, role = role_id, %error, "campfire reward commit failed");
                 Err(())
             }
         }
@@ -4183,31 +4224,22 @@ impl LoopState {
         if !still_valid {
             return crate::ERROR_NOT_IN_GUILD;
         }
-        // Cross-table consistency limit: `RoleStore::save_bag` and `GuildCampfireStore::save`
-        // use separate writer jobs, so the bag and campfire rows cannot commit in one
-        // transaction under the current API. The bag is written first; if the campfire write
-        // fails, the previous bag is restored on a best-effort basis (never claiming atomicity).
-        if let Err(error) = self
-            .roles
-            .save_bag(role.row.id, next_items.clone(), next_currency.clone())
-            .await
-        {
-            warn!(role = role.row.id, %error, "campfire fuel bag save failed");
-            return ERROR_UNKNOWN;
-        }
         let mut next = state;
         next.exp = current_exp
             .saturating_add(seed_exp)
             .min(campfire_max_exp(&data));
         *next.fuel_count.entry(role.row.id).or_default() += 1;
-        if self.save_campfire_state(guild_id, &next).await.is_err() {
-            if let Err(error) = self
-                .roles
-                .save_bag(role.row.id, role.items.clone(), role.currency.clone())
-                .await
-            {
-                warn!(role = role.row.id, %error, "campfire fuel bag rollback failed");
-            }
+        if self
+            .save_campfire_state_with_bag(
+                guild_id,
+                &next,
+                role.row.id,
+                next_items.clone(),
+                next_currency.clone(),
+            )
+            .await
+            .is_err()
+        {
             return ERROR_UNKNOWN;
         }
         if let Some(current) = self
@@ -6013,7 +6045,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn campfire_save_failure_restores_the_debited_bag() {
+    async fn campfire_save_failure_rolls_back_the_debited_bag() {
         let (mut state, _root, guild_id, role_rows, receivers) = campfire_state().await;
         let [mut leader_rx, _member_rx, _outsider_rx] = receivers;
         let _ = drain_frames(&mut leader_rx);
@@ -6034,7 +6066,7 @@ mod tests {
         give_items(&mut state, 1, 1);
         persist_items(&state, leader_id, 1).await;
 
-        // Make the campfire upsert fail after the bag commit via a SQLite trigger.
+        // Make the atomic campfire+bag commit fail via a SQLite trigger.
         state
             .roles
             .db()
@@ -6058,7 +6090,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read_accel(&mut leader_rx), ERROR_UNKNOWN);
-        // Best-effort compensation restored the debited item and left the campfire row alone.
+        // The failed transaction leaves both the bag and campfire row unchanged.
         assert_eq!(state.sessions[&1].role.as_ref().unwrap().items[0].stack, 1);
         assert_eq!(state.roles.load_items(leader_id).await.unwrap()[0].stack, 1);
         assert_eq!(store.load(guild_id).await.unwrap(), previous_blob);

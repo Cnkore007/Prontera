@@ -1393,6 +1393,15 @@ impl WorldHandle {
     ) -> Self {
         let (tx, rx) = mpsc::channel(2048);
         let metrics = Arc::new(WorldMetrics::default());
+        // Reserve metric labels for real routes before any untrusted message id can
+        // consume the bounded discovery budget.
+        let message_metrics = ro3_net::message_metrics();
+        for id in router::core_routes()
+            .expect("game message routes are unique")
+            .message_ids()
+        {
+            message_metrics.register_id(id);
+        }
         let loop_metrics = metrics.clone();
         let loop_online = online.clone();
         let limiter = Arc::new(parking_lot::Mutex::new(reconnect::RefusalLimiter::default()));
@@ -1432,6 +1441,12 @@ impl WorldHandle {
 
     #[cfg(test)]
     fn with_message_metrics(mut self, metrics: Arc<ro3_metrics::MessageMetrics>) -> Self {
+        for id in router::core_routes()
+            .expect("game message routes are unique")
+            .message_ids()
+        {
+            metrics.register_id(id);
+        }
         self.message_metrics = Some(metrics);
         self
     }
@@ -1750,6 +1765,9 @@ struct LoopState {
     world_data: Arc<WorldData>,
     sessions: HashMap<u64, Session>,
     pending_final_checkpoints: HashMap<i64, PendingFinalCheckpoint>,
+    /// Destructive cleanup waits here when final-checkpoint capacity is exhausted.
+    pending_role_cleanups: HashSet<u64>,
+    pending_session_cleanups: HashSet<u64>,
     connections: HashMap<u64, ConnectionBinding>,
     reconnect: reconnect::ReconnectStore,
     limiter: Arc<parking_lot::Mutex<reconnect::RefusalLimiter>>,
@@ -1889,6 +1907,8 @@ impl LoopState {
             world_data: world_data.clone(),
             sessions: HashMap::new(),
             pending_final_checkpoints: HashMap::new(),
+            pending_role_cleanups: HashSet::new(),
+            pending_session_cleanups: HashSet::new(),
             connections: HashMap::new(),
             reconnect: reconnect::ReconnectStore::default(),
             limiter,
@@ -1992,7 +2012,16 @@ impl LoopState {
             {
                 self.parties.clear_role_invites(role.row.id);
             }
-            self.final_cleanup(id).await;
+            if let Err(error) = self.final_cleanup(id).await {
+                warn!(session = id, %error, "session displacement deferred");
+                return Err(error);
+            }
+        }
+        // Displacement may have awaited durable cleanup while the fresh client left.
+        // Never attach a dead transport (the gate's disconnect callback must still be
+        // able to find this session and remove it).
+        if !init.channel.is_open() {
+            return Err("channel is closed".into());
         }
         debug!(session = init.id, account = %init.account, "session attached");
         let channel_id = init.channel.id();
@@ -2068,7 +2097,7 @@ impl LoopState {
             return Err("channel is closed".into());
         }
         let old_channel_id = session.channel.id();
-        self.detach_role(session_id).await;
+        self.detach_role(session_id).await?;
         if !channel.is_open()
             || !self
                 .sessions
@@ -2127,6 +2156,21 @@ impl LoopState {
             warn!(role = checkpoint.id, %error, "final position checkpoint failed; will retry");
         } else {
             self.pending_final_checkpoints.remove(&checkpoint.id);
+        }
+    }
+
+    async fn retry_capacity_cleanups(&mut self) {
+        let roles: Vec<_> = self.pending_role_cleanups.drain().collect();
+        for session_id in roles {
+            if let Err(error) = self.detach_role(session_id).await {
+                warn!(session_id, %error, "role cleanup still waiting for checkpoint capacity");
+            }
+        }
+        let sessions: Vec<_> = self.pending_session_cleanups.drain().collect();
+        for session_id in sessions {
+            if let Err(error) = self.final_cleanup(session_id).await {
+                warn!(session_id, %error, "session cleanup still waiting for checkpoint capacity");
+            }
         }
     }
 
@@ -2219,7 +2263,9 @@ impl LoopState {
             }
         }
         for session in sessions {
-            self.final_cleanup(session).await;
+            if let Err(error) = self.final_cleanup(session).await {
+                warn!(session, %error, "shutdown cleanup deferred");
+            }
         }
         let pending: Vec<_> = self
             .pending_final_checkpoints
@@ -2254,28 +2300,30 @@ impl LoopState {
         }
     }
 
-    async fn detach_role(&mut self, session_id: u64) {
-        self.cancel_queued_dungeon_group(session_id, false);
-        self.cancel_session_dungeon_match(session_id, false);
-        if let Some(role) = self
-            .sessions
-            .get(&session_id)
-            .and_then(|session| session.role.as_ref())
-        {
-            self.parties.clear_role_invites(role.row.id);
-        }
+    async fn detach_role(&mut self, session_id: u64) -> Result<(), String> {
         let checkpoint = self
             .sessions
             .get(&session_id)
             .and_then(|session| session.role.as_ref())
             .map(|role| role.checkpoint);
-        if checkpoint.is_some_and(|checkpoint| !self.reserve_final_checkpoint(checkpoint)) {
+        let Some(checkpoint) = checkpoint else {
+            self.pending_role_cleanups.remove(&session_id);
+            return Ok(());
+        };
+        // Reserve before *any* destructive cleanup. On exhaustion the old role,
+        // scene membership, chat binding and reconnect ticket all remain usable,
+        // and the tick retries once checkpoint capacity becomes available.
+        if !self.reserve_final_checkpoint(checkpoint) {
+            self.pending_role_cleanups.insert(session_id);
             warn!(
                 session = session_id,
                 "pending final checkpoint capacity reached; retaining role"
             );
-            return;
+            return Err("pending final checkpoint capacity reached".into());
         }
+        self.cancel_queued_dungeon_group(session_id, false);
+        self.cancel_session_dungeon_match(session_id, false);
+        self.pending_role_cleanups.remove(&session_id);
         self.revoke_reconnect_ticket(session_id);
         self.chat.leave_session(session_id);
         self.clear_player_scene_buffs(session_id);
@@ -2301,13 +2349,14 @@ impl LoopState {
                 session_id,
                 role.scene,
                 role.scene_generation,
-                role.row.id as u64,
+                role.instance_id,
             );
             self.chat.unbind_role(role.row.id, session_id);
             self.role_owner.remove(&role.row.id);
             self.save_final_checkpoint(role.checkpoint).await;
             info!(role = role.row.id, name = %role.row.name, "role left the world");
         }
+        Ok(())
     }
 
     async fn handle(&mut self, session_id: u64, msg_id: u32, body: Bytes) -> Result<(), String> {
@@ -2372,11 +2421,11 @@ impl LoopState {
             msg_id::LOGIN_ROLE_SELECT => self.select_role(session_id, &body).await?,
             msg_id::UPLOAD_CLIENT_SDK_INFO => {}
             msg_id::LOGOUT => {
-                self.detach_role(session_id).await;
+                self.detach_role(session_id).await?;
                 self.send_game(session_id, msg_id::LOGOUT, &LogoutResp {});
             }
             msg_id::PRE_SWITCH_ROLE => {
-                self.detach_role(session_id).await;
+                self.detach_role(session_id).await?;
                 self.send_game(
                     session_id,
                     msg_id::PRE_SWITCH_ROLE,
@@ -3491,7 +3540,6 @@ impl LoopState {
             Ok(req) => req,
             Err(_) => return Err("bad AccountLoginSelectRoleReq".into()),
         };
-        self.clear_pending_resync(session_id);
         let account = self
             .sessions
             .get(&session_id)
@@ -3514,6 +3562,18 @@ impl LoopState {
             self.refuse_select(session_id);
             return Ok(());
         }
+        // Validate the target before touching the current role. If final-checkpoint
+        // capacity is exhausted, abort with the previous role and its resync queue
+        // intact rather than orphaning it or partially migrating the target.
+        if self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+            .is_some()
+        {
+            self.detach_role(session_id).await?;
+        }
+        self.clear_pending_resync(session_id);
         if let Ok(Some(raw)) = self.roles.load_dungeon_state(role.id).await {
             match dungeons::DungeonState::decode(&raw) {
                 Ok(mut state) if state.return_position.is_some() => {
@@ -3541,14 +3601,6 @@ impl LoopState {
         }
         if let Err(error) = self.roles.touch_login(role.id).await {
             warn!(role = role.id, %error, "touch_login failed");
-        }
-        if self
-            .sessions
-            .get(&session_id)
-            .and_then(|session| session.role.as_ref())
-            .is_some()
-        {
-            self.detach_role(session_id).await;
         }
         let settings = role
             .settings
@@ -3682,8 +3734,9 @@ impl LoopState {
             .load_activity_epoch(role.id)
             .await
             .map_err(|error| format!("activity epoch load failed: {error}"))?;
-        let (daily_epoch, weekly_epoch) = stored_activity_epoch
-            .unwrap_or_else(|| progression::infer_activity_epoch(&daily_activity, self.config.utc_offset_seconds));
+        let (daily_epoch, weekly_epoch) = stored_activity_epoch.unwrap_or_else(|| {
+            progression::infer_activity_epoch(&daily_activity, self.config.utc_offset_seconds)
+        });
         let (player_id, first_num, end_num, join_num, team_num, last_time) = self
             .roles
             .load_mvp_info(role.id)
@@ -3928,6 +3981,7 @@ impl LoopState {
         }
         let mut role_id = None;
         let mut blob = None;
+        let mut committed_settings = None;
         let mut too_large = None;
         let mut merge_failed = false;
         if let Some(session) = self.sessions.get_mut(&session_id) {
@@ -3947,7 +4001,7 @@ impl LoopState {
                     if encoded.len() > MAX_SETTINGS_BYTES && encoded.len() > previous_len {
                         too_large = Some(encoded.len());
                     } else {
-                        session.settings = Some(merged);
+                        committed_settings = Some(merged.clone());
                         blob = Some(encoded);
                     }
                 }
@@ -3991,6 +4045,13 @@ impl LoopState {
                     &SaveSettingResp { result: 1 },
                 );
                 return Ok(());
+            }
+            // Publish only after the durable commit. A failed save must leave the
+            // previous in-memory merge base intact so the next request can retry it.
+            if let Some(settings) = committed_settings {
+                if let Some(session) = self.sessions.get_mut(&session_id) {
+                    session.settings = Some(settings);
+                }
             }
         }
         self.send_game(
@@ -4201,8 +4262,12 @@ impl LoopState {
             return;
         };
         if self.sessions.get(&session_id).is_some_and(|session| {
-            session.role.as_ref().is_some_and(|role| role.scene_recovery_required)
-                || (session.self_pending && session.role.as_ref().is_some_and(|role| role.scene_loading))
+            session
+                .role
+                .as_ref()
+                .is_some_and(|role| role.scene_recovery_required)
+                || (session.self_pending
+                    && session.role.as_ref().is_some_and(|role| role.scene_loading))
         }) {
             // The loading reconnect baseline has not announced the destination yet. The
             // client repeats 30005 after 1011/70010; accepting it now would publish twice.
@@ -5577,13 +5642,7 @@ impl LoopState {
         generation
     }
 
-    fn leave_scene(&mut self, session_id: u64, scene: i64, generation: u64, _role_id: u64) {
-        let instance_id = self
-            .sessions
-            .get(&session_id)
-            .and_then(|session| session.role.as_ref())
-            .map(|role| role.instance_id)
-            .unwrap_or(0);
+    fn leave_scene(&mut self, session_id: u64, scene: i64, generation: u64, instance_id: i64) {
         if let Some(session) = self.sessions.get(&session_id) {
             session.name_board_snapshot.borrow_mut().clear();
         }
@@ -5948,7 +6007,9 @@ impl LoopState {
             .and_then(|session| session.role.as_ref())
             .map(|role| role.instance_id)
             .unwrap_or(0);
-        if let Some(role_id) = self.sessions.get(&except)
+        if let Some(role_id) = self
+            .sessions
+            .get(&except)
             .and_then(|session| session.role.as_ref())
             .map(|role| role.row.id)
         {
@@ -6058,8 +6119,7 @@ impl LoopState {
                 role.instance_id == instance_id
                     && !role.scene_loading
                     && aoi::within_leave(source_pos, role.pos)
-                    && (is_source
-                        || self.aoi.get(member).is_none_or(|set| set.contains(&entity)))
+                    && (is_source || self.aoi.get(member).is_none_or(|set| set.contains(&entity)))
             });
             if visible {
                 session.channel.send(2, envelope.clone());
@@ -6155,7 +6215,7 @@ impl LoopState {
 
     fn send_chat_tunnel<M: Message>(&self, session_id: u64, command: u32, message: &M) {
         let frame = chat::tunnel_frame(command, 0, &message.encode_to_vec());
-        self.send_raw(session_id, msg_id::CHAT_TUNNEL_DOWN, &frame);
+        self.send_game_encoded(session_id, msg_id::CHAT_TUNNEL_DOWN, &frame);
     }
 
     fn chat_user_sig(&self, session_id: u64) {
@@ -6487,13 +6547,18 @@ impl LoopState {
     }
 
     fn send_game<M: Message>(&self, session_id: u64, msg_id: u32, message: &M) -> bool {
+        self.send_game_encoded(session_id, msg_id, &message.encode_to_vec())
+    }
+
+    /// Sends an already encoded protobuf body through the same reconnect and
+    /// transport policy as ordinary game messages (chat tunnels use raw frames).
+    fn send_game_encoded(&self, session_id: u64, msg_id: u32, body: &[u8]) -> bool {
         let Some(session) = self.sessions.get(&session_id) else {
             return false;
         };
-        let body = message.encode_to_vec();
         let mut parameters = Vec::with_capacity(4 + body.len());
         parameters.extend_from_slice(&msg_id.to_le_bytes());
-        parameters.extend_from_slice(&body);
+        parameters.extend_from_slice(body);
         let envelope = EntityMessage {
             parameters,
             ..Default::default()
@@ -6511,23 +6576,6 @@ impl LoopState {
         true
     }
 
-    fn send_raw(&self, session_id: u64, msg_id: u32, body: &[u8]) {
-        let Some(session) = self.sessions.get(&session_id) else {
-            return;
-        };
-        let mut parameters = Vec::with_capacity(4 + body.len());
-        parameters.extend_from_slice(&msg_id.to_le_bytes());
-        parameters.extend_from_slice(body);
-        session.channel.send(
-            2,
-            EntityMessage {
-                parameters,
-                ..Default::default()
-            }
-            .encode_to_vec(),
-        );
-    }
-
     fn tick_scene_loading_deadlines(&mut self) {
         let now = now_ms();
         let mut expired = Vec::new();
@@ -6543,11 +6591,17 @@ impl LoopState {
             }
         }
         for session_id in expired {
-            if let Some(role) = self.sessions.get_mut(&session_id)
+            if let Some(role) = self
+                .sessions
+                .get_mut(&session_id)
                 .and_then(|session| session.role.as_mut())
             {
                 role.scene_recovery_required = true;
-                warn!(role = role.row.id, scene = role.scene, "scene load timed out; recovery required");
+                warn!(
+                    role = role.row.id,
+                    scene = role.scene,
+                    "scene load timed out; recovery required"
+                );
             }
         }
     }
@@ -6713,6 +6767,7 @@ impl LoopState {
         for (_, checkpoint) in pending {
             self.save_final_checkpoint(checkpoint).await;
         }
+        self.retry_capacity_cleanups().await;
         let mut saves = Vec::new();
         for session in self.sessions.values_mut() {
             if let Some(role) = session.role.as_mut() {
@@ -7076,12 +7131,25 @@ impl LoopState {
                 },
                 effect_level,
             );
-            opener_messages.push((unit.scene, unit.instance_id, unit.uid, unit.pos, message_id, info));
+            opener_messages.push((
+                unit.scene,
+                unit.instance_id,
+                unit.uid,
+                unit.pos,
+                message_id,
+                info,
+            ));
         }
         self.cast_serial = next_cast_serial;
         for (scene, instance_id, uid, pos, message_id, info) in opener_messages {
             self.broadcast_entity_at_instance(
-                scene, instance_id, aoi::Entity::Monster(uid), pos, 0, message_id, &info,
+                scene,
+                instance_id,
+                aoi::Entity::Monster(uid),
+                pos,
+                0,
+                message_id,
+                &info,
             );
         }
 
@@ -7215,7 +7283,13 @@ impl LoopState {
                 msg_id::USE_IN_SKILL
             };
             self.broadcast_entity_at_instance(
-                scene, instance_id, aoi::Entity::Monster(uid), pos, 0, message_id, &info,
+                scene,
+                instance_id,
+                aoi::Entity::Monster(uid),
+                pos,
+                0,
+                message_id,
+                &info,
             );
         }
         if let Some(unit) = self.monsters.get_mut(&uid) {
@@ -7777,7 +7851,9 @@ impl LoopState {
                         .and_then(|session| self.sessions.get(session))
                         .and_then(|session| session.role.as_ref())
                         .filter(|target| {
-                            target.scene == scene && target.instance_id == instance_id && !target.dead
+                            target.scene == scene
+                                && target.instance_id == instance_id
+                                && !target.dead
                         })
                     else {
                         // `ErrorCodes.SkillTargetInvalid`.
@@ -7898,8 +7974,7 @@ impl LoopState {
             .collect();
         let high = ro3_data::int(row, "_iSkillEffectLevel") > 0;
         let walk_hold_ms = Self::cast_walk_hold_ms(data, row, chant_ms, skill_ms);
-        self.pending_swings
-            .retain(|swing| swing.role != role_id);
+        self.pending_swings.retain(|swing| swing.role != role_id);
         self.cancel_player_casts(role_id, scene, &cancelled);
         self.cast_serial += 1;
         let cast_id = self.cast_serial;
@@ -8159,8 +8234,8 @@ impl LoopState {
             .and_then(|session| session.role.as_ref())
             .map(|role| role.properties.clone())
             .unwrap_or_default();
-        let heal_done = healing_bonus(&caster_properties, 207)
-            + healing_bonus(&caster_properties, 1207);
+        let heal_done =
+            healing_bonus(&caster_properties, 207) + healing_bonus(&caster_properties, 1207);
         let heal_crit_rate = (property_value(&caster_properties, attr::CRI) as f64 * 0.5
             + property_value(&caster_properties, 237) as f64)
             .max(0.0)
@@ -8190,10 +8265,9 @@ impl LoopState {
                 actual = actual.min(max_hp - target.hp);
                 hit_result = DamageHitResult::Critical as i32;
             }
-            let received = healing_bonus(&target.properties, 208)
-                + healing_bonus(&target.properties, 1208);
-            actual = modified_healing_amount(actual, heal_done, received)
-                .min(max_hp - target.hp);
+            let received =
+                healing_bonus(&target.properties, 208) + healing_bonus(&target.properties, 1208);
+            actual = modified_healing_amount(actual, heal_done, received).min(max_hp - target.hp);
             if actual > 0 {
                 self.record_territory_stat(instance_id, swing.role, 2, actual);
             }
@@ -9480,12 +9554,19 @@ impl LoopState {
             .sessions
             .get(&session_id)
             .and_then(|session| session.role.as_ref())
-            .map(|role| (role.scene, role.scene_generation, role.row.id as u64));
-        let Some((old_scene, old_generation, role_id)) = old_scene else {
+            .map(|role| {
+                (
+                    role.scene,
+                    role.scene_generation,
+                    role.instance_id,
+                    role.row.id,
+                )
+            });
+        let Some((old_scene, old_generation, old_instance_id, role_id)) = old_scene else {
             return;
         };
-        self.cancel_role_hymns(role_id as i64);
-        self.leave_scene(session_id, old_scene, old_generation, role_id);
+        self.cancel_role_hymns(role_id);
+        self.leave_scene(session_id, old_scene, old_generation, old_instance_id);
         let scene_generation = if instance_id == 0 {
             self.scene_generation(scene)
         } else {
@@ -16584,8 +16665,10 @@ impl LoopState {
             .iter()
             .filter_map(|(session, state)| {
                 let role = state.role.as_ref()?;
-                Some((*session, healing_bonus(&role.properties, 207)
-                    + healing_bonus(&role.properties, 1207)))
+                Some((
+                    *session,
+                    healing_bonus(&role.properties, 207) + healing_bonus(&role.properties, 1207),
+                ))
             })
             .collect();
         let mut players = Vec::new();
@@ -16610,8 +16693,9 @@ impl LoopState {
                 let amount = match rule.kind {
                     PeriodicKind::Heal => {
                         let base = property_value(&role.properties, rule.heal_attr);
-                        let mut amount = periodic_heal_amount(base, rule.heal_ratio, rule.heal_flat)
-                            .saturating_mul(i64::from(buff.pile.max(1)));
+                        let mut amount =
+                            periodic_heal_amount(base, rule.heal_ratio, rule.heal_flat)
+                                .saturating_mul(i64::from(buff.pile.max(1)));
                         let received = healing_bonus(&role.properties, 208)
                             + healing_bonus(&role.properties, 1208);
                         let done = buff
@@ -18170,14 +18254,24 @@ impl LoopState {
                 }
             }
             let keys_ok = req.points.keys().all(|stat| (1..=6).contains(stat));
-            let cost = data.stat_plan_used(&wanted);
             let in_range = wanted.iter().all(|value| (1..=MAX_STAT).contains(value));
-            if !(keys_ok && in_range && cost <= total) {
-                let code = if cost > total {
-                    ERROR_STAT_POINTS_SHORT
-                } else {
-                    ERROR_PARAMETER
-                };
+            // `stat_plan_used` sums the supplied deltas. Never let an unvalidated i32
+            // become a multi-billion-iteration loop in the single world thread.
+            if !(keys_ok && in_range) {
+                self.send_game(
+                    session_id,
+                    msg_id::ALLOCATE_ATTR_POINT,
+                    &AllocateAttrPointRsp {
+                        result: ERROR_PARAMETER,
+                        plan_index,
+                        plan_base_property: Some(selected.clone()),
+                    },
+                );
+                return Ok(());
+            }
+            let cost = data.stat_plan_used(&wanted);
+            if cost > total {
+                let code = ERROR_STAT_POINTS_SHORT;
                 self.send_game(
                     session_id,
                     msg_id::ALLOCATE_ATTR_POINT,
@@ -18684,7 +18778,9 @@ impl LoopState {
         for session in expired {
             self.grace_expiries
                 .retain(|(_, pending)| *pending != session);
-            self.final_cleanup(session).await;
+            if let Err(error) = self.final_cleanup(session).await {
+                warn!(session, %error, "grace cleanup deferred");
+            }
             if self.sessions.contains_key(&session) {
                 self.grace_expiries
                     .insert((now + self.config.position_save_interval, session));
@@ -18765,6 +18861,7 @@ impl LoopState {
                 .and_then(|session| session.role.as_ref())
                 .map(|role| role.checkpoint);
             if checkpoint.is_some_and(|checkpoint| !self.reserve_final_checkpoint(checkpoint)) {
+                self.pending_session_cleanups.insert(session_id);
                 warn!(
                     session = session_id,
                     "pending final checkpoint capacity reached; retaining session"
@@ -18808,7 +18905,9 @@ impl LoopState {
                 "role entered reconnect grace (inferred)"
             );
         } else {
-            self.final_cleanup(session_id).await;
+            if let Err(error) = self.final_cleanup(session_id).await {
+                warn!(session_id, %error, "disconnect cleanup deferred");
+            }
         }
     }
 
@@ -18827,7 +18926,45 @@ impl LoopState {
         self.cancel_player_casts(role_id, scene, &cancelled);
     }
 
-    async fn final_cleanup(&mut self, session_id: u64) {
+    async fn final_cleanup(&mut self, session_id: u64) -> Result<(), String> {
+        self.final_cleanup_inner(session_id, None).await
+    }
+
+    async fn final_cleanup_inner(
+        &mut self,
+        session_id: u64,
+        retire_reason: Option<i32>,
+    ) -> Result<(), String> {
+        let Some(session) = self.sessions.get(&session_id) else {
+            self.pending_session_cleanups.remove(&session_id);
+            self.pending_role_cleanups.remove(&session_id);
+            self.grace_expiries
+                .retain(|(_, pending)| *pending != session_id);
+            self.resync_fallbacks.remove(&session_id);
+            return Ok(());
+        };
+        let checkpoint = session.role.as_ref().map(|role| role.checkpoint);
+        let channel = session.channel.clone();
+        // Capacity must be reserved before connections, tickets or scene state are
+        // destroyed. Otherwise a later checkpoint write can no longer be retried.
+        if checkpoint.is_some_and(|checkpoint| !self.reserve_final_checkpoint(checkpoint)) {
+            self.pending_session_cleanups.insert(session_id);
+            warn!(
+                session = session_id,
+                "pending final checkpoint capacity reached; retaining session"
+            );
+            return Err("pending final checkpoint capacity reached".into());
+        }
+        if let Some(reason) = retire_reason {
+            channel.retire(
+                5,
+                DisconnectClientInfo {
+                    reason,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            );
+        }
         let bindings: Vec<u64> = self
             .connections
             .iter()
@@ -18858,21 +18995,10 @@ impl LoopState {
             self.parties.clear_role_invites(role.row.id);
         }
         self.clear_player_scene_buffs(session_id);
-        let checkpoint = self
-            .sessions
-            .get(&session_id)
-            .and_then(|session| session.role.as_ref())
-            .map(|role| role.checkpoint);
-        if checkpoint.is_some_and(|checkpoint| !self.reserve_final_checkpoint(checkpoint)) {
-            warn!(
-                session = session_id,
-                "pending final checkpoint capacity reached; retaining role"
-            );
-            return;
-        }
         let Some(session) = self.sessions.remove(&session_id) else {
-            return;
+            return Ok(());
         };
+        self.pending_session_cleanups.remove(&session_id);
         self.aoi.remove(&session_id);
         let account = session.account.clone();
         let active_role = session.role.as_ref().and_then(|role| {
@@ -18887,7 +19013,7 @@ impl LoopState {
                 session_id,
                 role.scene,
                 role.scene_generation,
-                role.row.id as u64,
+                role.instance_id,
             );
             self.chat.unbind_role(role.row.id, session_id);
             self.role_owner.remove(&role.row.id);
@@ -18900,6 +19026,7 @@ impl LoopState {
             info!(role = role.row.id, name = %role.row.name, "role disconnected");
         }
         session.channel.close();
+        Ok(())
     }
 
     async fn reconnect_transport(
@@ -19008,7 +19135,9 @@ impl LoopState {
                 .record(&remote_ip, validated_entity, now);
             self.send_refusal(channel);
             if ban_status == reconnect::ReconnectBanStatus::Banned {
-                self.final_cleanup(session_id).await;
+                if let Err(error) = self.final_cleanup(session_id).await {
+                    warn!(session_id, %error, "banned-session cleanup deferred");
+                }
             }
             return Ok(None);
         }
@@ -19152,24 +19281,9 @@ impl LoopState {
             return;
         };
         if flags == [false, true, true] {
-            if let Some(ticket) = self.reconnect.by_session(session_id) {
-                self.gate_auths.revoke(&ticket.entity_id);
+            if let Err(error) = self.final_cleanup_inner(session_id, Some(16)).await {
+                warn!(session_id, %error, "false-ready cleanup deferred");
             }
-            if let Some(channel) = self
-                .sessions
-                .get(&session_id)
-                .map(|session| session.channel.clone())
-            {
-                channel.retire(
-                    5,
-                    DisconnectClientInfo {
-                        reason: 16,
-                        ..Default::default()
-                    }
-                    .encode_to_vec(),
-                );
-            }
-            self.final_cleanup(session_id).await;
             return;
         }
         match flags {
@@ -19558,7 +19672,9 @@ async fn run_loop(
                 let Some(command) = command else {
                     let sessions: Vec<u64> = state.sessions.keys().copied().collect();
                     for session in sessions {
-                        state.final_cleanup(session).await;
+                        if let Err(error) = state.final_cleanup(session).await {
+                            warn!(session, %error, "world-loop cleanup deferred");
+                        }
                     }
                     break;
                 };
@@ -19572,7 +19688,11 @@ async fn run_loop(
                             let _ = reply.send(Ok(()));
                             continue;
                         };
-                        state.detach_role(session_id).await;
+                        let result = state.detach_role(session_id).await;
+                        if result.is_err() {
+                            let _ = reply.send(result);
+                            continue;
+                        }
                         let message = rpc_message("SwitchToAccountCB", &[]);
                         if let Some(session) = state.sessions.get(&session_id) {
                             session.channel.send(2, message);
@@ -20330,9 +20450,7 @@ impl HitSkill {
             "AXaddBplus1" if formula_params.len() >= 3 && formula_params[2] > 0.0 => {
                 1.0 + formula_params[0] * stat(formula_params[1] as i64) / formula_params[2]
             }
-            "AXaddBplus1_withlimit"
-                if formula_params.len() >= 4 && formula_params[2] > 0.0 =>
-            {
+            "AXaddBplus1_withlimit" if formula_params.len() >= 4 && formula_params[2] > 0.0 => {
                 1.0 + formula_params[0] * stat(formula_params[1] as i64).min(formula_params[3])
                     / formula_params[2]
             }
@@ -20468,15 +20586,24 @@ fn damage_attribute_factor(
     let b = |id: i32| defender.attributes.get(&id).copied().unwrap_or(0) as f64;
     let group = |shift: i32| {
         let typed = if magic {
-            if ranged { (252, 253) } else { (250, 251) }
+            if ranged {
+                (252, 253)
+            } else {
+                (250, 251)
+            }
         } else if ranged {
             (229, 230)
         } else {
             (227, 228)
         };
         (a(215 + shift) - b(216 + shift)
-            + if magic { a(213 + shift) - b(214 + shift) } else { a(211 + shift) - b(212 + shift) }
-            + a(typed.0 + shift) - b(typed.1 + shift))
+            + if magic {
+                a(213 + shift) - b(214 + shift)
+            } else {
+                a(211 + shift) - b(212 + shift)
+            }
+            + a(typed.0 + shift)
+            - b(typed.1 + shift))
             / 10_000.0
     };
     let mut factor = 1.0 + group(0);
@@ -20558,13 +20685,11 @@ fn strike_damage(
     let defense = if skill.magic {
         let flat = attacker.attributes.get(&219).copied().unwrap_or(0);
         let percent = attacker.attributes.get(&220).copied().unwrap_or(0);
-        (defender.mdef as f64 - flat as f64).max(0.0)
-            * (1.0 - percent as f64 / 10_000.0).max(0.0)
+        (defender.mdef as f64 - flat as f64).max(0.0) * (1.0 - percent as f64 / 10_000.0).max(0.0)
     } else {
         let flat = attacker.attributes.get(&217).copied().unwrap_or(0);
         let percent = attacker.attributes.get(&218).copied().unwrap_or(0);
-        (defender.def as f64 - flat as f64).max(0.0)
-            * (1.0 - percent as f64 / 10_000.0).max(0.0)
+        (defender.def as f64 - flat as f64).max(0.0) * (1.0 - percent as f64 / 10_000.0).max(0.0)
     };
     let k = 20.0 * f64::from(attacker.level.max(1));
     damage *= k / (k + defense);
@@ -20597,8 +20722,8 @@ fn strike_damage(
     let mut result = DamageHitResult::Normal;
     let crit_chance = attacker.attributes.get(&237).copied().unwrap_or(0)
         - defender.attributes.get(&238).copied().unwrap_or(0);
-    let crit_rate = (attacker.cri - defender.res_cri + crit_chance).max(0) as f64
-        / 10_000.0 * skill.crit_rate;
+    let crit_rate =
+        (attacker.cri - defender.res_cri + crit_chance).max(0) as f64 / 10_000.0 * skill.crit_rate;
     if rolls.crit < crit_rate {
         let crit_damage = attacker.attributes.get(&209).copied().unwrap_or(0)
             - defender.attributes.get(&210).copied().unwrap_or(0);
@@ -22097,7 +22222,11 @@ fn periodic_due(buff: &mut ActiveBuff, rule: PeriodicRule, now: u64) -> bool {
     }
     let next = buff.next_periodic_ms.saturating_add(interval);
     // A late loop does not burst through every missed interval.
-    buff.next_periodic_ms = if next <= now { now.saturating_add(interval) } else { next };
+    buff.next_periodic_ms = if next <= now {
+        now.saturating_add(interval)
+    } else {
+        next
+    };
     true
 }
 
@@ -24571,10 +24700,11 @@ fn healing_bonus(properties: &[AoIProperty], id: i32) -> i64 {
 }
 
 fn modified_healing_amount(amount: i64, done_bp: i64, received_bp: i64) -> i64 {
-    (amount as f64 * (1.0 + done_bp as f64 / 10_000.0).max(0.0)
+    (amount as f64
+        * (1.0 + done_bp as f64 / 10_000.0).max(0.0)
         * (1.0 + received_bp as f64 / 10_000.0).max(0.0))
-        .floor()
-        .max(0.0) as i64
+    .floor()
+    .max(0.0) as i64
 }
 
 /// A heal's amount: MATK × the row's percentage × its formula, plus the flat part, clamped
@@ -25032,6 +25162,7 @@ mod tests {
         failures: AtomicBool,
         persistent_failure: AtomicBool,
         writes: AtomicUsize,
+        close_on_write: parking_lot::Mutex<Option<ChannelHandle>>,
     }
 
     impl CheckpointStore for RecordingCheckpoints {
@@ -25040,6 +25171,9 @@ mod tests {
             checkpoint: Checkpoint,
         ) -> Pin<Box<dyn Future<Output = Result<(), DbError>> + Send + '_>> {
             self.writes.fetch_add(1, Ordering::Relaxed);
+            if let Some(channel) = self.close_on_write.lock().take() {
+                channel.close();
+            }
             if self.persistent_failure.load(Ordering::Relaxed)
                 || self.failures.swap(false, Ordering::Relaxed)
             {
@@ -25230,6 +25364,7 @@ mod tests {
             failures: AtomicBool::new(false),
             persistent_failure: AtomicBool::new(false),
             writes: AtomicUsize::new(0),
+            close_on_write: parking_lot::Mutex::new(None),
         });
         state.checkpoints = writer.clone();
         let channel = test_channel().await;
@@ -25630,7 +25765,7 @@ mod tests {
         state.sessions.get_mut(&session_id).unwrap().channel = replacement;
         state.tick_hymns(hymn.next_tick_ms);
         assert_eq!(state.sessions[&1].role.as_ref().unwrap().hp, 140);
-        state.final_cleanup(session_id).await;
+        state.final_cleanup(session_id).await.unwrap();
         assert!(state.hymns.is_empty());
         assert!(!state.role_owner.contains_key(&caster));
     }
@@ -26418,7 +26553,7 @@ mod tests {
         writer.persistent_failure.store(true, Ordering::Relaxed);
         match removal {
             "disconnect" => state.disconnect(state.connections[&1].context).await,
-            "leave" => state.detach_role(1).await,
+            "leave" => state.detach_role(1).await.unwrap(),
             "displacement" => {
                 let channel = test_channel().await;
                 state
@@ -26435,7 +26570,10 @@ mod tests {
         assert_eq!(writer.writes.load(Ordering::Relaxed), 1);
         assert!(state.pending_final_checkpoints.contains_key(&role_id));
         assert!(!state.role_owner.contains_key(&role_id));
-        assert_eq!(state.pending_final_checkpoints[&role_id].checkpoint, expected);
+        assert_eq!(
+            state.pending_final_checkpoints[&role_id].checkpoint,
+            expected
+        );
         if removal == "disconnect" || removal == "displacement" {
             assert!(!state.sessions.contains_key(&1));
         } else {
@@ -26505,6 +26643,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attach_rechecks_channel_after_displacement_cleanup() {
+        let (_root, roles, data) = checkpoint_fixture();
+        let (mut state, writer) = checkpoint_state(roles, data).await;
+        let old_session = state.sessions[&1].role.as_ref().unwrap().row.id;
+        mark_checkpoint_dirty(state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap());
+        let fresh = test_channel().await;
+        writer.persistent_failure.store(true, Ordering::Relaxed);
+        writer.close_on_write.lock().replace(fresh.clone());
+
+        let result = state
+            .attach(SessionInit {
+                id: 2,
+                account: "checkpoint".into(),
+                channel: fresh,
+            })
+            .await;
+        assert!(result.unwrap_err().contains("channel is closed"));
+        assert!(!state.sessions.contains_key(&2));
+        assert!(!state.connections.contains_key(&2));
+        assert!(!state.live_transports.contains(&2));
+        assert!(!state.sessions.contains_key(&1));
+        assert!(!state.role_owner.contains_key(&old_session));
+        assert!(state.pending_final_checkpoints.contains_key(&old_session));
+    }
+
+    #[tokio::test]
     async fn disconnect_final_checkpoint_retries_and_blocks_stale_reselection() {
         assert_final_checkpoint_survives_removal("disconnect").await;
     }
@@ -26523,7 +26687,7 @@ mod tests {
     fn pending_final_checkpoints_are_bounded_without_evicting_authoritative_tuples() {
         let (_root, roles, data) = checkpoint_fixture();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let (mut state, _writer) = runtime.block_on(checkpoint_state(roles, data));
+        let (mut state, writer) = runtime.block_on(checkpoint_state(roles, data));
         for id in 2..=MAX_PENDING_FINAL_CHECKPOINTS + 1 {
             assert!(state.reserve_final_checkpoint(Checkpoint {
                 id: id as i64,
@@ -26555,12 +26719,171 @@ mod tests {
         runtime.block_on(state.disconnect(state.connections[&1].context));
         assert!(state.sessions[&1].role.is_some());
         assert_eq!(state.role_owner.get(&1), Some(&1));
-        runtime.block_on(state.detach_role(1));
+        assert!(state.connections.contains_key(&1));
+        assert!(state.pending_session_cleanups.contains(&1));
+        assert!(runtime.block_on(state.detach_role(1)).is_err());
         assert!(state.sessions[&1].role.is_some());
+        assert!(state.pending_role_cleanups.contains(&1));
         assert_eq!(
             state.pending_final_checkpoints.len(),
             MAX_PENDING_FINAL_CHECKPOINTS
         );
+
+        // Free one slot through the normal durable path; the tick must retry both
+        // queued cleanups without another client command.
+        let releasable = state.pending_final_checkpoints[&2].checkpoint;
+        runtime.block_on(state.save_final_checkpoint(releasable));
+        assert_eq!(
+            state.pending_final_checkpoints.len(),
+            MAX_PENDING_FINAL_CHECKPOINTS - 1
+        );
+        runtime.block_on(state.tick());
+        assert!(!state.sessions.contains_key(&1));
+        assert!(!state.connections.contains_key(&1));
+        assert!(state.pending_session_cleanups.is_empty());
+        assert!(state.pending_role_cleanups.is_empty());
+        assert!(state.pending_final_checkpoints.len() <= MAX_PENDING_FINAL_CHECKPOINTS);
+        assert!(writer.writes.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[tokio::test]
+    async fn select_role_capacity_failure_aborts_without_orphaning_current_role() {
+        let (_root, roles, data) = checkpoint_fixture();
+        let (mut state, _writer) = checkpoint_state(roles.clone(), data).await;
+        let current = state.sessions[&1].role.as_ref().unwrap().row.id;
+        let target = roles
+            .create(NewRole {
+                account: "checkpoint",
+                area: 1,
+                name: "Other",
+                sex: 1,
+                career: 1000,
+                hair: 7,
+                spawn: Spawn {
+                    scene_entry: 10111,
+                    x: 1.0,
+                    y: 2.0,
+                    z: 3.0,
+                    face: 45.0,
+                },
+            })
+            .await
+            .unwrap();
+        let mut id = 2i64;
+        while state.pending_final_checkpoints.len() < MAX_PENDING_FINAL_CHECKPOINTS {
+            if id != target.id && id != current {
+                assert!(state.reserve_final_checkpoint(Checkpoint {
+                    id,
+                    revision: 0,
+                    scene: 10111,
+                    pos: [1.0, 2.0, 3.0],
+                    face: 45.0,
+                }));
+            }
+            id += 1;
+        }
+        {
+            let session = state.sessions.get_mut(&1).unwrap();
+            session.self_pending = true;
+            session.interrupted_casts.push(99);
+            session
+                .deferred
+                .get_mut()
+                .push(msg_id::GET_REWARD, vec![1, 2, 3]);
+        }
+        let request = AccountLoginSelectRoleReq {
+            id: target.id,
+            ..Default::default()
+        };
+        assert!(state
+            .select_role(1, &request.encode_to_vec())
+            .await
+            .is_err());
+        let session = &state.sessions[&1];
+        assert_eq!(session.role.as_ref().unwrap().row.id, current);
+        assert_eq!(session.stage, Stage::InWorld);
+        assert!(session.self_pending);
+        assert_eq!(session.interrupted_casts, vec![99]);
+        assert_eq!(session.deferred.borrow().packets.len(), 1);
+        assert_eq!(state.role_owner.get(&current), Some(&1));
+        assert!(!state.role_owner.contains_key(&target.id));
+    }
+
+    #[tokio::test]
+    async fn false_ready_capacity_failure_is_idempotent_and_retryable() {
+        let (_root, roles, data) = checkpoint_fixture();
+        let (mut state, writer) = checkpoint_state(roles, data).await;
+        for id in 2..=MAX_PENDING_FINAL_CHECKPOINTS + 1 {
+            assert!(state.reserve_final_checkpoint(Checkpoint {
+                id: id as i64,
+                revision: 0,
+                scene: 10111,
+                pos: [1.0, 2.0, 3.0],
+                face: 45.0,
+            }));
+        }
+        state.reconnect.issue(reconnect::ReconnectTicket::new(
+            1,
+            "entity-1".into(),
+            1,
+            [7; 16],
+        ));
+        let context = state.connections[&1].context;
+        state.client_ready(context, [false, true, true]).await;
+        state.client_ready(context, [false, true, true]).await;
+        assert!(state.sessions.contains_key(&1));
+        assert!(state.connections.contains_key(&1));
+        assert!(state.live_transports.contains(&1));
+        assert!(state.reconnect.by_session(1).is_some());
+        assert!(state.sessions[&1].channel.is_open());
+        assert!(state.pending_session_cleanups.contains(&1));
+
+        let releasable = state.pending_final_checkpoints[&2].checkpoint;
+        state.save_final_checkpoint(releasable).await;
+        state.tick().await;
+        assert!(!state.sessions.contains_key(&1));
+        assert!(!state.connections.contains_key(&1));
+        assert!(state.reconnect.by_session(1).is_none());
+        assert!(writer.writes.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[tokio::test]
+    async fn grace_expiry_capacity_failure_keeps_session_retryable() {
+        let (_root, roles, data) = checkpoint_fixture();
+        let (mut state, _writer) = checkpoint_state(roles, data).await;
+        state.config.reconnect_grace_seconds = 60;
+        {
+            let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+            role.row.scene_entry = role.scene;
+            let scene = role.scene;
+            state.scenes.entry(scene).or_default().insert(1);
+        }
+        let mut ticket = reconnect::ReconnectTicket::new(1, "entity-1".into(), 1, [7; 16]);
+        ticket.client_ready = true;
+        state.reconnect.issue(ticket);
+        state.disconnect(state.connections[&1].context).await;
+        assert!(state
+            .reconnect
+            .by_session(1)
+            .is_some_and(|ticket| ticket.grace_until.is_some()));
+        assert!(state.sessions.contains_key(&1));
+        assert!(!state.connections.contains_key(&1));
+        assert!(!state.live_transports.contains(&1));
+        for id in 2..=MAX_PENDING_FINAL_CHECKPOINTS + 1 {
+            assert!(state.reserve_final_checkpoint(Checkpoint {
+                id: id as i64,
+                revision: 0,
+                scene: 10111,
+                pos: [1.0, 2.0, 3.0],
+                face: 45.0,
+            }));
+        }
+        let now = std::time::Instant::now();
+        state.expire_grace(now + Duration::from_secs(120)).await;
+        assert!(state.sessions.contains_key(&1));
+        assert!(state.reconnect.by_session(1).is_some());
+        assert!(state.pending_session_cleanups.contains(&1));
+        assert_eq!(state.grace_expiries.len(), 1);
     }
 
     #[tokio::test]
@@ -29007,7 +29330,7 @@ mod tests {
             )
             .await;
         let _ = chat_outputs(&mut rx);
-        state.detach_role(1).await;
+        state.detach_role(1).await.unwrap();
         state.tick().await;
         state
             .select_role(
@@ -33341,7 +33664,7 @@ mod tests {
                 .encode_to_vec(),
             )
             .await;
-        state.final_cleanup(1).await;
+        state.final_cleanup(1).await.unwrap();
         let saved = roles.get(role_id).await.unwrap().unwrap();
         assert_eq!(
             (
@@ -33406,6 +33729,178 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, 2]
         );
+    }
+
+    #[tokio::test]
+    async fn allocate_stats_rejects_extreme_values_without_a_world_loop_stall() {
+        let (_root, roles, data) = checkpoint_fixture();
+        let (mut state, _writer) = checkpoint_state(roles, data).await;
+        let plan_index = state.sessions[&1]
+            .role
+            .as_ref()
+            .unwrap()
+            .stat_plans
+            .cur_plan_index;
+        let before = state.sessions[&1]
+            .role
+            .as_ref()
+            .map(|role| (role.row.stats, role.stat_plans.clone()))
+            .unwrap();
+        let request = AllocateAttrPointReq {
+            plan_index,
+            points: HashMap::from([(1, i32::MAX)]),
+            ..Default::default()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            state.allocate_stats(1, &request.encode_to_vec()),
+        )
+        .await
+        .expect("extreme stat must not iterate over its value")
+        .unwrap();
+        let after = state.sessions[&1]
+            .role
+            .as_ref()
+            .map(|role| (role.row.stats, role.stat_plans.clone()))
+            .unwrap();
+        assert_eq!(after, before);
+    }
+
+    #[tokio::test]
+    async fn invalid_stat_keys_are_rejected_before_cost_calculation() {
+        let (_root, roles, data) = checkpoint_fixture();
+        let (mut state, _writer) = checkpoint_state(roles, data).await;
+        let plan_index = state.sessions[&1]
+            .role
+            .as_ref()
+            .unwrap()
+            .stat_plans
+            .cur_plan_index;
+        let request = AllocateAttrPointReq {
+            plan_index,
+            points: HashMap::from([(7, i32::MAX)]),
+            ..Default::default()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            state.allocate_stats(1, &request.encode_to_vec()),
+        )
+        .await
+        .expect("invalid stat key must be rejected directly")
+        .unwrap();
+        assert!(state.sessions[&1].role.is_some());
+    }
+
+    #[tokio::test]
+    async fn settings_commit_failure_preserves_memory_and_allows_retry() {
+        let (_root, roles, data) = checkpoint_fixture();
+        let (mut state, _writer) = checkpoint_state(roles.clone(), data).await;
+        let role_id = state.sessions[&1].role.as_ref().unwrap().row.id;
+        let previous = DbSettingInfo {
+            client_setting: HashMap::from([(200, vec![1])]),
+            ..Default::default()
+        };
+        state.sessions.get_mut(&1).unwrap().settings = Some(previous.clone());
+        state
+            .roles
+            .db()
+            .write(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_settings BEFORE UPDATE OF settings ON role \
+                 BEGIN SELECT RAISE(ABORT, 'settings failure'); END;",
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .unwrap();
+        let update = DbSettingInfo {
+            client_setting: HashMap::from([(201, vec![2])]),
+            ..Default::default()
+        };
+        let request = SaveSettingReq {
+            db_setting_info: Some(update.clone()),
+            ..Default::default()
+        };
+        state
+            .save_settings(1, &request.encode_to_vec())
+            .await
+            .unwrap();
+        assert_eq!(state.sessions[&1].settings, Some(previous.clone()));
+
+        state
+            .roles
+            .db()
+            .write(|conn| {
+                conn.execute_batch("DROP TRIGGER fail_settings")
+                    .map_err(Into::into)
+            })
+            .await
+            .unwrap();
+        state
+            .save_settings(1, &request.encode_to_vec())
+            .await
+            .unwrap();
+        let mut expected = previous;
+        expected.merge(update.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(state.sessions[&1].settings, Some(expected.clone()));
+        let stored = roles.get(role_id).await.unwrap().unwrap();
+        assert_eq!(
+            DbSettingInfo::decode(stored.settings.as_deref().unwrap()).unwrap(),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_tunnel_obeys_pending_resync_and_live_transport_suppression() {
+        let (_root, roles, data) = checkpoint_fixture();
+        let (mut state, _writer) = checkpoint_state(roles, data).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        state.sessions.get_mut(&1).unwrap().channel = ChannelHandle::test_channel(tx);
+        state.live_transports.insert(1);
+        let message = chat::NotifyNewTextChatMessage::default();
+
+        state.sessions.get_mut(&1).unwrap().self_pending = true;
+        state.send_chat_tunnel(1, chat::NOTIFY_NEW_TEXT, &message);
+        assert!(tokio::time::timeout(Duration::from_millis(20), rx.recv())
+            .await
+            .is_err());
+
+        state.sessions.get_mut(&1).unwrap().self_pending = false;
+        state.send_chat_tunnel(1, chat::NOTIFY_NEW_TEXT, &message);
+        assert!(tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .is_some());
+
+        state.live_transports.remove(&1);
+        state.send_chat_tunnel(1, chat::NOTIFY_NEW_TEXT, &message);
+        assert!(tokio::time::timeout(Duration::from_millis(20), rx.recv())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn leave_scene_uses_explicit_instance_after_role_is_removed() {
+        let (_root, roles, data) = checkpoint_fixture();
+        let (mut state, _writer) = checkpoint_state(roles, data).await;
+        let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+        role.instance_id = 77;
+        let scene = role.scene;
+        let generation = role.scene_generation;
+        state.scenes.entry(scene).or_default().insert(1);
+        state.instance_waves.insert(77, 2);
+        state.instance_started_ms.insert(77, 1);
+        state.completed_instances.insert(77);
+        state.sessions.get_mut(&1).unwrap().role.take();
+
+        state.leave_scene(1, scene, generation, 77);
+        assert!(!state.instance_waves.contains_key(&77));
+        assert!(!state.instance_started_ms.contains_key(&77));
+        assert!(!state.completed_instances.contains(&77));
+        assert!(!state
+            .scenes
+            .get(&scene)
+            .is_some_and(|members| members.contains(&1)));
     }
 
     #[test]

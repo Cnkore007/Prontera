@@ -64,6 +64,31 @@ pub(crate) struct TerritoryInstance {
     pub settled: bool,
 }
 
+fn reusable_territory_instance<'a>(
+    instances: impl IntoIterator<Item = (i64, &'a TerritoryInstance)>,
+    zone_id: i32,
+    scene: i64,
+    capacity: i64,
+    now: i64,
+    in_room: impl Fn(i64) -> i64,
+) -> Option<i64> {
+    if capacity <= 0 {
+        return None;
+    }
+    instances
+        .into_iter()
+        .filter_map(|(instance_id, instance)| {
+            (instance.zone_id == zone_id
+                && instance.scene == scene
+                && !instance.settled
+                && instance.start_time <= now
+                && instance.end_time > now
+                && in_room(instance_id) < capacity)
+                .then_some(instance_id)
+        })
+        .min()
+}
+
 #[derive(Debug, Clone)]
 struct Zone {
     id: i32,
@@ -1415,17 +1440,50 @@ impl LoopState {
             .unwrap_or(200)
     }
 
-    fn territory_in_room(&self, zone_id: i32) -> i64 {
-        let scene = self.territory_queue_scene(zone_id);
+    fn territory_instance_in_room(&self, instance_id: i64) -> i64 {
         self.sessions
             .values()
             .filter(|session| {
                 session
                     .role
                     .as_ref()
-                    .is_some_and(|role| role.scene == scene && role.instance_id > 0)
+                    .is_some_and(|role| role.instance_id == instance_id)
             })
             .count() as i64
+    }
+
+    fn territory_available_instance(&self, zone_id: i32, scene: i64) -> Option<i64> {
+        reusable_territory_instance(
+            self.territory_instances
+                .iter()
+                .map(|(&instance_id, instance)| (instance_id, instance)),
+            zone_id,
+            scene,
+            self.territory_capacity(zone_id),
+            crate::now_secs() as i64,
+            |instance_id| self.territory_instance_in_room(instance_id),
+        )
+    }
+
+    fn territory_admission_ready(&self, zone_id: i32, scene: i64) -> bool {
+        let now = crate::now_secs() as i64;
+        let capacity = self.territory_capacity(zone_id);
+        let mut has_active_instance = false;
+        for (instance_id, instance) in &self.territory_instances {
+            if instance.zone_id != zone_id
+                || instance.scene != scene
+                || instance.settled
+                || instance.start_time > now
+                || instance.end_time <= now
+            {
+                continue;
+            }
+            has_active_instance = true;
+            if self.territory_instance_in_room(*instance_id) < capacity {
+                return true;
+            }
+        }
+        !has_active_instance
     }
 
     fn territory_objective(
@@ -1539,6 +1597,22 @@ impl LoopState {
             );
             return Ok(());
         };
+        if let Some(instance_id) = self.territory_available_instance(zone_id, scene) {
+            if let Some(instance) = self.territory_instances.get_mut(&instance_id) {
+                for guild_id in guild_ids {
+                    if !instance.guild_ids.contains(&guild_id) {
+                        instance.guild_ids.push(guild_id);
+                    }
+                }
+            }
+            self.send_game(
+                session_id,
+                msg_id::DUNGEON_ENTER,
+                &ro3_proto::romsg::EnterDungeonRsp { result: 0 },
+            );
+            self.cross_map_travel(session_id, scene, point, instance_id);
+            return Ok(());
+        }
         self.next_instance_id = self.next_instance_id.saturating_add(1);
         let instance_id = self.next_instance_id;
         let start_time = crate::now_secs() as i64;
@@ -1939,7 +2013,12 @@ impl LoopState {
                         crate::now_secs(),
                     ),
                 );
-                (progress.level, progress.exp, progress.job_level, progress.job_exp)
+                (
+                    progress.level,
+                    progress.exp,
+                    progress.job_level,
+                    progress.job_exp,
+                )
             } else {
                 (
                     payload.level,
@@ -1959,7 +2038,12 @@ impl LoopState {
             };
             if self
                 .roles
-                .save_territory_reward(reward.instance_id, role_id, next_payload.clone())
+                .save_territory_reward(
+                    reward.zone_id,
+                    reward.instance_id,
+                    role_id,
+                    next_payload.clone(),
+                )
                 .await
                 .is_err()
             {
@@ -2206,6 +2290,7 @@ impl LoopState {
             .territory_store
             .settle_with_rewards(
                 zone_id,
+                instance_id,
                 (winner > 0).then_some(winner),
                 rewards,
                 crate::now_secs() as i64,
@@ -2264,7 +2349,13 @@ impl LoopState {
             .await;
         if self
             .territory_store
-            .capture_with_rewards(zone_id, guild.id, rewards, crate::now_secs() as i64)
+            .capture_with_rewards(
+                zone_id,
+                instance_id,
+                guild.id,
+                rewards,
+                crate::now_secs() as i64,
+            )
             .await
             .is_err()
         {
@@ -2449,7 +2540,7 @@ impl LoopState {
             .find(|owner| owner.zone_id == zone_id)
             .map_or(0, |owner| owner.guild_id);
         let guild_ids = bids.into_iter().map(|bid| bid.guild_id).collect::<Vec<_>>();
-        if self.territory_in_room(zone_id) < self.territory_capacity(zone_id) {
+        if self.territory_admission_ready(zone_id, scene) {
             self.admit_territory(session_id, zone_id, scene, end_time, guild_ids, owner)
                 .await?;
             return Ok(());
@@ -2603,9 +2694,7 @@ impl LoopState {
                     &TerritoryWarQueueAreaStatusNotify::default(),
                 );
             }
-            if row.away_since == 0
-                && self.territory_in_room(row.zone_id) < self.territory_capacity(row.zone_id)
-            {
+            if row.away_since == 0 && self.territory_admission_ready(row.zone_id, row.scene_entry) {
                 if row.enter_at == 0 {
                     let enter_at = now + 3;
                     self.territory_store
@@ -2938,6 +3027,143 @@ impl LoopState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn instance(
+        zone_id: i32,
+        scene: i64,
+        start_time: i64,
+        end_time: i64,
+        settled: bool,
+    ) -> TerritoryInstance {
+        TerritoryInstance {
+            zone_id,
+            scene,
+            start_time,
+            end_time,
+            owner: 0,
+            guild_ids: Vec::new(),
+            npc_id: 0,
+            point_id: 0,
+            objective_uid: None,
+            phase: 1,
+            fields_spawned: false,
+            fields: Vec::new(),
+            scores: std::collections::HashMap::new(),
+            role_stats: std::collections::HashMap::new(),
+            last_capture_tick: 0,
+            settled,
+        }
+    }
+
+    #[test]
+    fn admission_reuses_only_active_instances_with_spare_capacity() {
+        let active = instance(3, 101, 10, 100, false);
+        let full = instance(3, 101, 10, 100, false);
+        let settled = instance(3, 101, 10, 100, true);
+        let expired = instance(3, 101, 10, 50, false);
+        let future = instance(3, 101, 60, 100, false);
+        let other_zone = instance(4, 101, 10, 100, false);
+        let other_scene = instance(3, 202, 10, 100, false);
+        let instances = [
+            (1, &active),
+            (2, &full),
+            (3, &settled),
+            (4, &expired),
+            (5, &future),
+            (6, &other_zone),
+            (7, &other_scene),
+        ];
+        let reusable = |zone_id, scene, capacity, now| {
+            reusable_territory_instance(
+                instances.iter().copied(),
+                zone_id,
+                scene,
+                capacity,
+                now,
+                |instance_id| i64::from(instance_id == 2),
+            )
+        };
+        assert_eq!(reusable(3, 101, 2, 55), Some(1));
+        assert_eq!(reusable(3, 101, 1, 55), Some(1));
+        assert_eq!(
+            reusable_territory_instance([(2, &full)], 3, 101, 1, 55, |_| 1,),
+            None
+        );
+        assert_eq!(reusable(3, 101, 2, 100), None);
+        assert_eq!(reusable(3, 101, 0, 55), None);
+    }
+
+    #[tokio::test]
+    async fn reward_outbox_keeps_unclaimed_instances_distinct_within_one_zone() {
+        let root = std::env::temp_dir().join(format!(
+            "ro3-world-territory-rewards-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = std::sync::Arc::new(
+            ro3_db::Db::open(ro3_db::DbConfig::new(root.join("world.db"))).unwrap(),
+        );
+        let roles = std::sync::Arc::new(ro3_db::RoleStore::new(db.clone(), 4));
+        let role = roles
+            .create(ro3_db::NewRole {
+                account: "territory-reward",
+                area: 1,
+                name: "Reward",
+                sex: 1,
+                career: 1000,
+                hair: 0,
+                spawn: ro3_db::Spawn::default(),
+            })
+            .await
+            .unwrap();
+        let payload = ro3_db::TerritoryRewardPayload {
+            delta_version: 1,
+            rewards: std::collections::HashMap::from([(100, 5)]),
+            granted_exp: 5,
+            granted_job_exp: 0,
+            level: role.level,
+            exp: role.exp + 5,
+            job_level: role.job_level,
+            job_exp: role.job_exp,
+            items: Vec::new(),
+            currency: Vec::new(),
+        };
+        let store = ro3_db::TerritoryStore::new(db);
+        store
+            .settle_with_rewards(3, 11, Some(1), vec![(role.id, payload.clone())], 1)
+            .await
+            .unwrap();
+        store
+            .settle_with_rewards(3, 12, Some(1), vec![(role.id, payload.clone())], 2)
+            .await
+            .unwrap();
+        let pending = store.pending_territory_rewards(role.id).await.unwrap();
+        assert_eq!(
+            pending
+                .iter()
+                .map(|row| (row.zone_id, row.instance_id))
+                .collect::<Vec<_>>(),
+            vec![(3, 11), (3, 12)]
+        );
+
+        roles
+            .save_territory_reward(3, 11, role.id, payload.clone())
+            .await
+            .unwrap();
+        let pending = store.pending_territory_rewards(role.id).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].instance_id, 12);
+        assert!(roles
+            .save_territory_reward(3, 11, role.id, payload)
+            .await
+            .is_err());
+        assert_eq!(
+            store.pending_territory_rewards(role.id).await.unwrap()[0].instance_id,
+            12
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn timeout_winner_uses_score_then_incumbent_and_later_rounds_keep_owner() {

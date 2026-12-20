@@ -440,12 +440,24 @@ impl SocialState {
         let Some(target) = target else {
             return Ok(fail(TID_NO_DOCUMENT));
         };
+        let had_link = self
+            .friends
+            .are_friends(role, target)
+            .await
+            .map_err(db_error)?
+            || self
+                .friends
+                .are_friends(target, role)
+                .await
+                .map_err(db_error)?;
         self.friends.unlink(role, target).await.map_err(db_error)?;
-        self.push_to_role(
-            target,
-            "onFriendRemove",
-            Value::Array(vec![Value::String(role.to_string().into())]),
-        );
+        if had_link {
+            self.push_to_role(
+                target,
+                "onFriendRemove",
+                Value::Array(vec![Value::String(role.to_string().into())]),
+            );
+        }
         Ok(ok(vec![(
             "Target",
             Value::String(target.to_string().into()),
@@ -1234,6 +1246,54 @@ mod spec_tests {
         assert_eq!(
             values,
             Value::Array(vec![Value::String(fixture.alice.to_string().into())])
+        );
+        assert_no_push(&mut rx);
+        let repeated = fixture
+            .state
+            .invoke(
+                &fixture.alice_conn,
+                "remove",
+                &params(
+                    fixture.alice,
+                    &[("Target", Value::Integer(fixture.bob.into()))],
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(map_get(&repeated, "Ret"), Some(&ret(true, "")));
+        assert_no_push(&mut rx);
+    }
+
+    #[tokio::test]
+    async fn remove_without_friend_link_does_not_notify_target() {
+        let fixture = fixture().await;
+        fixture
+            .state
+            .bind_role(1, "alice".into(), fixture.alice)
+            .await;
+        fixture.state.bind_role(2, "bob".into(), fixture.bob).await;
+        let (channel, mut rx) = encrypted_channel().await;
+        fixture.state.pushes.register("bob".into(), 2, channel);
+        let reply = fixture
+            .state
+            .invoke(
+                &fixture.alice_conn,
+                "remove",
+                &params(
+                    fixture.alice,
+                    &[("Target", Value::Integer(fixture.bob.into()))],
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(map_get(&reply, "Ret"), Some(&ret(true, "")));
+        assert_eq!(
+            link_count(&fixture.state, fixture.alice, fixture.bob).await,
+            0
+        );
+        assert_eq!(
+            link_count(&fixture.state, fixture.bob, fixture.alice).await,
+            0
         );
         assert_no_push(&mut rx);
     }

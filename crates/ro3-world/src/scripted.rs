@@ -1034,7 +1034,14 @@ impl SceneActors {
                 removed: Vec::new(),
                 added: actor.buffs.clone(),
             };
-            apply_actor_buff_change(&mut buffs, &init, actor.uid as i64, resolver, buff_serial, now);
+            apply_actor_buff_change(
+                &mut buffs,
+                &init,
+                actor.uid as i64,
+                resolver,
+                buff_serial,
+                now,
+            );
             self.bodies.insert(
                 actor.uid,
                 ActorBody {
@@ -1065,7 +1072,14 @@ impl SceneActors {
                         removed: Vec::new(),
                         added: old.clone(),
                     };
-                    apply_actor_buff_change(&mut buffs, &init, change.uid as i64, resolver, buff_serial, now);
+                    apply_actor_buff_change(
+                        &mut buffs,
+                        &init,
+                        change.uid as i64,
+                        resolver,
+                        buff_serial,
+                        now,
+                    );
                 }
                 ActorBody {
                     placement,
@@ -1073,8 +1087,14 @@ impl SceneActors {
                     born_time_ms: now,
                 }
             });
-            let delta =
-                apply_actor_buff_change(&mut body.buffs, change, change.uid as i64, resolver, buff_serial, now);
+            let delta = apply_actor_buff_change(
+                &mut body.buffs,
+                change,
+                change.uid as i64,
+                resolver,
+                buff_serial,
+                now,
+            );
             let buffs = self
                 .bodies
                 .get(&change.uid)
@@ -1126,7 +1146,14 @@ impl SceneActors {
             added: vec![config_id],
         };
         let body = next.bodies.get_mut(&uid)?;
-        let delta = apply_actor_buff_change(&mut body.buffs, &change, uid as i64, resolver, buff_serial, now);
+        let delta = apply_actor_buff_change(
+            &mut body.buffs,
+            &change,
+            uid as i64,
+            resolver,
+            buff_serial,
+            now,
+        );
         let actor = next.active[index].clone();
         let buffs = next.bodies[&uid].buffs.clone();
         *self = next;

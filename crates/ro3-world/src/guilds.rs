@@ -44,6 +44,18 @@ pub(crate) const ERR_NOT_RESPONDING: i32 = 467;
 pub(crate) const ERR_INVITATION_INVALID: i32 = 481;
 pub(crate) const ERR_RESPONDER_LIST_FULL: i32 = 10016;
 
+fn guild_invite_result(status: i32, official: i64, rights: &[(i64, Vec<i64>)]) -> i32 {
+    let permitted = official == 1
+        || rights
+            .iter()
+            .any(|(right, officials)| *right == 7 && officials.contains(&official));
+    if status == GuildStatus::Normal as i32 && permitted {
+        0
+    } else {
+        ERR_NO_PERMISSION
+    }
+}
+
 /// `GuildService.DefaultRights`: every configured position whose detail value is at least 2.
 pub(crate) fn default_guild_rights(data: &ro3_data::GameData) -> Vec<(i64, Vec<i64>)> {
     let mut rows = data
@@ -3351,34 +3363,38 @@ impl LoopState {
         else {
             return Ok(());
         };
-        let Some((guild, _)) = self
+        let mut response = GuildInviteResp {
+            result: ERROR_PARAMETER,
+            is_batch: req.is_batch,
+            ..Default::default()
+        };
+        let Some((guild, member)) = self
             .guild_store
             .for_role(role.row.id)
             .await
             .map_err(|error| error.to_string())?
         else {
-            self.send_game(
-                session_id,
-                msg_id::GUILD_INVITE,
-                &GuildInviteResp {
-                    result: ERROR_PARAMETER,
-                    is_batch: req.is_batch,
-                    ..Default::default()
-                },
-            );
+            self.send_game(session_id, msg_id::GUILD_INVITE, &response);
             return Ok(());
         };
+        let rights = self
+            .guild_store
+            .rights(guild.id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let result = guild_invite_result(guild.status, member.official, &rights);
+        if result != 0 {
+            response.result = result;
+            self.send_game(session_id, msg_id::GUILD_INVITE, &response);
+            return Ok(());
+        }
         let members = self
             .guild_store
             .members(guild.id)
             .await
             .map_err(|error| error.to_string())?;
         let snap = snapshot(&guild, &members);
-        let mut response = GuildInviteResp {
-            result: 0,
-            is_batch: req.is_batch,
-            ..Default::default()
-        };
+        response.result = 0;
         let mut seen = std::collections::HashSet::new();
         for target in req.tar_player_id {
             if !seen.insert(target) || target == role.row.id {
@@ -3622,17 +3638,49 @@ impl LoopState {
         }
         let actor_id = role.row.id;
         let mut kicked = Vec::new();
+        let mut disbanded = false;
+        let mut active_guild_id = guild.id;
         for target in req.tar_player_i_ds {
             if target == actor_id || kicked.contains(&target) {
                 continue;
             }
-            if let Ok(Some(_)) = self.guild_store.leave(target).await {
-                kicked.push(target);
-                self.log_guild(guild.id, 2, 3, vec![actor_id, target], Vec::new())
-                    .await;
-                if let Some(session) = self.role_owner.get(&target) {
-                    self.send_guild_sync(*session).await;
+            let Ok(Some(left)) = self.guild_store.kick(active_guild_id, target).await else {
+                continue;
+            };
+            active_guild_id = left.guild_id;
+            disbanded = left.disbanded;
+            kicked.push(target);
+            if let Some(session) = self.role_owner.get(&target).copied() {
+                self.clear_guild_state(session, &guild).await;
+            }
+            if let Some(leader) = left.new_leader {
+                if let Some(session) = self.role_owner.get(&leader).copied() {
+                    self.send_guild_sync(session).await;
                 }
+            }
+            self.guild_invites
+                .retain(|(invite_guild, invite_target), _| {
+                    *invite_guild != left.guild_id || *invite_target != target
+                });
+            if !left.disbanded {
+                self.log_guild(left.guild_id, 2, 3, vec![actor_id, target], Vec::new())
+                    .await;
+                if left.new_leader.is_some() {
+                    self.log_guild(left.guild_id, 2, 6, vec![actor_id, target], Vec::new())
+                        .await;
+                }
+            }
+        }
+        if !kicked.is_empty() && disbanded {
+            self.guild_invites
+                .retain(|(invite_guild, _), _| *invite_guild != active_guild_id);
+            self.helper_invites
+                .retain(|_, invite| invite.guild_id != active_guild_id);
+            if let Err(error) = self.delete_guild_campfire(active_guild_id).await {
+                tracing::warn!(guild = active_guild_id, %error, "guild campfire cleanup failed");
+            }
+            if let Err(error) = self.delete_guild_war_machines(active_guild_id).await {
+                tracing::warn!(guild = active_guild_id, %error, "guild war machine cleanup failed");
             }
         }
         self.send_game(
@@ -3647,7 +3695,9 @@ impl LoopState {
                 tar_player_i_ds: kicked,
             },
         );
-        self.broadcast_guild_full(guild.id).await;
+        if !disbanded && active_guild_id > 0 {
+            self.broadcast_guild_full(active_guild_id).await;
+        }
         Ok(())
     }
 }
@@ -3670,6 +3720,120 @@ mod tests {
             default_guild_rights(&data),
             vec![(23, vec![1, 2]), (24, vec![2])]
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn invitations_require_normal_status_and_leader_or_right_seven() {
+        let rights = vec![(7, vec![20])];
+        assert_eq!(
+            guild_invite_result(GuildStatus::Normal as i32, 1, &rights),
+            0
+        );
+        assert_eq!(
+            guild_invite_result(GuildStatus::Normal as i32, 20, &rights),
+            0
+        );
+        assert_eq!(
+            guild_invite_result(GuildStatus::Normal as i32, 30, &rights),
+            ERR_NO_PERMISSION
+        );
+        assert_eq!(
+            guild_invite_result(GuildStatus::PreCreate as i32, 1, &rights),
+            ERR_NO_PERMISSION
+        );
+        assert_eq!(
+            guild_invite_result(GuildStatus::Normal as i32, 20, &[(8, vec![20])]),
+            ERR_NO_PERMISSION
+        );
+    }
+
+    #[tokio::test]
+    async fn kick_rejects_cross_guild_targets_and_reports_leader_and_disband_cleanup() {
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir().join(format!(
+            "ro3-world-guild-kick-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Arc::new(ro3_db::Db::open(ro3_db::DbConfig::new(root.join("world.db"))).unwrap());
+        let roles = Arc::new(ro3_db::RoleStore::new(db.clone(), 4));
+        let spawn = ro3_db::Spawn::default();
+        let mut ids = Vec::new();
+        for index in 0..3 {
+            let account = format!("kick-{index}");
+            let name = format!("Kick{index}");
+            ids.push(
+                roles
+                    .create(ro3_db::NewRole {
+                        account: &account,
+                        area: 1,
+                        name: &name,
+                        sex: 1,
+                        career: 1000,
+                        hair: 0,
+                        spawn,
+                    })
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+        let leader = ids[0];
+        let member = ids[1];
+        let outsider = ids[2];
+        let store = ro3_db::GuildStore::new(db);
+        let guild_id = store
+            .create(
+                leader,
+                "KickGuild".into(),
+                1000,
+                1,
+                0,
+                String::new(),
+                Vec::new(),
+                1,
+            )
+            .await
+            .unwrap();
+        store
+            .add_member(guild_id, member, "Kick1".into(), 1000, 1, 0, 1)
+            .await
+            .unwrap();
+        let other_guild = store
+            .create(
+                outsider,
+                "OtherGuild".into(),
+                1000,
+                1,
+                0,
+                String::new(),
+                Vec::new(),
+                1,
+            )
+            .await
+            .unwrap();
+
+        assert!(store.kick(guild_id, outsider).await.is_err());
+        assert_eq!(
+            store.for_role(outsider).await.unwrap().unwrap().0.id,
+            other_guild
+        );
+
+        let leader_left = store.kick(guild_id, leader).await.unwrap().unwrap();
+        assert!(!leader_left.disbanded);
+        assert_eq!(leader_left.new_leader, Some(member));
+        assert_eq!(
+            store.get(guild_id).await.unwrap().unwrap().leader_id,
+            member
+        );
+
+        let final_left = store.kick(guild_id, member).await.unwrap().unwrap();
+        assert!(final_left.disbanded);
+        assert_eq!(final_left.new_leader, None);
+        assert!(store.get(guild_id).await.unwrap().is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 

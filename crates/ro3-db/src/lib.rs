@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use tokio::sync::{mpsc, oneshot};
 
 pub mod accounts;
@@ -67,7 +67,7 @@ pub use territory_season::{
 pub use war_machines::WarMachineStore;
 
 /// Schema version written to `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i32 = 51;
+pub const SCHEMA_VERSION: i32 = 52;
 
 /// Minimum auto-assigned player role ID.
 ///
@@ -1187,6 +1187,23 @@ fn migrate(conn: &mut Connection) -> Result<(), DbError> {
              WHERE id IN (SELECT DISTINCT guild_id FROM guild_permission);",
         )?;
     }
+    if version < 52 {
+        let low_role_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM role WHERE id < ?1 ORDER BY id LIMIT 1",
+                [ROLE_ID_SEQUENCE_FLOOR],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(role_id) = low_role_id {
+            return Err(DbError::SchemaMigration(format!(
+                "legacy role id {role_id} is below the required player-id floor \
+                 {ROLE_ID_SEQUENCE_FLOOR}; automatic relocation is unsafe because dependent \
+                 rows and opaque role blobs must be preserved. Migrate legacy role IDs \
+                 explicitly before upgrading"
+            )));
+        }
+    }
     if version < 51 {
         tx.execute(
             "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'role' AND seq < ?1",
@@ -1197,6 +1214,74 @@ fn migrate(conn: &mut Connection) -> Result<(), DbError> {
              SELECT 'role', ?1
              WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'role')",
             [ROLE_ID_SEQUENCE_FLOOR],
+        )?;
+    }
+    if version < 52 {
+        let reward_table_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'territory_reward')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !reward_table_exists {
+            tx.execute_batch(
+                "CREATE TABLE territory_reward(
+                    zone_id INTEGER NOT NULL,
+                    instance_id INTEGER NOT NULL,
+                    role_id INTEGER NOT NULL,
+                    payload BLOB NOT NULL,
+                    created INTEGER NOT NULL,
+                    claimed INTEGER NOT NULL DEFAULT 0 CHECK(claimed IN (0, 1)),
+                    PRIMARY KEY(zone_id, instance_id, role_id)
+                );",
+            )?;
+        } else {
+            let reward_columns: i32 = tx.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('territory_reward')
+                 WHERE name IN ('zone_id', 'claimed')",
+                [],
+                |row| row.get(0),
+            )?;
+            if reward_columns == 0 {
+                let invalid_legacy_ids: i32 = tx.query_row(
+                    "SELECT COUNT(*) FROM territory_reward
+                     WHERE instance_id <= 0 OR instance_id > ?1",
+                    [i32::MAX as i64],
+                    |row| row.get(0),
+                )?;
+                if invalid_legacy_ids != 0 {
+                    return Err(DbError::SchemaMigration(
+                        "territory reward outbox contains invalid legacy zone IDs".into(),
+                    ));
+                }
+                tx.execute_batch(
+                    "ALTER TABLE territory_reward RENAME TO territory_reward_v51;
+                     CREATE TABLE territory_reward(
+                         zone_id INTEGER NOT NULL,
+                         instance_id INTEGER NOT NULL,
+                         role_id INTEGER NOT NULL,
+                         payload BLOB NOT NULL,
+                         created INTEGER NOT NULL,
+                         claimed INTEGER NOT NULL DEFAULT 0 CHECK(claimed IN (0, 1)),
+                         PRIMARY KEY(zone_id, instance_id, role_id)
+                     );
+                     INSERT INTO territory_reward(
+                         zone_id, instance_id, role_id, payload, created, claimed
+                     )
+                     SELECT instance_id, -instance_id, role_id, payload, created, 0
+                     FROM territory_reward_v51;
+                     DROP TABLE territory_reward_v51;",
+                )?;
+            } else if reward_columns != 2 {
+                return Err(DbError::SchemaMigration(
+                    "territory reward outbox has a partial v52 schema".into(),
+                ));
+            }
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS territory_reward_role
+             ON territory_reward(role_id, zone_id, instance_id) WHERE claimed = 0;
+             CREATE UNIQUE INDEX IF NOT EXISTS territory_reward_instance_role
+             ON territory_reward(instance_id, role_id);",
         )?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
@@ -1315,6 +1400,8 @@ pub enum DbError {
     Io(#[from] std::io::Error),
     #[error("database schema version {0} is newer than this binary")]
     SchemaTooNew(i32),
+    #[error("schema migration failed: {0}")]
+    SchemaMigration(String),
     #[error("database writer is closed")]
     Closed,
     #[error("write rejected")]
@@ -1561,7 +1648,7 @@ mod tests {
                  INSERT INTO account(name, password_hash, salt, created_utc)
                  VALUES('v14-user', X'01', X'02', '2026-01-01T00:00:00Z');
                  INSERT INTO role(id, account, area, name, sex, career, hair, create_time, last_login_time, scene_entry, pos_x, pos_y, pos_z, face)
-                 VALUES(42, 'v14-user', 1, 'LegacyHero', 1, 1000, 1, 100, 100, 10111, 0.0, 0.0, 0.0, 0.0);
+                 VALUES(100000042, 'v14-user', 1, 'LegacyHero', 1, 1000, 1, 100, 100, 10111, 0.0, 0.0, 0.0, 0.0);
                  PRAGMA user_version = 14;",
             )
             .unwrap();
@@ -1582,7 +1669,7 @@ mod tests {
                     |row| row.get(0),
                 )?;
                 let (name, task_book): (String, Option<Vec<u8>>) = conn.query_row(
-                    "SELECT name, task_book FROM role WHERE id = 42",
+                    "SELECT name, task_book FROM role WHERE id = 100000042",
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
@@ -1726,6 +1813,116 @@ mod tests {
             .unwrap();
         assert_eq!(seq, ROLE_ID_SEQUENCE_FLOOR + 1);
         drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn low_role_id_upgrade_fails_closed_without_touching_dependents() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3db-low-role-id-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let path = dir.join("prontera.db");
+        drop(Db::open(DbConfig::new(&path)).unwrap());
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "INSERT INTO role(id, account, area, name, sex, career, create_time,
+                                  last_login_time, scene_entry, pos_x, pos_y, pos_z)
+                 VALUES(42, 'legacy', 1, 'LegacyLowId', 1, 1000, 1, 1, 10111, 0, 0, 0);
+                 INSERT INTO item(role_id, guid, entry, stack, pack, sort)
+                 VALUES(42, 1, 501, 2, 1, 1);
+                 INSERT INTO currency(role_id, entry, amount) VALUES(42, 7, 9);
+                 INSERT INTO guild(id, name, icon, leader_id, created, status)
+                 VALUES(7, 'LegacyLowIdGuild', X'01', 42, 1, 2);
+                 INSERT INTO guild_member(guild_id, role_id, name, career, level, power, joined, official, last_login)
+                 VALUES(7, 42, 'LegacyLowId', 1000, 1, 1, 1, 1, 1);
+                 INSERT INTO role_activity_epoch(role_id, daily_epoch, weekly_epoch)
+                 VALUES(42, 3, 4);
+                 INSERT INTO mvp_player(player_id, first_num, end_num, join_num, team_num, last_time)
+                 VALUES(42, 1, 2, 3, 4, 5);
+                 INSERT INTO party(team_id, revision, leader, created, target_id,
+                                   min_battle_point, description, area, play_book_id)
+                 VALUES(99, 1, 42, 1, 1, 0, '', '1', 0);
+                 INSERT INTO party_member(guid, team_id, team_index, joined, card)
+                 VALUES(42, 99, 0, 1, '{}');
+                 UPDATE sqlite_sequence SET seq = 42 WHERE name = 'role';
+                 PRAGMA user_version = 50;",
+            )
+            .unwrap();
+        }
+
+        let error = match Db::open(DbConfig::new(&path)) {
+            Ok(_) => panic!("expected low role IDs to fail migration closed"),
+            Err(error) => error,
+        };
+        match error {
+            DbError::SchemaMigration(message) => {
+                assert!(message.contains("legacy role id 42"));
+                assert!(message.contains(&ROLE_ID_SEQUENCE_FLOOR.to_string()));
+                assert!(message.contains("dependent"));
+            }
+            other => panic!("expected fail-closed role-id migration, got {other:?}"),
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            let version: i32 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 50);
+            let snapshot: (String, i32, i64, i64, i64, i64, i64) = conn
+                .query_row(
+                    "SELECT r.name,
+                             (SELECT stack FROM item WHERE role_id = 42 AND guid = 1),
+                             (SELECT amount FROM currency WHERE role_id = 42 AND entry = 7),
+                             (SELECT id FROM guild WHERE leader_id = 42),
+                             (SELECT daily_epoch FROM role_activity_epoch WHERE role_id = 42),
+                             (SELECT first_num FROM mvp_player WHERE player_id = 42),
+                             (SELECT team_id FROM party_member WHERE guid = 42)
+                     FROM role r WHERE r.id = 42",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(snapshot, ("LegacyLowId".into(), 2, 9, 7, 3, 1, 99));
+            let sequence: i64 = conn
+                .query_row(
+                    "SELECT seq FROM sqlite_sequence WHERE name = 'role'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(sequence, 42);
+            conn.execute_batch("PRAGMA user_version = 51;").unwrap();
+        }
+
+        // A database already stamped v51 by the buggy migration is fail-closed too.
+        assert!(matches!(
+            Db::open(DbConfig::new(&path)),
+            Err(DbError::SchemaMigration(_))
+        ));
+        let conn = Connection::open(&path).unwrap();
+        let version: i32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 51);
+        let role_count: i32 = conn
+            .query_row("SELECT COUNT(*) FROM role WHERE id = 42", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(role_count, 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

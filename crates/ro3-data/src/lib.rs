@@ -11,7 +11,9 @@
 //! content just stays empty.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -27,6 +29,112 @@ pub mod nav;
 pub mod progress;
 pub mod stats;
 pub mod tasks;
+
+/// Upper bound for JSON/TSV input files. Navigation grids have a separate, larger bound.
+pub const MAX_DATA_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Upper bound for a binary navigation grid (the format itself is validated after reading).
+pub const MAX_NAV_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Reads at most `limit` bytes from a regular, non-symlink file. Metadata checks reject special
+/// files before opening (notably FIFOs, which could otherwise block indefinitely), while the
+/// bounded read also handles files that grow after the metadata check.
+pub fn read_regular_file(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    if metadata.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds the {limit}-byte file limit", path.display()),
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        let flags = 0x0002_0000 | 0x0000_0800; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(target_os = "macos")]
+        let flags = 0x0000_0100 | 0x0000_0004; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let flags = 0;
+        options.custom_flags(flags);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open a link itself so the handle metadata can reject it.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let read_limit = limit.checked_add(1).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "file limit overflow")
+    })?;
+    let mut bytes = Vec::new();
+    file.take(read_limit).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds the {limit}-byte file limit", path.display()),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn require_data_dir(path: &Path) -> std::io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_dir() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a real directory", path.display()),
+        ))
+    }
+}
+
+/// Resolves a data-supplied relative path below `root`, refusing absolute paths, traversal and
+/// symlinked intermediate directories. Final files are checked again by `read_regular_file`.
+pub(crate) fn confined_file(root: &Path, relative: &Path) -> std::io::Result<PathBuf> {
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("unsafe data path: {}", relative.display()),
+        )
+    };
+    if relative.as_os_str().is_empty() || relative.is_absolute() {
+        return Err(invalid());
+    }
+    let components: Vec<Component<'_>> = relative.components().collect();
+    if components
+        .iter()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(invalid());
+    }
+    let mut current = root.to_path_buf();
+    for (index, component) in components.iter().enumerate() {
+        current.push(component.as_os_str());
+        if index + 1 < components.len() {
+            let metadata = fs::symlink_metadata(&current)?;
+            if !metadata.file_type().is_dir() {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(current)
+}
 
 /// A server-chosen spot on a map: position and facing in degrees.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -337,6 +445,9 @@ impl GameData {
         let mut tables = HashMap::new();
         for (sub, prefix) in [("config", ""), ("skills", "skills/")] {
             let dir = root.join(sub);
+            if require_data_dir(&dir).is_err() {
+                continue;
+            }
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
             };
@@ -348,7 +459,7 @@ impl GameData {
                 let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
                     continue;
                 };
-                let bytes = match std::fs::read(&path) {
+                let bytes = match read_regular_file(&path, MAX_DATA_FILE_BYTES) {
                     Ok(bytes) => bytes,
                     Err(error) => {
                         warn!(path = %path.display(), %error, "cannot read a game data table");
@@ -501,7 +612,13 @@ impl GameData {
             (relation & relation_bit != 0 || relation & 4 != 0)
                 && !(subtype == 2 && !is_self)
                 && !(subtype == 16 && is_self)
-                && (friendly || mask <= 0 || (race > 0 && mask & (1_i64 << (race - 1)) != 0))
+                && (friendly
+                    || mask <= 0
+                    || (race > 0
+                        && race
+                            .checked_sub(1)
+                            .and_then(|shift| 1_i64.checked_shl(shift as u32))
+                            .is_some_and(|bit| mask & bit != 0)))
         })
     }
 
@@ -961,11 +1078,14 @@ impl WorldData {
         self.kafra_destinations
             .get_or_init(|| {
                 let mut destinations = HashSet::new();
-                let Some(path) = find_case_insensitive(&self.scene_dir(), "MapLinkData.json") else {
+                let Some(path) = find_case_insensitive(&self.scene_dir(), Path::new("MapLinkData.json")) else {
                     warn!("scene editor MapLinkData.json is missing; every Kafra teleport is refused");
                     return destinations;
                 };
-                match std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) {
+                match read_regular_file(&path, MAX_DATA_FILE_BYTES)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                {
                     Some(document) => {
                         if let Some(capra) = document.get("Capra").and_then(Value::as_object) {
                             destinations.extend(capra.keys().filter_map(|key| key.parse::<i64>().ok()));
@@ -1035,15 +1155,16 @@ impl WorldData {
         if name.is_empty() {
             return Ok(map);
         }
-        let Some(path) = find_case_insensitive(&self.scene_dir(), &format!("{name}.json")) else {
+        let scene_file = format!("{name}.json");
+        let Some(path) = find_case_insensitive(&self.scene_dir(), Path::new(&scene_file)) else {
             warn!(
                 scene,
-                file = %self.scene_dir().join(format!("{name}.json")).display(),
+                file = %self.scene_dir().join(&scene_file).display(),
                 "scene editor file is missing; the map has no NPCs or spawns"
             );
             return Ok(map);
         };
-        let bytes = std::fs::read(&path)
+        let bytes = read_regular_file(&path, MAX_DATA_FILE_BYTES)
             .map_err(|error| format!("cannot read scene editor {}: {error}", path.display()))?;
         let document: Value = serde_json::from_slice(&bytes).map_err(|error| {
             format!("scene editor {} is not valid JSON: {error}", path.display())
@@ -1103,7 +1224,8 @@ impl WorldData {
         } else {
             nav_name.replace("data.bytes", "_dynamicmapdata.bytes")
         };
-        let Some(path) = find_case_insensitive(&self.data.root().join("nav"), &file) else {
+        let nav_dir = self.data.root().join("nav");
+        let Some(path) = find_case_insensitive(&nav_dir, Path::new(&file)) else {
             debug!(file = %file, "nav grid is missing; the map has no walkability data");
             return None;
         };
@@ -1317,16 +1439,19 @@ fn load_spawn_groups(document: &Value) -> Vec<SpawnGroup> {
     result
 }
 
-/// Finds `file_name` in `dir`, matching case-insensitively as the export's file names do.
-fn find_case_insensitive(dir: &Path, file_name: &str) -> Option<PathBuf> {
-    let exact = dir.join(file_name);
-    if exact.is_file() {
-        return Some(exact);
+/// Finds `file_name` directly in `dir`, matching case-insensitively as the export's file names do.
+/// Data-supplied names may not escape the directory.
+fn find_case_insensitive(dir: &Path, file_name: &Path) -> Option<PathBuf> {
+    require_data_dir(dir).ok()?;
+    let confined = confined_file(dir, file_name).ok()?;
+    let requested = confined.file_name()?.to_string_lossy();
+    if confined.is_file() {
+        return Some(confined);
     }
     let entries = std::fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name.to_string_lossy().eq_ignore_ascii_case(file_name) {
+        if name.to_string_lossy().eq_ignore_ascii_case(&requested) {
             return Some(entry.path());
         }
     }
@@ -1349,6 +1474,80 @@ mod tests {
         assert_eq!(numbers(&row["m_kState"], "Time"), vec![0.0, 0.3, 1.267]);
         assert!(numbers(&row, "m_kAtkPoints").is_empty());
         assert!(numbers(&row, "missing").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_reads_reject_links_special_files_and_oversize_inputs() {
+        let root = sample_root();
+        let outside = root.join("outside.json");
+        write(&outside, &json!({"1": {"_iID": 1}}));
+        let link = root.join("config/Linked.json");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(read_regular_file(&link, MAX_DATA_FILE_BYTES).is_err());
+
+        let socket_path = std::env::temp_dir().join(format!("ro3s-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&socket_path);
+        let socket = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        assert_eq!(
+            read_regular_file(&socket_path, MAX_DATA_FILE_BYTES)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        drop(socket);
+        std::fs::remove_file(socket_path).unwrap();
+
+        let huge = root.join("config/Huge.json");
+        std::fs::write(&huge, b"{}").unwrap();
+        let file = OpenOptions::new().write(true).open(&huge).unwrap();
+        file.set_len(MAX_DATA_FILE_BYTES + 1).unwrap();
+        drop(file);
+        assert!(read_regular_file(&huge, MAX_DATA_FILE_BYTES).is_err());
+
+        let data = GameData::load(&root);
+        assert!(!data.has_table("Linked"));
+        assert!(!data.has_table("Huge"));
+        assert!(read_regular_file(&outside, MAX_DATA_FILE_BYTES).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scene_and_nav_paths_stay_below_their_roots() {
+        let root = sample_root();
+        write(
+            &root.join("sceneeditor/outside.json"),
+            &json!({"m_kBornPoints": [{"isDefault": true, "position": {"x": 1, "y": 2, "z": 3}}]}),
+        );
+        write(
+            &root.join("config/MapConfig.json"),
+            &json!({"1": {"_iID": 1, "_kResSceneEditorName": "../sceneeditor/outside", "_iMapResourceID": 1}}),
+        );
+        write(
+            &root.join("config/MapResource.json"),
+            &json!({"1": {"_iID": 1, "_kNavDataName": "../../outside_dynamicmapdata.bytes"}}),
+        );
+        let data = Arc::new(GameData::load(&root));
+        let world = WorldData::new(data);
+        let map = world.map(1);
+        assert!(map.born.is_none());
+        assert!(map.nav.is_none());
+        assert!(world.map_is_valid(1));
+    }
+
+    #[test]
+    fn skill_race_masks_do_not_overflow_for_invalid_race_ordinals() {
+        let root = sample_root();
+        write(
+            &root.join("skills/skill_700001.json"),
+            &json!({"700001": {"m_kSelectInfo": [{"m_kSelectType": 1, "m_kSelectRaceType": 1}]}}),
+        );
+        let data = GameData::load(&root);
+        let row = json!({"_iScriptShow": 700001});
+        assert!(data.skill_relation_for_race(&row, false, false, 1));
+        assert!(!data.skill_relation_for_race(&row, false, false, 65));
+        assert!(!data.skill_relation_for_race(&row, false, false, i32::MAX));
+        assert!(!data.skill_relation_for_race(&row, false, false, i32::MIN));
     }
 
     fn sample_root() -> PathBuf {

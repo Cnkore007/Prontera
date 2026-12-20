@@ -120,16 +120,16 @@ async fn v15_upgrade_preserves_existing_rows_and_creates_empty_social_tables() {
              VALUES('legacy', X'01', X'02', '2026-01-01');
              INSERT INTO role(id, account, area, name, sex, career, create_time,
                               last_login_time, scene_entry, pos_x, pos_y, pos_z)
-             VALUES(7, 'legacy', 1, 'Legacy', 1, 1000, 1, 1, 10111, 1, 2, 3);
+             VALUES(100000007, 'legacy', 1, 'Legacy', 1, 1000, 1, 1, 10111, 1, 2, 3);
              INSERT INTO role(id, account, area, name, sex, career, create_time,
                               last_login_time, scene_entry, pos_x, pos_y, pos_z)
-             VALUES(8, 'legacy', 1, 'Legacy2', 1, 1000, 1, 1, 10111, 4, 5, 6);
+             VALUES(100000008, 'legacy', 1, 'Legacy2', 1, 1000, 1, 1, 10111, 4, 5, 6);
              INSERT INTO party(team_id, revision, leader, created, target_id,
                                min_battle_point, description, area, play_book_id)
-             VALUES(55, 3, 7, 10, 2, 100, 'legacy party', 1, 9);
+             VALUES(55, 3, 100000007, 10, 2, 100, 'legacy party', 1, 9);
              INSERT INTO party_member(guid, team_id, team_index, joined, card)
-             VALUES(7, 55, 0, 10, 'card-7'), (8, 55, 1, 11, 'card-8');
-             UPDATE role SET task_book = X'010203' WHERE id = 7;
+             VALUES(100000007, 55, 0, 10, 'card-7'), (100000008, 55, 1, 11, 'card-8');
+             UPDATE role SET task_book = X'010203' WHERE id = 100000007;
              PRAGMA user_version = 15;",
         )
         .unwrap();
@@ -145,10 +145,11 @@ async fn v15_upgrade_preserves_existing_rows_and_creates_empty_social_tables() {
                     .collect::<Result<_, _>>()?;
                 rows
             };
-            let task_book: Vec<u8> =
-                conn.query_row("SELECT task_book FROM role WHERE id = 7", [], |row| {
-                    row.get(0)
-                })?;
+            let task_book: Vec<u8> = conn.query_row(
+                "SELECT task_book FROM role WHERE id = 100000007",
+                [],
+                |row| row.get(0),
+            )?;
             let party: (i64, i64, i64) = conn.query_row(
                 "SELECT revision, leader, created FROM party WHERE team_id = 55",
                 [],
@@ -176,13 +177,16 @@ async fn v15_upgrade_preserves_existing_rows_and_creates_empty_social_tables() {
     assert_eq!(snapshot.0, crate::SCHEMA_VERSION);
     assert_eq!(
         snapshot.1,
-        vec![(7, "Legacy".into()), (8, "Legacy2".into())]
+        vec![(100000007, "Legacy".into()), (100000008, "Legacy2".into())]
     );
     assert_eq!(snapshot.2, vec![1, 2, 3]);
-    assert_eq!(snapshot.3, (3, 7, 10));
+    assert_eq!(snapshot.3, (3, 100000007, 10));
     assert_eq!(
         snapshot.4,
-        vec![(7, 0, "card-7".into()), (8, 1, "card-8".into())]
+        vec![
+            (100000007, 0, "card-7".into()),
+            (100000008, 1, "card-8".into())
+        ]
     );
     assert_eq!(snapshot.5, (0, 0, 0));
     drop(db);
@@ -543,7 +547,7 @@ async fn v20_upgrade_creates_private_chat_without_touching_existing_rows() {
              VALUES('legacy', X'01', X'02', '2026-01-01');
              INSERT INTO role(id, account, area, name, sex, career, create_time,
                               last_login_time, scene_entry, pos_x, pos_y, pos_z)
-             VALUES(7, 'legacy', 1, 'Legacy', 1, 1000, 1, 1, 10111, 1, 2, 3);
+             VALUES(100000007, 'legacy', 1, 'Legacy', 1, 1000, 1, 1, 10111, 1, 2, 3);
              DROP TABLE private_chat;
              PRAGMA user_version = 20;",
         )?;
@@ -558,7 +562,9 @@ async fn v20_upgrade_creates_private_chat_without_touching_existing_rows() {
         .read(|conn| {
             let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
             let role: String =
-                conn.query_row("SELECT name FROM role WHERE id = 7", [], |row| row.get(0))?;
+                conn.query_row("SELECT name FROM role WHERE id = 100000007", [], |row| {
+                    row.get(0)
+                })?;
             let columns: i32 = conn.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('private_chat')",
                 [],

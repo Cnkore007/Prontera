@@ -1267,9 +1267,14 @@ impl LoopState {
             return;
         }
         let data = self.world_data.data();
-        let skill = data
-            .row("SkillConfig", projectile.skill_id)
-            .map(|row| crate::HitSkill::from_row(row, projectile.element, 0, &std::collections::HashMap::new()));
+        let skill = data.row("SkillConfig", projectile.skill_id).map(|row| {
+            crate::HitSkill::from_row(
+                row,
+                projectile.element,
+                0,
+                &std::collections::HashMap::new(),
+            )
+        });
         let magic = skill.is_some_and(|skill| skill.magic);
         let mut applied = Vec::new();
         for hit in hits {

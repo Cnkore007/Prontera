@@ -6,6 +6,7 @@
 //! Exit code 0 means every step answered as expected.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -88,6 +89,9 @@ const ERROR_PARAMETER: i32 = 82;
 struct Args {
     #[arg(long, default_value = "http://127.0.0.1:5380")]
     http: String,
+    /// Explicitly allow credentials over plaintext HTTP to a non-loopback host.
+    #[arg(long)]
+    allow_insecure_http: bool,
     #[arg(long, default_value = "127.0.0.1:20000")]
     micro: String,
     #[arg(long, default_value = "127.0.0.1:33100")]
@@ -535,15 +539,17 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let args = Args::parse();
+    let mut args = Args::parse();
     let timeout = Duration::from_secs(args.timeout_seconds);
-
+    // Validate and pin the resolved address before any credential-bearing request. Peer logins
+    // reuse args.http, so they inherit the same loopback check and cannot be DNS-rebound later.
+    args.http = validate_http_base(&args.http, args.allow_insecure_http).await?;
     let base = args.http.trim_end_matches('/');
-    let token = sdk_login(base, &args.identity, &args.credential).await?;
+    let token = sdk_login(base, &args.identity, &args.credential, timeout).await?;
     info!("login ok");
-    let pem = http_get(base, "/prontera/gate-key.pem").await?;
+    let pem = http_get(base, "/prontera/gate-key.pem", timeout).await?;
     let public_key = RsaPublicKey::from_pkcs1_pem(&pem).context("gate public key")?;
-    let serverlist = http_get(base, "/serverlist/v2/168/serverlist.json").await?;
+    let serverlist = http_get(base, "/serverlist/v2/168/serverlist.json", timeout).await?;
     if !serverlist.starts_with("RO3_RECOVERY_JSON:") {
         bail!("server list is missing its recovery prefix");
     }
@@ -3056,7 +3062,17 @@ async fn run_chat(
     Ok(())
 }
 
-async fn sdk_login(base: &str, identity: &str, credential: &str) -> Result<String> {
+const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_QUEUED_MICRO_PUSHES: usize = 256;
+const MAX_WIRE_BUFFER_BYTES: usize = 1024 * 1024 + 16 * 1024;
+
+async fn sdk_login(
+    base: &str,
+    identity: &str,
+    credential: &str,
+    timeout: Duration,
+) -> Result<String> {
     let body = format!(
         "identity={}&credential={}",
         urlencode(identity),
@@ -3068,7 +3084,7 @@ async fn sdk_login(base: &str, identity: &str, credential: &str) -> Result<Strin
         body.len(),
         body
     );
-    let response = http_roundtrip(base, &request).await?;
+    let response = http_roundtrip(base, request.as_bytes(), timeout).await?;
     let json: serde_json::Value =
         serde_json::from_str(&response).context("login response is not JSON")?;
     if json.get("code").and_then(|code| code.as_i64()) != Some(0) {
@@ -3080,12 +3096,12 @@ async fn sdk_login(base: &str, identity: &str, credential: &str) -> Result<Strin
         .ok_or_else(|| anyhow!("login response has no token"))
 }
 
-async fn http_get(base: &str, path: &str) -> Result<String> {
+async fn http_get(base: &str, path: &str, timeout: Duration) -> Result<String> {
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
         host_of(base)
     );
-    http_roundtrip(base, &request).await
+    http_roundtrip(base, request.as_bytes(), timeout).await
 }
 
 async fn http_post_json(
@@ -3093,79 +3109,205 @@ async fn http_post_json(
     path: &str,
     operator_token: &str,
     body: &serde_json::Value,
+    timeout: Duration,
 ) -> Result<String> {
+    ensure!(
+        !operator_token.contains(['\r', '\n']),
+        "operator token contains an HTTP header delimiter"
+    );
     let body = serde_json::to_vec(body)?;
-    let request = format!(
+    let mut request = format!(
         "POST {path} HTTP/1.1\r\nHost: {}\r\nx-prontera-operator: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         host_of(base),
         operator_token,
         body.len()
-    );
-    let mut stream = TcpStream::connect(
-        base.strip_prefix("http://")
-            .ok_or_else(|| anyhow!("only http:// URLs are supported"))?
-            .trim_end_matches('/'),
     )
-    .await?;
-    stream.write_all(request.as_bytes()).await?;
-    stream.write_all(&body).await?;
-    stream.flush().await?;
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).await?;
-    let text = String::from_utf8(response).context("non-UTF-8 HTTP response")?;
-    let (headers, body) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| anyhow!("malformed HTTP response"))?;
+    .into_bytes();
+    request.extend_from_slice(&body);
+    http_roundtrip(base, &request, timeout).await
+}
+
+async fn http_roundtrip(base: &str, request: &[u8], timeout: Duration) -> Result<String> {
+    let (address, _, _) = parse_http_base(base)?;
+    let operation = async {
+        let mut stream = TcpStream::connect(&address)
+            .await
+            .with_context(|| format!("connecting to {address}"))?;
+        stream.write_all(request).await?;
+        stream.flush().await?;
+        let mut response = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            let read = stream.read(&mut chunk).await?;
+            if read == 0 {
+                break;
+            }
+            if response.len().saturating_add(read) > MAX_HTTP_RESPONSE_BYTES {
+                bail!("HTTP response exceeds the {MAX_HTTP_RESPONSE_BYTES}-byte limit");
+            }
+            response.extend_from_slice(&chunk[..read]);
+        }
+        parse_http_response(&response)
+    };
+    tokio::time::timeout(timeout, operation)
+        .await
+        .context("HTTP request timed out")?
+}
+
+fn parse_http_response(response: &[u8]) -> Result<String> {
+    let header_end =
+        find_bytes(response, b"\r\n\r\n").ok_or_else(|| anyhow!("malformed HTTP response"))?;
+    if header_end > MAX_HTTP_HEADER_BYTES {
+        bail!("HTTP response headers exceed the {MAX_HTTP_HEADER_BYTES}-byte limit");
+    }
+    let headers =
+        std::str::from_utf8(&response[..header_end]).context("non-UTF-8 HTTP response headers")?;
     if !headers.starts_with("HTTP/1.1 200") && !headers.starts_with("HTTP/1.0 200") {
         bail!("HTTP error: {}", headers.lines().next().unwrap_or(""));
     }
-    Ok(body.to_string())
-}
-
-async fn http_roundtrip(base: &str, request: &str) -> Result<String> {
-    let address = base
-        .strip_prefix("http://")
-        .ok_or_else(|| anyhow!("only http:// URLs are supported"))?
-        .trim_end_matches('/');
-    let mut stream = TcpStream::connect(address)
-        .await
-        .with_context(|| format!("connecting to {address}"))?;
-    stream.write_all(request.as_bytes()).await?;
-    stream.flush().await?;
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).await?;
-    let text = String::from_utf8(response).context("non-UTF-8 HTTP response")?;
-    let (headers, body) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| anyhow!("malformed HTTP response"))?;
-    if !headers.starts_with("HTTP/1.1 200") && !headers.starts_with("HTTP/1.0 200") {
-        bail!("HTTP error: {}", headers.lines().next().unwrap_or(""));
+    let body = &response[header_end + 4..];
+    for line in headers.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                let length = value
+                    .trim()
+                    .parse::<usize>()
+                    .context("invalid Content-Length")?;
+                if length > MAX_HTTP_RESPONSE_BYTES {
+                    bail!("HTTP response exceeds the {MAX_HTTP_RESPONSE_BYTES}-byte limit");
+                }
+            }
+        }
     }
     if headers
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked")
     {
-        return decode_chunked(body);
+        let decoded = decode_chunked(body, MAX_HTTP_RESPONSE_BYTES)?;
+        String::from_utf8(decoded).context("non-UTF-8 HTTP response body")
+    } else {
+        String::from_utf8(body.to_vec()).context("non-UTF-8 HTTP response body")
     }
-    Ok(body.to_string())
 }
 
-fn decode_chunked(mut body: &str) -> Result<String> {
-    let mut out = String::new();
+fn decode_chunked(mut body: &[u8], limit: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
     loop {
-        let (line, rest) = body
-            .split_once("\r\n")
-            .ok_or_else(|| anyhow!("bad chunk header"))?;
-        let size = usize::from_str_radix(line.trim(), 16).context("chunk size")?;
+        let line_end = find_bytes(body, b"\r\n").ok_or_else(|| anyhow!("bad chunk header"))?;
+        let line = &body[..line_end];
+        let size_text = line.split(|byte| *byte == b';').next().unwrap_or_default();
+        let size_text = std::str::from_utf8(size_text).context("chunk size")?.trim();
+        if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            bail!("bad chunk size");
+        }
+        let size = usize::from_str_radix(size_text, 16).context("chunk size")?;
+        body = &body[line_end + 2..];
         if size == 0 {
             return Ok(out);
         }
-        if rest.len() < size + 2 {
+        if size > limit.saturating_sub(out.len()) {
+            bail!("chunked HTTP response exceeds its limit");
+        }
+        let framed_size = size
+            .checked_add(2)
+            .ok_or_else(|| anyhow!("chunk overflow"))?;
+        if body.len() < framed_size {
             bail!("truncated chunk");
         }
-        out.push_str(&rest[..size]);
-        body = &rest[size + 2..];
+        if &body[size..framed_size] != b"\r\n" {
+            bail!("chunk is missing its trailing CRLF");
+        }
+        out.extend_from_slice(&body[..size]);
+        body = &body[framed_size..];
     }
+}
+
+fn find_bytes(bytes: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let offset = bytes
+        .windows(needle.len())
+        .position(|window| window == needle)?;
+    Some(offset)
+}
+
+/// Parses and resolves an HTTP base once. The returned canonical address pins the connection to
+/// the checked IP, including for subsequent peer-client logins.
+async fn validate_http_base(base: &str, allow_insecure: bool) -> Result<String> {
+    let (authority, host, port) = parse_http_base(base)?;
+    let mut resolved = tokio::net::lookup_host(&authority)
+        .await
+        .with_context(|| format!("resolving {host}:{port}"))?;
+    let first = resolved
+        .next()
+        .ok_or_else(|| anyhow!("HTTP host resolved to no addresses"))?;
+    for address in std::iter::once(first).chain(resolved) {
+        if !allow_insecure && !address.ip().is_loopback() {
+            bail!(
+                "refusing to send credentials over plaintext HTTP to non-loopback host {host}; \
+                 use HTTPS termination or pass --allow-insecure-http explicitly"
+            );
+        }
+    }
+    Ok(format!("http://{}", format_authority(first)))
+}
+
+fn format_authority(address: std::net::SocketAddr) -> String {
+    address.to_string()
+}
+
+fn parse_http_base(base: &str) -> Result<(String, String, u16)> {
+    let authority = base
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow!("only http:// URLs are supported by this smoke client"))?
+        .trim_end_matches('/');
+    if authority.is_empty()
+        || authority.contains(['/', '?', '#', '@'])
+        || authority.chars().any(char::is_whitespace)
+        || authority.chars().any(|character| character.is_control())
+    {
+        bail!("invalid HTTP base URL {base:?}");
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, rest) = rest
+            .split_once(']')
+            .ok_or_else(|| anyhow!("invalid bracketed IPv6 HTTP host"))?;
+        if !rest.is_empty() {
+            let port = parse_http_port(
+                rest.strip_prefix(':')
+                    .ok_or_else(|| anyhow!("invalid HTTP port"))?,
+            )?;
+            (host.to_string(), port)
+        } else {
+            (host.to_string(), 80)
+        }
+    } else if authority.matches(':').count() == 1 {
+        let (host, port) = authority.rsplit_once(':').unwrap();
+        (host.to_string(), parse_http_port(port)?)
+    } else {
+        (authority.to_string(), 80)
+    };
+    if host.is_empty()
+        || (!host.contains(':')
+            && !host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_')))
+    {
+        bail!("invalid HTTP host {host:?}");
+    }
+    let lookup_authority = match host.parse::<IpAddr>() {
+        Ok(IpAddr::V6(_)) => format!("[{host}]:{port}"),
+        _ => format!("{host}:{port}"),
+    };
+    Ok((lookup_authority, host, port))
+}
+
+fn parse_http_port(port: &str) -> Result<u16> {
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        bail!("invalid HTTP port {port:?}");
+    }
+    port.parse().context("invalid HTTP port")
 }
 
 fn host_of(base: &str) -> String {
@@ -3216,6 +3358,17 @@ impl Wire {
         })
     }
 
+    fn queue_micro_push(&mut self, push: MicroPush) {
+        if self.micro_pushes.len() >= MAX_QUEUED_MICRO_PUSHES {
+            let dropped = self.micro_pushes.pop_front();
+            warn!(
+                dropped_method = dropped.as_ref().map(|push| push.method.as_str()),
+                "Micro push queue is full; dropped oldest push"
+            );
+        }
+        self.micro_pushes.push_back(push);
+    }
+
     async fn send(&mut self, index: u16, body: &[u8]) -> Result<()> {
         let frame = ro3_net::encode_frame(index, body);
         if let Some(converter) = self.converter.as_mut() {
@@ -3242,8 +3395,14 @@ impl Wire {
             }
             if let Some(converter) = self.converter.as_mut() {
                 let plain = converter.open(&chunk[..read]).context("open")?;
+                if self.plain.len().saturating_add(plain.len()) > MAX_WIRE_BUFFER_BYTES {
+                    bail!("wire buffer exceeds its limit");
+                }
                 self.plain.extend_from_slice(&plain);
             } else {
+                if self.plain.len().saturating_add(read) > MAX_WIRE_BUFFER_BYTES {
+                    bail!("wire buffer exceeds its limit");
+                }
                 self.plain.extend_from_slice(&chunk[..read]);
             }
         }
@@ -3434,24 +3593,29 @@ async fn call_micro(
         .encode_to_vec(),
     )
     .await?;
-    loop {
-        let (index, body) = wire.recv().await?;
-        if index == MICRO_PUSH {
-            wire.micro_pushes.push_back(decode_micro_push(&body)?);
-            continue;
+    let timeout = wire.timeout;
+    tokio::time::timeout(timeout, async {
+        loop {
+            let (index, body) = wire.recv().await?;
+            if index == MICRO_PUSH {
+                wire.queue_micro_push(decode_micro_push(&body)?);
+                continue;
+            }
+            if index != MICRO_RESPONSE {
+                warn!(index, "micro frame ignored");
+                continue;
+            }
+            let response = MsResponse::decode(body.as_slice())?;
+            if response.rid.unwrap_or(0) != rid {
+                continue;
+            }
+            let value = ro3_micro::msgpack::decode(&response.params)
+                .ok_or_else(|| anyhow!("micro response is not MessagePack"))?;
+            return Ok(value);
         }
-        if index != MICRO_RESPONSE {
-            warn!(index, "micro frame ignored");
-            continue;
-        }
-        let response = MsResponse::decode(body.as_slice())?;
-        if response.rid.unwrap_or(0) != rid {
-            continue;
-        }
-        let value = ro3_micro::msgpack::decode(&response.params)
-            .ok_or_else(|| anyhow!("micro response is not MessagePack"))?;
-        return Ok(value);
-    }
+    })
+    .await
+    .context("Micro RPC timed out")?
 }
 
 fn decode_micro_push(body: &[u8]) -> Result<MicroPush> {
@@ -3475,13 +3639,18 @@ async fn next_micro_push(wire: &mut Wire) -> Result<MicroPush> {
     if let Some(push) = wire.micro_pushes.pop_front() {
         return Ok(push);
     }
-    loop {
-        let (index, body) = wire.recv().await?;
-        if index == MICRO_PUSH {
-            return decode_micro_push(&body);
+    let timeout = wire.timeout;
+    tokio::time::timeout(timeout, async {
+        loop {
+            let (index, body) = wire.recv().await?;
+            if index == MICRO_PUSH {
+                return decode_micro_push(&body);
+            }
+            warn!(index, "micro frame ignored while awaiting push");
         }
-        warn!(index, "micro frame ignored while awaiting push");
-    }
+    })
+    .await
+    .context("Micro push wait timed out")?
 }
 
 async fn issue_system_mail(
@@ -3490,6 +3659,7 @@ async fn issue_system_mail(
     role_id: i64,
     title: &str,
     content: &str,
+    timeout: Duration,
 ) -> Result<String> {
     let response = http_post_json(
         base,
@@ -3500,6 +3670,7 @@ async fn issue_system_mail(
             "title": title,
             "content": content,
         }),
+        timeout,
     )
     .await?;
     let value: serde_json::Value =
@@ -3588,6 +3759,7 @@ async fn mail_e2e(args: &Args, wire: &mut Wire, role_id: i64) -> Result<()> {
             role_id,
             "系统通知",
             "欢迎来到 RO3 Rust 服务端。",
+            Duration::from_secs(args.timeout_seconds),
         )
         .await?;
         expect_mail_push(wire).await?;
@@ -3696,6 +3868,7 @@ async fn mail_e2e(args: &Args, wire: &mut Wire, role_id: i64) -> Result<()> {
             role_id,
             "离线通知",
             "这封邮件将在服务端重启后保留。",
+            Duration::from_secs(args.timeout_seconds),
         )
         .await?;
         expect_mail_push(wire).await?;
@@ -4431,6 +4604,7 @@ async fn guild_home_e2e(
         &args.http,
         &args.party_peer_identity,
         &args.party_peer_credential,
+        timeout,
     )
     .await?;
     let mut peer_micro = Wire::connect(&args.micro, timeout).await?;
@@ -4687,6 +4861,7 @@ async fn guild_e2e(
         &args.http,
         &args.party_peer_identity,
         &args.party_peer_credential,
+        timeout,
     )
     .await?;
     let mut peer_micro = Wire::connect(&args.micro, timeout).await?;
@@ -5018,6 +5193,7 @@ async fn party_dungeon_e2e(
         &args.http,
         &args.party_peer_identity,
         &args.party_peer_credential,
+        timeout,
     )
     .await?;
     let mut peer_micro = Wire::connect(&args.micro, timeout).await?;
@@ -5318,6 +5494,7 @@ async fn party_e2e(
         &args.http,
         &args.party_peer_identity,
         &args.party_peer_credential,
+        timeout,
     )
     .await?;
     let mut peer_micro = Wire::connect(&args.micro, timeout).await?;
@@ -10423,6 +10600,70 @@ fn random_bytes(len: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn plaintext_credentials_require_loopback_or_explicit_opt_in() {
+        assert!(validate_http_base("http://203.0.113.7:5380", false)
+            .await
+            .is_err());
+        let canonical = validate_http_base("http://203.0.113.7:5380", true)
+            .await
+            .unwrap();
+        assert_eq!(canonical, "http://203.0.113.7:5380");
+        let loopback = validate_http_base("http://localhost:5380", false)
+            .await
+            .unwrap();
+        let (_, host, _) = parse_http_base(&loopback).unwrap();
+        assert!(host.parse::<IpAddr>().unwrap().is_loopback());
+        assert!(parse_http_base("http://localhost:5380/secret").is_err());
+        assert!(parse_http_base("https://localhost:5380").is_err());
+    }
+
+    #[test]
+    fn chunk_decoding_is_byte_safe_overflow_safe_and_bounded() {
+        // Deliberately split inside UTF-8 sequences: decoding must operate on bytes.
+        let wire = b"1\r\n\xe7\r\n2\r\n\x95\x8c\r\n4\r\n\xf0\x9f\x98\x80\r\n0\r\n\r\n";
+        assert_eq!(
+            String::from_utf8(decode_chunked(wire, 64).unwrap()).unwrap(),
+            "界😀"
+        );
+        assert!(decode_chunked(b"ffffffffffffffff\r\n", 64).is_err());
+        assert!(decode_chunked(b"5\r\nabcde\r\n0\r\n\r\n", 4).is_err());
+        assert!(decode_chunked(b"3\r\nabcXX0\r\n\r\n", 64).is_err());
+    }
+
+    #[test]
+    fn response_parser_caps_headers_and_total_size() {
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nX-Test: {}\r\n\r\nok",
+            "a".repeat(MAX_HTTP_HEADER_BYTES + 1)
+        )
+        .into_bytes();
+        assert!(parse_http_response(&response).is_err());
+        response.clear();
+        response.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n\r\n");
+        assert!(parse_http_response(&response).is_err());
+    }
+
+    #[tokio::test]
+    async fn queued_micro_pushes_have_a_hard_bound() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let mut wire = Wire::connect(&address.to_string(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        let (_server, _) = accept.await.unwrap();
+        for index in 0..(MAX_QUEUED_MICRO_PUSHES + 10) {
+            wire.queue_micro_push(MicroPush {
+                service: format!("service-{index}"),
+                method: "push".into(),
+                params: Value::Nil,
+            });
+        }
+        assert_eq!(wire.micro_pushes.len(), MAX_QUEUED_MICRO_PUSHES);
+        assert_eq!(wire.micro_pushes.front().unwrap().service, "service-10");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn wait_after_item_use_honors_flag_without_strengthening() {

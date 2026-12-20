@@ -474,7 +474,14 @@ fn audit_tasks(data: &GameData, world: &WorldData, report: &mut ContentAudit) {
             supported = false;
         }
         for target in targets {
-            let kind = crate::int_value(&target[0]).unwrap_or(0);
+            let Some(kind_value) = target.first() else {
+                report
+                    .warnings
+                    .push(format!("task {id} has an empty progress target"));
+                supported = false;
+                continue;
+            };
+            let kind = crate::int_value(kind_value).unwrap_or(0);
             match kind {
                 104001 => {
                     if target.len() != 4 {
@@ -728,39 +735,59 @@ fn audit_tasks(data: &GameData, world: &WorldData, report: &mut ContentAudit) {
         }
     }
 
-    fn visit(
-        id: i64,
-        tasks: &std::collections::HashMap<i64, &Value>,
-        visiting: &mut std::collections::HashSet<i64>,
-        visited: &mut std::collections::HashSet<i64>,
-        report: &mut ContentAudit,
-    ) {
-        if visited.contains(&id) {
+    const MAX_PREREQUISITE_STEPS: usize = 1_000_000;
+    let mut visited = std::collections::HashSet::new();
+    let mut steps_remaining = MAX_PREREQUISITE_STEPS;
+    for id in tasks.keys() {
+        visit(*id, &tasks, &mut visited, &mut steps_remaining, report);
+    }
+}
+
+/// Iterative depth-first traversal: malformed prerequisite chains cannot overflow the stack,
+/// `active` detects back edges, and one shared work budget bounds pathological graphs.
+fn visit(
+    root: i64,
+    tasks: &std::collections::HashMap<i64, &Value>,
+    visited: &mut std::collections::HashSet<i64>,
+    steps_remaining: &mut usize,
+    report: &mut ContentAudit,
+) {
+    let mut active = std::collections::HashSet::new();
+    let mut stack = vec![(root, false)];
+    while let Some((id, expanded)) = stack.pop() {
+        if *steps_remaining == 0 {
+            report
+                .errors
+                .push("task prerequisite traversal exceeded its work limit".into());
             return;
         }
-        if !visiting.insert(id) {
+        *steps_remaining -= 1;
+        if expanded {
+            active.remove(&id);
+            visited.insert(id);
+            continue;
+        }
+        if visited.contains(&id) {
+            continue;
+        }
+        if !active.insert(id) {
             report
                 .errors
                 .push(format!("task prerequisite cycle includes {id}"));
-            return;
+            continue;
         }
-        if let Some(row) = tasks.get(&id) {
-            for pre in task_longs(row, "_kPreTask") {
-                visit(pre, tasks, visiting, visited, report);
+        let Some(row) = tasks.get(&id) else {
+            active.remove(&id);
+            visited.insert(id);
+            continue;
+        };
+        stack.push((id, true));
+        let prerequisites = task_longs(row, "_kPreTask");
+        for prerequisite in prerequisites.into_iter().rev() {
+            if !visited.contains(&prerequisite) {
+                stack.push((prerequisite, false));
             }
         }
-        visiting.remove(&id);
-        visited.insert(id);
-    }
-    let mut visited = std::collections::HashSet::new();
-    for id in tasks.keys() {
-        visit(
-            *id,
-            &tasks,
-            &mut std::collections::HashSet::new(),
-            &mut visited,
-            report,
-        );
     }
 }
 
@@ -841,7 +868,8 @@ mod tests {
                     "9":{"_iTaskID":9,"_kPreTask":[10]},
                     "10":{"_iTaskID":10,"_kPreTask":[9]},
                     "11":{"_iTaskID":11,"_kProgressTarget":[[1,9,10,11]]},
-                    "12":{"_iTaskID":12,"_kEXECAction":[["99","1","1"]]}
+                    "12":{"_iTaskID":12,"_kEXECAction":[["99","1","1"]]},
+                    "13":{"_iTaskID":13,"_kProgressTarget":[[]]}
                 }),
             ),
         ] {
@@ -854,9 +882,9 @@ mod tests {
         let data = Arc::new(GameData::load(&root));
         let world = WorldData::new(data.clone());
         let report = audit(data.as_ref(), &world);
-        assert_eq!(report.tasks_total, 6);
+        assert_eq!(report.tasks_total, 7);
         assert_eq!(report.tasks_supported, 1);
-        assert_eq!(report.tasks_unsupported, 5);
+        assert_eq!(report.tasks_unsupported, 6);
         assert!(report.errors.iter().any(|error| error.contains("999")));
         assert!(report.errors.iter().any(|error| error.contains("cycle")));
         assert!(report
@@ -866,7 +894,48 @@ mod tests {
         assert!(report
             .warnings
             .iter()
+            .any(|warning| warning.contains("empty progress target")));
+        assert!(report
+            .warnings
+            .iter()
             .any(|warning| warning.contains("supported dialog/kill")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn task_audit_handles_deep_prerequisite_chains_iteratively() {
+        let root = std::env::temp_dir().join(format!(
+            "ro3-audit-deep-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        let mut tasks = serde_json::Map::new();
+        for id in 1..=5_000_i64 {
+            let mut row = serde_json::Map::new();
+            row.insert("_iTaskID".into(), json!(id));
+            if id > 1 {
+                row.insert("_kPreTask".into(), json!([id - 1]));
+            }
+            tasks.insert(id.to_string(), Value::Object(row));
+        }
+        for (name, value) in [
+            ("ItemConfig", json!({})),
+            ("EquipConfig", json!({})),
+            ("MapConfig", json!({})),
+            ("TaskConfig", Value::Object(tasks)),
+        ] {
+            std::fs::write(
+                root.join("config").join(format!("{name}.json")),
+                serde_json::to_vec(&value).unwrap(),
+            )
+            .unwrap();
+        }
+        let data = Arc::new(GameData::load(&root));
+        let world = WorldData::new(data.clone());
+        let report = audit(data.as_ref(), &world);
+        assert_eq!(report.tasks_total, 5_000);
+        assert!(!report.errors.iter().any(|error| error.contains("cycle")));
         let _ = std::fs::remove_dir_all(root);
     }
 

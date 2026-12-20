@@ -2,8 +2,10 @@
 //!
 //! Label creation is bounded to 4096 keys. One slot is reserved for the
 //! upstream `u32::MAX` overflow label, so the snapshot can never exceed the cap.
+//! Unregistered inbound ids share a small discovery budget; an attacker cannot
+//! consume every per-id slot, and existing labels are never evicted.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,16 +17,21 @@ use crate::{FixedHistogram, HistogramSnapshot};
 
 pub const MAX_MESSAGE_LABELS: usize = 4096;
 pub const OVERFLOW_MESSAGE_ID: u32 = u32::MAX;
+/// First-seen, unregistered inbound ids may get their own label only within this
+/// budget. Protocol routes register their ids before accepting client traffic.
+pub const MAX_UNREGISTERED_INBOUND_LABELS: usize = 64;
 
 #[derive(Default)]
 pub struct MessageMetrics {
     inbound: Mutex<InboundTable>,
     outbound: Mutex<OutboundTable>,
+    registered_ids: Mutex<HashSet<u32>>,
 }
 
 #[derive(Default)]
 struct InboundTable {
     labels: HashMap<u32, Arc<InboundCounters>>,
+    unregistered_labels: usize,
 }
 
 #[derive(Default)]
@@ -57,6 +64,12 @@ struct OutboundCounters {
 }
 
 impl MessageMetrics {
+    /// Reserves a per-id inbound label for a protocol-known message. Registration
+    /// is idempotent and does not evict or reset any existing counters.
+    pub fn register_id(&self, id: u32) {
+        self.registered_ids.lock().insert(id);
+    }
+
     /// Starts one inbound measurement. The count is visible before this returns.
     pub fn begin_inbound(&self, id: u32) -> RequestMeasurement {
         self.begin_inbound_at(id, Instant::now())
@@ -67,7 +80,8 @@ impl MessageMetrics {
     pub fn begin_inbound_at(&self, id: u32, received_at: Instant) -> RequestMeasurement {
         let counters = {
             let mut table = self.inbound.lock();
-            inbound_counters(&mut table, id)
+            let registered = self.registered_ids.lock().contains(&id);
+            inbound_counters(&mut table, id, registered)
         };
         counters.count.fetch_add(1, Ordering::Relaxed);
         RequestMeasurement {
@@ -124,8 +138,19 @@ fn label_key(labels: &HashMap<u32, impl Sized>, id: u32) -> u32 {
     }
 }
 
-fn inbound_counters(table: &mut InboundTable, id: u32) -> Arc<InboundCounters> {
-    let key = label_key(&table.labels, id);
+fn inbound_counters(table: &mut InboundTable, id: u32, registered: bool) -> Arc<InboundCounters> {
+    let key = if table.labels.contains_key(&id) || registered {
+        id
+    } else if id == OVERFLOW_MESSAGE_ID {
+        OVERFLOW_MESSAGE_ID
+    } else if table.unregistered_labels < MAX_UNREGISTERED_INBOUND_LABELS
+        && table.labels.len() < MAX_MESSAGE_LABELS - 1
+    {
+        table.unregistered_labels += 1;
+        id
+    } else {
+        OVERFLOW_MESSAGE_ID
+    };
     table
         .labels
         .entry(key)
@@ -217,6 +242,7 @@ mod tests {
     fn labels_are_bounded_and_overflow_is_counted() {
         let metrics = MessageMetrics::default();
         for id in 0..(MAX_MESSAGE_LABELS - 1) as u32 {
+            metrics.register_id(id);
             drop(metrics.begin_inbound(id));
         }
         for id in (MAX_MESSAGE_LABELS - 1) as u32..(MAX_MESSAGE_LABELS + 31) as u32 {
@@ -242,6 +268,37 @@ mod tests {
         assert_eq!(outbound[&7].bytes, 4);
         assert_eq!(outbound[&OVERFLOW_MESSAGE_ID].count, 32);
         assert_eq!(outbound[&OVERFLOW_MESSAGE_ID].bytes, 64);
+    }
+
+    #[test]
+    fn unknown_inbound_ids_cannot_consume_all_labels_or_evict_known_ids() {
+        let metrics = MessageMetrics::default();
+        metrics.register_id(31081);
+        drop(metrics.begin_inbound(31081));
+        let first_unknown = 100_000;
+        let unknown_count = MAX_UNREGISTERED_INBOUND_LABELS * 4;
+        for id in first_unknown..first_unknown + unknown_count as u32 {
+            drop(metrics.begin_inbound(id));
+        }
+        let completed = metrics.begin_inbound(31081);
+        completed.complete();
+        drop(completed);
+        // A newly registered route still gets its own label after the attack.
+        metrics.register_id(31082);
+        drop(metrics.begin_inbound(31082));
+
+        let snapshot = metrics.inbound_snapshot();
+        assert_eq!(snapshot[&31081].count, 2);
+        assert_eq!(snapshot[&31081].completed, 1);
+        assert_eq!(snapshot[&31082].count, 1);
+        assert_eq!(
+            snapshot[&OVERFLOW_MESSAGE_ID].count as usize,
+            unknown_count - MAX_UNREGISTERED_INBOUND_LABELS
+        );
+        assert_eq!(snapshot.len(), 3 + MAX_UNREGISTERED_INBOUND_LABELS);
+        // No attacker-chosen key displaced a legitimate label.
+        assert!(snapshot.contains_key(&31081));
+        assert!(snapshot.contains_key(&31082));
     }
 
     #[test]
