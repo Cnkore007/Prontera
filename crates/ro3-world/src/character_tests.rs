@@ -83,8 +83,8 @@ async fn fixture() -> Fixture {
         pos: [156.0, 0.0, 192.0],
         face: 0.0,
         scene_loading: false,
-            scene_loading_deadline_ms: 0,
-            scene_recovery_required: false,
+        scene_loading_deadline_ms: 0,
+        scene_recovery_required: false,
         checkpoint: Checkpoint {
             id: role_id,
             revision: 0,

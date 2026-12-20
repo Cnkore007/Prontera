@@ -54,7 +54,7 @@ async fn world_select_role_binds_after_successful_owner_insert() {
         fixture.state.roles.clone(),
     );
     social.unbind_role(7, &account, role_id).await;
-    fixture.state.detach_role(7).await;
+    fixture.state.detach_role(7).await.unwrap();
     assert!(social.active.role_for_account(&account).is_none());
 
     let missing = AccountLoginSelectRoleReq {
@@ -97,7 +97,7 @@ async fn world_final_cleanup_unbinds_matching_role_and_emits_offline_once() {
     social.bind_role(7, account.clone(), role_id).await;
     assert_eq!(next_friend_push(&mut pushes).method, "onFriendSyncStatus");
 
-    fixture.state.final_cleanup(7).await;
+    fixture.state.final_cleanup(7).await.unwrap();
     assert!(social.active.role_for_account(&account).is_none());
     assert!(social.active.account_for_role(role_id).is_none());
     assert_eq!(next_friend_push(&mut pushes).method, "onFriendSyncStatus");
@@ -146,7 +146,7 @@ async fn reconnect_after_final_cleanup_rebinds_and_emits_online() {
     let mut pushes = install_friend_push_channel(&social, role_id, friend_role, "friend").await;
     social.bind_role(7, account.clone(), role_id).await;
     assert_eq!(next_friend_push(&mut pushes).method, "onFriendSyncStatus");
-    fixture.state.final_cleanup(7).await;
+    fixture.state.final_cleanup(7).await.unwrap();
     assert_eq!(next_friend_push(&mut pushes).method, "onFriendSyncStatus");
     assert!(social.active.role_for_account(&account).is_none());
 
@@ -649,7 +649,7 @@ async fn detaching_a_role_removes_map_chat_state() {
         String::new(),
         now_ms(),
     );
-    fixture.state.detach_role(7).await;
+    fixture.state.detach_role(7).await.unwrap();
     assert!(!fixture.state.chat.joined(7, "4_10111"));
     assert!(fixture
         .state
@@ -1666,7 +1666,7 @@ async fn closed_channel_cannot_attach_or_reattach() {
     assert!(!fixture.state.sessions.contains_key(&99));
     assert!(!fixture.state.connections.contains_key(&99));
     assert!(!fixture.state.live_channels.contains(&99));
-    fixture.state.detach_role(7).await;
+    fixture.state.detach_role(7).await.unwrap();
     assert!(fixture
         .state
         .reattach_account(fixture.context(7), "player".into(), closed)
@@ -1683,7 +1683,7 @@ async fn closed_channel_cannot_attach_or_reattach() {
 async fn reattach_replaces_channel_liveness_and_preserves_stable_transport() {
     let mut fixture = Fixture::new(60, true, false).await;
     let old_channel_id = fixture.state.sessions[&7].channel.id();
-    fixture.state.detach_role(7).await;
+    fixture.state.detach_role(7).await.unwrap();
     let (channel, mut wire, server) = transport().await;
     let new_channel_id = channel.id();
     fixture
@@ -2019,7 +2019,7 @@ async fn ready_and_fallback_claim_one_empty_resync_and_false_ready_cleans_once()
         .await;
     assert!(fixture.state.sessions.is_empty());
     assert!(fixture.state.reconnect.by_session(7).is_none());
-    fixture.state.final_cleanup(7).await;
+    fixture.state.final_cleanup(7).await.unwrap();
     assert!(fixture.state.sessions.is_empty());
     server.abort();
     fallback_server.abort();
@@ -2068,7 +2068,7 @@ async fn grace_expiry_is_exact_idempotent_and_saves_final_position_once() {
         .is_none());
     assert!(fixture.state.pending_final_checkpoints.is_empty());
     fixture.state.expire_grace(deadline).await;
-    fixture.state.final_cleanup(7).await;
+    fixture.state.final_cleanup(7).await.unwrap();
     let row = fixture
         .state
         .roles
@@ -2181,7 +2181,7 @@ async fn loading_disconnect_enters_grace_and_reconnect_announces_pending_scene()
             .scene_loading
     );
     assert_eq!(fixture.state.scenes.contains_key(&10111), initially_joined);
-    fixture.state.final_cleanup(7).await;
+    fixture.state.final_cleanup(7).await.unwrap();
     server.abort();
 }
 
@@ -2319,7 +2319,7 @@ async fn duplicate_fresh_login_during_resync_invalidates_token_and_cleans_once()
         .borrow()
         .packets
         .is_empty());
-    fixture.state.final_cleanup(7).await;
+    fixture.state.final_cleanup(7).await.unwrap();
     assert_eq!(fixture.state.sessions.len(), 1);
     server.abort();
     fresh_server.abort();
@@ -2343,7 +2343,7 @@ async fn duplicate_fresh_login_revokes_grace_ticket_and_cleans_once() {
     assert!(fixture.state.reconnect.by_session(7).is_none());
     assert!(fixture.state.grace_expiries.is_empty());
     assert!(fixture.state.role_owner.is_empty());
-    fixture.state.final_cleanup(7).await;
+    fixture.state.final_cleanup(7).await.unwrap();
     assert_eq!(fixture.state.sessions.len(), 1);
     server.abort();
 }
@@ -4757,14 +4757,14 @@ async fn final_cleanup_removes_grace_deadline_for_live_displaced_and_expired_ses
             assert!(fixture.state.sessions.is_empty());
             fixture.state.grace_expiries.insert((Instant::now(), 7));
         }
-        fixture.state.final_cleanup(7).await;
+        fixture.state.final_cleanup(7).await.unwrap();
         assert!(fixture.state.grace_expiries.is_empty());
         fixture
             .state
             .expire_grace(Instant::now() + Duration::from_secs(62))
             .await;
         assert!(fixture.state.grace_expiries.is_empty());
-        fixture.state.final_cleanup(7).await;
+        fixture.state.final_cleanup(7).await.unwrap();
     }
 }
 

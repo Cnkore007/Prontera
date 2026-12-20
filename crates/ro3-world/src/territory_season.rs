@@ -4759,7 +4759,8 @@ mod tests {
             std::process::id(),
             NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
         ));
-        let db = Arc::new(ro3_db::Db::open(ro3_db::DbConfig::new(path.join("prontera.db"))).unwrap());
+        let db =
+            Arc::new(ro3_db::Db::open(ro3_db::DbConfig::new(path.join("prontera.db"))).unwrap());
         db.write(|conn| {
             conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS territory_season_world(id INTEGER PRIMARY KEY CHECK(id=1), state BLOB NOT NULL);
@@ -4944,7 +4945,8 @@ mod tests {
         fixture.cleanup = false;
         drop(store);
         drop(fixture);
-        let db = Arc::new(ro3_db::Db::open(ro3_db::DbConfig::new(path.join("prontera.db"))).unwrap());
+        let db =
+            Arc::new(ro3_db::Db::open(ro3_db::DbConfig::new(path.join("prontera.db"))).unwrap());
         let store = TerritorySeasonStore::new(db.clone());
         let mut reopened =
             GloryRoleState::decode_json(&store.load_role(7).await.unwrap().unwrap()).unwrap();

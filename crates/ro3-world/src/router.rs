@@ -5,7 +5,7 @@
 //! the world. The admission mode is carried with the route for the ownership model that
 //! follows; the world loop does not reserve work yet.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// How far a game connection has come. `Connected` is the attached account before the role
 /// screen (the client may already create and select roles there).
@@ -44,6 +44,9 @@ pub struct RouteSpec {
 pub struct MessageRoutes {
     exact: HashMap<u32, RouteSpec>,
     early: HashMap<u32, SessionStage>,
+    /// Account-screen handshakes are not world messages; accepting them again after
+    /// role selection would replay account-stage work against a live role.
+    role_screen_only: HashSet<u32>,
 }
 
 impl MessageRoutes {
@@ -61,6 +64,12 @@ impl MessageRoutes {
                 }
             })
             .or_insert(stage);
+    }
+
+    /// Declares an account-screen message that must not be replayed in the world.
+    pub fn allow_role_screen_only(&mut self, id: u32) {
+        self.allow_from(SessionStage::RoleScreen, id);
+        self.role_screen_only.insert(id);
     }
 
     /// Maps a message id to its owner. A duplicate id is refused.
@@ -94,6 +103,11 @@ impl MessageRoutes {
 
     pub fn accepts(&self, stage: SessionStage, id: u32) -> bool {
         stage >= self.required_stage(id)
+            && !(stage == SessionStage::World && self.role_screen_only.contains(&id))
+    }
+
+    pub fn message_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.exact.keys().copied()
     }
 
     pub fn route(&self, id: u32) -> Option<&RouteSpec> {
@@ -128,15 +142,17 @@ pub fn core_routes() -> Result<MessageRoutes, String> {
     let mut routes = MessageRoutes::new();
     // NW_NetworkManager pings as soon as it connects, before the account signs in.
     routes.allow_from(SessionStage::Connected, msg_id::HEARTBEAT);
-    // LC_LoginManager on the role screen.
+    // LC_LoginManager on the role screen. These account-stage handshakes must not
+    // be accepted again after the role has entered the world.
     for id in [
         msg_id::LOGIN_ROLE_CREATE,
         msg_id::LOGIN_ROLE_SELECT,
         msg_id::UPLOAD_CLIENT_SDK_INFO,
-        msg_id::LOGOUT,
     ] {
-        routes.allow_from(SessionStage::RoleScreen, id);
+        routes.allow_role_screen_only(id);
     }
+    // Logout is valid both before and after role selection.
+    routes.allow_from(SessionStage::RoleScreen, msg_id::LOGOUT);
 
     routes.map(msg_id::HEARTBEAT, "core/daily", Runtime)?;
     routes.map(msg_id::LOGIN_ROLE_CREATE, "core/handler", Account)?;
@@ -500,6 +516,23 @@ mod tests {
             assert_eq!(routes.admission(id), RouteAdmission::Role);
             assert_eq!(routes.required_stage(id), SessionStage::World);
         }
+    }
+
+    #[test]
+    fn login_role_messages_are_refused_from_world_but_logout_remains_admitted() {
+        let routes = core_routes().expect("no duplicate ids");
+        for id in [
+            super::super::msg_id::LOGIN_ROLE_CREATE,
+            super::super::msg_id::LOGIN_ROLE_SELECT,
+            super::super::msg_id::UPLOAD_CLIENT_SDK_INFO,
+        ] {
+            assert_eq!(routes.required_stage(id), SessionStage::RoleScreen);
+            assert!(routes.accepts(SessionStage::RoleScreen, id));
+            assert!(!routes.accepts(SessionStage::World, id));
+        }
+        assert!(routes.accepts(SessionStage::RoleScreen, super::super::msg_id::LOGOUT));
+        assert!(routes.accepts(SessionStage::World, super::super::msg_id::LOGOUT));
+        assert!(routes.accepts(SessionStage::World, super::super::msg_id::WALK));
     }
 
     #[test]

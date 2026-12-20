@@ -38,6 +38,13 @@ pub struct MicroServiceState {
 pub struct MicroSessionData {
     pub handshake_token: i64,
     pub account: Option<String>,
+    pub gate_auth: Option<GateAuthBinding>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GateAuthBinding {
+    pub caller_id: String,
+    pub auth: [u8; 16],
 }
 
 #[derive(Clone)]
@@ -50,6 +57,26 @@ pub struct MicroConnection {
 impl MicroConnection {
     pub fn account(&self) -> Option<String> {
         self.session.lock().account.clone()
+    }
+}
+
+/// Replace the authenticated account without leaving the previous account's
+/// push route attached to this connection. Re-registering the same account is a
+/// no-op here; the gate performs its normal idempotent registration after the RPC.
+fn replace_account(conn: &MicroConnection, state: &MicroServiceState, next: Option<String>) {
+    let previous = {
+        let mut session = conn.session.lock();
+        if session.account == next {
+            None
+        } else {
+            session.gate_auth = None;
+            std::mem::replace(&mut session.account, next)
+        }
+    };
+    if let Some(previous) = previous {
+        crate::social::shared_state(state.roles.db().clone(), state.roles.clone())
+            .pushes
+            .unregister(&previous, conn.id);
     }
 }
 
@@ -112,6 +139,31 @@ impl MicroRouter {
         method: &str,
         params: &Value,
     ) -> Value {
+        let session_recovery = (service == "LoginService" && method == "verifySdk")
+            || (service == "PhonestGate" && matches!(method, "bind" | "unbind"));
+        if !session_recovery {
+            let (account, binding) = {
+                let session = conn.session.lock();
+                (session.account.clone(), session.gate_auth.clone())
+            };
+            if let Some(account) = account {
+                if let Some(binding) = binding {
+                    let valid = state
+                        .gate_auths
+                        .verify(&binding.caller_id, &binding.auth)
+                        .as_deref()
+                        == Some(account.as_str());
+                    if !valid {
+                        replace_account(conn, state, None);
+                        return fail("gate auth revoked");
+                    }
+                }
+                if state.accounts.is_banned(&account).await.unwrap_or(true) {
+                    replace_account(conn, state, None);
+                    return fail("account banned");
+                }
+            }
+        }
         if service == "RankService" {
             if conn.session.lock().account.is_none() {
                 return fail("not verified");
@@ -205,19 +257,21 @@ async fn verify_sdk(
     };
     let Some(account) = state
         .accounts
-        .resolve_token("sdk", &ticket)
+        .consume_token("sdk", &ticket)
         .await
         .map_err(|error| error.to_string())?
     else {
         return Ok(fail("invalid ticket"));
     };
-    // Bind the account to this micro connection: later calls are admitted.
-    conn.session.lock().account = Some(account.clone());
     let sign = state
         .accounts
         .issue_token("engine", &account, 16)
         .await
         .map_err(|error| error.to_string())?;
+    // A successful verification may switch accounts on an existing connection.
+    // Drop only the old account's route; same-account verification keeps it.
+    conn.session.lock().gate_auth = None;
+    replace_account(conn, state, Some(account.clone()));
     let expired = now_secs() + 86_400;
     let token = Value::Map(vec![
         (key("Username"), Value::String(account.into())),
@@ -338,14 +392,14 @@ impl MicroService for PlatformProxyService {
     }
 }
 
-fn parse_gate_auth(value: &Value) -> Option<Vec<u8>> {
+fn parse_gate_auth(value: &Value) -> Option<[u8; 16]> {
     match value {
-        Value::Binary(raw) => (raw.len() == 16).then(|| raw.to_vec()),
+        Value::Binary(raw) => raw.as_slice().try_into().ok(),
         Value::String(text) => {
             let decoded =
                 base64::Engine::decode(&base64::engine::general_purpose::STANDARD, text.as_str()?)
                     .ok()?;
-            (decoded.len() == 16).then_some(decoded)
+            decoded.as_slice().try_into().ok()
         }
         _ => None,
     }
@@ -381,13 +435,22 @@ impl MicroService for PhonestGateService {
                         None => false,
                     };
                     if allowed {
-                        conn.session.lock().account = account;
+                        replace_account(conn, state, account);
+                        if let (Some(caller), Some(auth)) = (caller, auth) {
+                            conn.session.lock().gate_auth = Some(GateAuthBinding {
+                                caller_id: caller.to_string(),
+                                auth,
+                            });
+                        }
                         Ok(with_ret(vec![], true, ""))
                     } else {
                         Ok(fail("bind refused"))
                     }
                 }
-                "unbind" => Ok(with_ret(vec![], true, "")),
+                "unbind" => {
+                    replace_account(conn, state, None);
+                    Ok(with_ret(vec![], true, ""))
+                }
                 "refreshAuth" => {
                     let caller = map_get(params, "Id").and_then(as_str);
                     let old_auth = map_get(params, "OldAuth").and_then(parse_gate_auth);
@@ -398,6 +461,12 @@ impl MicroService for PhonestGateService {
                             .refresh(caller, &old_auth, account.as_deref()?)
                     });
                     if let Some(secret) = secret {
+                        if let Some(caller) = caller {
+                            conn.session.lock().gate_auth = Some(GateAuthBinding {
+                                caller_id: caller.to_string(),
+                                auth: secret,
+                            });
+                        }
                         Ok(with_ret(
                             vec![(
                                 key("Secret"),
@@ -617,6 +686,217 @@ impl From<MicroError> for String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ROOT: AtomicU64 = AtomicU64::new(1);
+
+    async fn session_fixture() -> (std::path::PathBuf, MicroServiceState) {
+        let root = std::env::temp_dir().join(format!(
+            "ro3-micro-session-{}-{}",
+            std::process::id(),
+            NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Arc::new(ro3_db::Db::open(ro3_db::DbConfig::new(root.join("test.db"))).unwrap());
+        let roles = Arc::new(RoleStore::new(db.clone(), 6));
+        let state = MicroServiceState {
+            accounts: Arc::new(AccountStore::new(db, false)),
+            rank: Arc::new(rank::RankService::new(
+                roles.clone(),
+                Arc::new(ro3_data::GameData::load(&root)),
+            )),
+            roles,
+            cluster: ClusterConfig {
+                id: 1,
+                name: "test".into(),
+            },
+            gate_auths: GateAuthRegistry::new(),
+        };
+        (root, state)
+    }
+
+    fn encrypted_channel() -> (
+        ro3_net::ChannelHandle,
+        tokio::sync::mpsc::Receiver<ro3_net::Outbound>,
+    ) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let channel = ro3_net::ChannelHandle::test_channel(tx);
+        channel.enable_encryption(vec![7; 16]);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ro3_net::Outbound::EnableEncryption(_))
+        ));
+        (channel, rx)
+    }
+
+    fn ticket_params(ticket: String) -> Value {
+        Value::Map(vec![(key("Ticket"), Value::String(ticket.into()))])
+    }
+
+    fn succeeded(reply: &Value) -> bool {
+        map_get(reply, "Ret")
+            .and_then(Value::as_array)
+            .and_then(|ret| ret.first())
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    #[tokio::test]
+    async fn unbind_clears_account_and_unregisters_push_route() {
+        let (root, state) = session_fixture().await;
+        let conn = MicroConnection {
+            id: 41,
+            remote: "127.0.0.1:1".parse().unwrap(),
+            session: Arc::new(Mutex::new(MicroSessionData {
+                account: Some("alice".into()),
+                ..Default::default()
+            })),
+        };
+        let social = crate::social::shared_state(state.roles.db().clone(), state.roles.clone());
+        let (channel, mut rx) = encrypted_channel();
+        social.pushes.register("alice".into(), conn.id, channel);
+        let reply = MicroRouter::new()
+            .invoke(&conn, &state, "PhonestGate", "unbind", &Value::Map(vec![]))
+            .await;
+        assert!(succeeded(&reply));
+        assert_eq!(conn.account(), None);
+        assert!(!social.pushes.push(
+            "alice",
+            crate::social::FRIEND_SERVICE,
+            "onFriendSyncStatus",
+            Value::Map(vec![])
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "unbound route still receives pushes"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn revoked_gate_auth_and_bans_invalidate_bound_sessions() {
+        let (root, state) = session_fixture().await;
+        let auth = state.gate_auths.issue("ava-1", "alice");
+        let conn = MicroConnection {
+            id: 43,
+            remote: "127.0.0.1:1".parse().unwrap(),
+            session: Arc::new(Mutex::new(MicroSessionData {
+                account: Some("alice".into()),
+                gate_auth: Some(GateAuthBinding {
+                    caller_id: "ava-1".into(),
+                    auth,
+                }),
+                ..Default::default()
+            })),
+        };
+        state.gate_auths.revoke("ava-1");
+        let reply = MicroRouter::new()
+            .invoke(
+                &conn,
+                &state,
+                "LoginService",
+                "getRoleInfo",
+                &Value::Map(vec![]),
+            )
+            .await;
+        assert!(!succeeded(&reply));
+        assert_eq!(conn.account(), None);
+
+        let auth = state.gate_auths.issue("ava-2", "alice");
+        conn.session.lock().account = Some("alice".into());
+        conn.session.lock().gate_auth = Some(GateAuthBinding {
+            caller_id: "ava-2".into(),
+            auth,
+        });
+        state.accounts.ban("alice", "test").await.unwrap();
+        let reply = MicroRouter::new()
+            .invoke(
+                &conn,
+                &state,
+                "LoginService",
+                "getRoleInfo",
+                &Value::Map(vec![]),
+            )
+            .await;
+        assert!(!succeeded(&reply));
+        assert_eq!(conn.account(), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn verify_sdk_preserves_same_account_route_and_removes_switched_route() {
+        let (root, state) = session_fixture().await;
+        let alice_ticket = state
+            .accounts
+            .issue_token("sdk", "alice", 16)
+            .await
+            .unwrap();
+        let bob_ticket = state.accounts.issue_token("sdk", "bob", 16).await.unwrap();
+        let conn = MicroConnection {
+            id: 42,
+            remote: "127.0.0.1:1".parse().unwrap(),
+            session: Arc::new(Mutex::new(MicroSessionData {
+                account: Some("alice".into()),
+                ..Default::default()
+            })),
+        };
+        let social = crate::social::shared_state(state.roles.db().clone(), state.roles.clone());
+        let (channel, mut rx) = encrypted_channel();
+        social
+            .pushes
+            .register("alice".into(), conn.id, channel.clone());
+
+        let same_account = verify_sdk(&conn, &state, &ticket_params(alice_ticket.clone()))
+            .await
+            .unwrap();
+        assert!(succeeded(&same_account));
+        assert_eq!(conn.account().as_deref(), Some("alice"));
+        assert!(social.pushes.push(
+            "alice",
+            crate::social::FRIEND_SERVICE,
+            "onFriendSyncStatus",
+            Value::Map(vec![])
+        ));
+        assert!(matches!(
+            rx.recv().await,
+            Some(ro3_net::Outbound::Frame { .. })
+        ));
+
+        let replay = verify_sdk(&conn, &state, &ticket_params(alice_ticket))
+            .await
+            .unwrap();
+        assert!(!succeeded(&replay), "SDK tickets must be single-use");
+
+        let switched = verify_sdk(&conn, &state, &ticket_params(bob_ticket))
+            .await
+            .unwrap();
+        assert!(succeeded(&switched));
+        assert_eq!(conn.account().as_deref(), Some("bob"));
+        assert!(!social.pushes.push(
+            "alice",
+            crate::social::FRIEND_SERVICE,
+            "onFriendSyncStatus",
+            Value::Map(vec![])
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "old account route still receives pushes"
+        );
+
+        social.pushes.register("bob".into(), conn.id, channel);
+        let bob_notice = social.pushes.push(
+            "bob",
+            crate::social::FRIEND_SERVICE,
+            "onFriendSyncStatus",
+            Value::Map(vec![]),
+        );
+        assert!(bob_notice);
+        assert!(matches!(
+            rx.recv().await,
+            Some(ro3_net::Outbound::Frame { .. })
+        ));
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn role_info_accepts_client_zero_padding() {

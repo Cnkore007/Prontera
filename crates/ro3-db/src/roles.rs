@@ -1143,9 +1143,11 @@ impl RoleStore {
             .await
     }
 
-    /// Territory reward outbox: progression, bag and outbox clearance commit together.
+    /// Territory reward outbox: progression, bag and the durable claim marker commit
+    /// together. The outbox row is retained so settlement replay cannot regrant it.
     pub async fn save_territory_reward(
         &self,
+        zone_id: i32,
         instance_id: i64,
         role_id: i64,
         payload: crate::territory::TerritoryRewardPayload,
@@ -1166,12 +1168,13 @@ impl RoleStore {
                     return Err(DbError::Rejected);
                 }
                 replace_bag(conn, role_id, &payload.items, &payload.currency)?;
-                let removed = conn.execute(
-                    "DELETE FROM territory_reward WHERE instance_id = ?1 AND role_id = ?2",
-                    (instance_id, role_id),
+                let claimed = conn.execute(
+                    "UPDATE territory_reward SET claimed = 1
+                     WHERE zone_id = ?1 AND instance_id = ?2 AND role_id = ?3 AND claimed = 0",
+                    (zone_id, instance_id, role_id),
                 )?;
-                if removed != 1 {
-                    return Err(DbError::Commit("territory reward outbox entry missing".into()));
+                if claimed != 1 {
+                    return Err(DbError::Commit("territory reward outbox entry missing or already claimed".into()));
                 }
                 Ok(())
             })
@@ -1448,7 +1451,7 @@ pub fn save_activity_epoch_in(
     Ok(())
 }
 
-fn replace_bag(
+pub(crate) fn replace_bag(
     conn: &rusqlite::Connection,
     id: i64,
     items: &[ItemRow],

@@ -28,6 +28,9 @@ const DIAGONAL: f32 = std::f32::consts::SQRT_2;
 /// Largest width/height the format can address (extra layer coordinates are u16).
 const MAX_SIZE: i32 = u16::MAX as i32;
 
+/// Largest defensive search radius accepted from callers.
+const MAX_NEAREST_CELLS: i32 = 64;
+
 /// The walkability grid of one map, immutable after loading.
 #[derive(Debug)]
 pub struct NavGrid {
@@ -41,7 +44,7 @@ pub struct NavGrid {
 impl NavGrid {
     /// Reads and validates one grid file.
     pub fn load(path: &Path) -> io::Result<Self> {
-        Self::from_bytes(&std::fs::read(path)?)
+        Self::from_bytes(&crate::read_regular_file(path, crate::MAX_NAV_FILE_BYTES)?)
     }
 
     /// Parses a grid, refusing truncated files instead of indexing out of bounds later.
@@ -211,19 +214,25 @@ impl NavGrid {
     /// A client standing at the edge of a wall can report a position in a cell the 1 m grid
     /// marks blocked, and its y need not match the layer (inferred).
     pub fn nearest_walkable(&self, x: f32, z: f32, y_hint: f32, cells: i32) -> Option<[f32; 3]> {
+        if !x.is_finite() || !z.is_finite() || !y_hint.is_finite() {
+            return None;
+        }
         if let Some(own) = self.walk_height(x, z, y_hint) {
             return Some([x, own, z]);
         }
         let cx = x.floor() as i32;
         let cz = z.floor() as i32;
+        let cells = cells.clamp(0, MAX_NEAREST_CELLS);
         let mut best: Option<[f32; 3]> = None;
         let mut best_distance = f32::MAX;
         for dx in -cells..=cells {
             for dz in -cells..=cells {
-                let px = cx + dx;
-                let pz = cz + dz;
-                let px = px as f32 + 0.5;
-                let pz = pz as f32 + 0.5;
+                let (Some(px_cell), Some(pz_cell)) = (cx.checked_add(dx), cz.checked_add(dz))
+                else {
+                    continue;
+                };
+                let px = px_cell as f32 + 0.5;
+                let pz = pz_cell as f32 + 0.5;
                 let distance = (px - x) * (px - x) + (pz - z) * (pz - z);
                 if distance < best_distance {
                     if let Some(height) = self.walk_height(px, pz, y_hint) {
@@ -249,13 +258,16 @@ impl NavGrid {
                 let mut best_distance = f32::MAX;
                 for dx in -1..=1 {
                     for dz in -1..=1 {
+                        let (Some(nx), Some(nz)) = (cx.checked_add(dx), cz.checked_add(dz)) else {
+                            continue;
+                        };
                         let Some((_, _, _, height)) =
-                            self.layer((cx + dx) as f32 + 0.5, y, (cz + dz) as f32 + 0.5)
+                            self.layer(nx as f32 + 0.5, y, nz as f32 + 0.5)
                         else {
                             continue;
                         };
-                        let px = (cx + dx) as f32 + 0.5;
-                        let pz = (cz + dz) as f32 + 0.5;
+                        let px = nx as f32 + 0.5;
+                        let pz = nz as f32 + 0.5;
                         let distance = (px - x) * (px - x) + (pz - z) * (pz - z);
                         if distance < best_distance {
                             best = Some([px, height, pz]);
@@ -697,6 +709,9 @@ mod tests {
             Some([2.5, 0.0, 2.5])
         );
         assert_eq!(grid.nearest_walkable(1.6, 2.6, 0.0, 0), None);
+        assert_eq!(grid.nearest_walkable(f32::MAX, 0.0, 0.0, i32::MAX), None);
+        assert_eq!(grid.nearest_walkable(0.0, 0.0, f32::NAN, 1), None);
+        assert_eq!(grid.walkable_near(f32::MAX, 0.0, 0.0), None);
     }
 
     #[test]

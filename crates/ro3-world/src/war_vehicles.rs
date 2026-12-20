@@ -21,12 +21,12 @@
 //! Not modeled here: AOI spawn/turn broadcasts, projectile/hit statistics, wrecks, and the
 //! client-side grounding of the raised vehicle point.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, OnceLock, Weak};
 
 use prost::Message;
 use ro3_data::int;
-use ro3_db::WarMachineStore;
+use ro3_db::{Db, WarMachineStore};
 use ro3_proto::romsg::{
     Change3CNtf, ChangeVehicleSeatReq, ChangeVehicleSeatRes, GuildVehicleUseReq,
     GuildVehicleUseRsp, NpcInteractionReq, NpcInteractionRsp, SyncVehicleReq, UseInteractActionReq,
@@ -52,6 +52,54 @@ pub const MSG_CHANGE_VEHICLE_SEAT: u32 = 32708;
 pub const MSG_SYNC_VEHICLE_REQ: u32 = 31074;
 
 const VEHICLE_TICK_MS: u64 = 1_000;
+
+type VehicleOrientationKey = (usize, i64);
+type VehicleOrientationDirty = parking_lot::Mutex<HashMap<VehicleOrientationKey, Weak<Db>>>;
+
+/// Orientation packets update memory immediately and are coalesced into the once-per-second
+/// vehicle tick. Keying by DB identity keeps independent LoopState fixtures isolated.
+static VEHICLE_ORIENTATION_DIRTY: OnceLock<VehicleOrientationDirty> = OnceLock::new();
+
+fn vehicle_orientation_key(db: &Arc<Db>, room_id: i64) -> VehicleOrientationKey {
+    (Arc::as_ptr(db) as usize, room_id)
+}
+
+fn mark_vehicle_orientation_dirty(db: &Arc<Db>, room_id: i64) {
+    let mut dirty = VEHICLE_ORIENTATION_DIRTY
+        .get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+        .lock();
+    dirty.retain(|_, owner| owner.strong_count() > 0);
+    dirty.insert(vehicle_orientation_key(db, room_id), Arc::downgrade(db));
+}
+
+fn clear_vehicle_orientation_dirty(db: &Arc<Db>, room_id: i64) {
+    VEHICLE_ORIENTATION_DIRTY
+        .get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+        .lock()
+        .remove(&vehicle_orientation_key(db, room_id));
+}
+
+fn vehicle_orientation_dirty(db: &Arc<Db>, room_id: i64) -> bool {
+    let mut dirty = VEHICLE_ORIENTATION_DIRTY
+        .get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+        .lock();
+    let key = vehicle_orientation_key(db, room_id);
+    let current = Arc::downgrade(db);
+    match dirty.get(&key) {
+        Some(owner) if owner.ptr_eq(&current) => true,
+        Some(_) => {
+            dirty.remove(&key);
+            false
+        }
+        None => false,
+    }
+}
+
+fn prune_vehicle_orientation_dirty() {
+    if let Some(dirty) = VEHICLE_ORIENTATION_DIRTY.get() {
+        dirty.lock().retain(|_, owner| owner.strong_count() > 0);
+    }
+}
 
 /// Existing local persisted guild layout (`PersistedGuildWarState` in `war_machines.rs`).
 /// Only used to preserve fields that the pure `GuildWarState` model keeps private
@@ -176,7 +224,9 @@ impl LoopState {
         WarMachineStore::new(Arc::clone(self.roles.db()))
             .save_room(room_id, blob)
             .await
-            .map_err(|_| ())
+            .map_err(|_| ())?;
+        clear_vehicle_orientation_dirty(self.roles.db(), room_id);
+        Ok(())
     }
 
     /// Rebuild the existing guild blob with the pure state's public fields while preserving
@@ -212,10 +262,15 @@ impl LoopState {
             let room_blob = serde_json::to_vec(site).map_err(|_| ())?;
             rooms.push((room_id, room_blob));
         }
-        store
+        let saved = store
             .save_guild_with_rooms(guild_id, guild_blob, rooms)
-            .await
-            .map_err(|_| ())
+            .await;
+        if saved.is_ok() {
+            if let Some((room_id, _)) = room {
+                clear_vehicle_orientation_dirty(self.roles.db(), room_id);
+            }
+        }
+        saved.map_err(|_| ())
     }
 
     /// Install a saved site into the existing runtime cache. A room that had no cached
@@ -702,16 +757,14 @@ impl LoopState {
         if next_site == old_site {
             return Ok(());
         }
-        if self
-            .save_vehicle_room(ctx.room_id, &next_site)
+        if !self
+            .install_vehicle_site(ctx.room_id, true, next_site)
             .await
-            .is_err()
-            || !self
-                .install_vehicle_site(ctx.room_id, true, next_site)
-                .await
         {
-            tracing::warn!(room = ctx.room_id, "vehicle face sync save failed");
+            tracing::warn!(room = ctx.room_id, "vehicle face sync install failed");
+            return Ok(());
         }
+        mark_vehicle_orientation_dirty(self.roles.db(), ctx.room_id);
         Ok(())
     }
 
@@ -727,9 +780,11 @@ impl LoopState {
 
     /// Clock-injected form of [`Self::tick_war_vehicles`] for tests.
     pub(crate) async fn tick_war_vehicles_at(&mut self, now_ms: i64) {
+        prune_vehicle_orientation_dirty();
         let rooms = self.territory_instances.keys().copied().collect::<Vec<_>>();
         let mut config: Option<WarConfig> = None;
         for room_id in rooms {
+            let orientation_dirty = vehicle_orientation_dirty(self.roles.db(), room_id);
             if self.war_machines.site(room_id).is_none()
                 && !self.hydrate_war_machine_room(room_id).await
             {
@@ -738,20 +793,20 @@ impl LoopState {
             let Some(old_site) = self.war_machines.site(room_id).cloned() else {
                 continue;
             };
-            if old_site.repair_zones.is_empty() {
-                continue;
-            }
-            let config = config.get_or_insert_with(|| WarConfig::from_data(self.world_data.data()));
             let mut next_site = old_site.clone();
-            let zone_uids = next_site.repair_zones.keys().copied().collect::<Vec<_>>();
-            for zone_uid in zone_uids {
-                let _ = next_site.repair_tick(config, zone_uid, false, now_ms);
+            if !next_site.repair_zones.is_empty() {
+                let config =
+                    config.get_or_insert_with(|| WarConfig::from_data(self.world_data.data()));
+                let zone_uids = next_site.repair_zones.keys().copied().collect::<Vec<_>>();
+                for zone_uid in zone_uids {
+                    let _ = next_site.repair_tick(config, zone_uid, false, now_ms);
+                }
             }
-            if next_site == old_site {
+            if next_site == old_site && !orientation_dirty {
                 continue;
             }
             if self.save_vehicle_room(room_id, &next_site).await.is_err() {
-                tracing::warn!(room = room_id, "vehicle repair tick save failed");
+                tracing::warn!(room = room_id, "vehicle tick save failed");
                 continue;
             }
             if let Some(site) = self.war_machines.site_mut(room_id) {
@@ -1294,6 +1349,20 @@ mod tests {
         WarMachineStore::new(Arc::clone(state.roles.db()))
     }
 
+    async fn vehicle_room_write_count(state: &LoopState) -> i64 {
+        state
+            .roles
+            .db()
+            .read(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM vehicle_room_writes", [], |row| {
+                    row.get(0)
+                })
+                .map_err(Into::into)
+            })
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn vehicle_use_permissions_stock_single_member_and_replacement() {
         let (mut state, _root, guild_id, roles, mut rxs) = adapter_state().await;
@@ -1652,6 +1721,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vehicle_face_packets_coalesce_into_one_tick_write() {
+        let (mut state, _root, guild_id, roles, mut rxs) = adapter_state().await;
+        let [alice, _bob, _outsider] = roles;
+        let [alice_rx, _bob_rx, _outsider_rx] = &mut rxs;
+        hydrate_guild(&mut state, alice_rx).await;
+        assign_slot(&mut state, guild_id, alice.id, 1, alice.id);
+        state
+            .guild_vehicle_use(1, &vehicle_use_req(TANK_ITEM, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            response::<GuildVehicleUseRsp>(alice_rx, MSG_GUILD_VEHICLE_USE).result,
+            0
+        );
+        let uid = state.war_machines.guild_state(guild_id).unwrap().vehicle_of[&alice.id];
+        let vehicle = state.war_machines.site(WAR_INSTANCE).unwrap().vehicles[&uid].clone();
+        set_role_pos(&mut state, 1, [vehicle.x, vehicle.y, vehicle.z]);
+        assert!(state
+            .npc_interact_vehicle(1, &interaction_req(uid, SEAT_ACTION_DRIVER).encode_to_vec())
+            .await
+            .unwrap());
+        let _ = drain_frames(alice_rx);
+
+        state
+            .roles
+            .db()
+            .write(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE vehicle_room_writes(room_id INTEGER NOT NULL);
+                     CREATE TRIGGER count_vehicle_room_update AFTER UPDATE ON war_machine_room
+                     BEGIN INSERT INTO vehicle_room_writes(room_id) VALUES(NEW.room_id); END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for face in 1..=25 {
+            state
+                .sync_vehicle_face(1, &face_req(face as f32))
+                .await
+                .unwrap();
+        }
+        assert_eq!(vehicle_room_write_count(&state).await, 0);
+        assert_eq!(
+            state.war_machines.site(WAR_INSTANCE).unwrap().vehicles[&uid].face,
+            25.0
+        );
+
+        state.tick_war_vehicles_at(2_000_000).await;
+        assert_eq!(vehicle_room_write_count(&state).await, 1);
+        let persisted: MachineSite = serde_json::from_slice(
+            &store(&state)
+                .load_room(WAR_INSTANCE)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted.vehicles[&uid].face, 25.0);
+
+        state.tick_war_vehicles_at(2_001_000).await;
+        assert_eq!(vehicle_room_write_count(&state).await, 1);
+    }
+
+    #[tokio::test]
     async fn vehicle_mutations_roll_back_on_store_failure_and_retry() {
         let (mut state, _root, guild_id, roles, mut rxs) = adapter_state().await;
         let [alice, bob, _outsider] = roles;
@@ -1800,12 +1934,21 @@ mod tests {
             vec![Some(alice.id), None]
         );
 
-        // Face sync failure keeps the old face.
+        // Face sync updates memory immediately but defers the SQLite write to the tick.
         state.sync_vehicle_face(1, &face_req(60.0)).await.unwrap();
         assert_eq!(
             state.war_machines.site(WAR_INSTANCE).unwrap().vehicles[&uid].face,
-            vehicle.face
+            60.0
         );
+        let persisted: MachineSite = serde_json::from_slice(
+            &store(&state)
+                .load_room(WAR_INSTANCE)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted.vehicles[&uid].face, vehicle.face);
         state
             .roles
             .db()
@@ -1815,6 +1958,16 @@ mod tests {
             })
             .await
             .unwrap();
+        state.tick_war_vehicles_at(2_000_000).await;
+        let persisted: MachineSite = serde_json::from_slice(
+            &store(&state)
+                .load_room(WAR_INSTANCE)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted.vehicles[&uid].face, 60.0);
         state.change_vehicle_seat(1, &seat_req(1)).await.unwrap();
         let _ = drain_frames(alice_rx);
         assert_eq!(

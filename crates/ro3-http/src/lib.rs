@@ -347,11 +347,14 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// A fixed-window per-address limiter for credential checks.
+/// A fixed-window per-address limiter for credential checks. The map is hard-capped; at capacity
+/// expired entries are removed, then the oldest window (ties by address) is evicted.
 pub struct RateLimiter {
     per_minute: u32,
     windows: Mutex<HashMap<IpAddr, (Instant, u32)>>,
 }
+
+const MAX_WINDOWS: usize = 4096;
 
 impl RateLimiter {
     pub fn new(per_minute: u32) -> Self {
@@ -362,10 +365,29 @@ impl RateLimiter {
     }
 
     pub fn allow(&self, address: IpAddr) -> bool {
-        let now = Instant::now();
+        self.allow_at(address, Instant::now())
+    }
+
+    fn allow_at(&self, address: IpAddr, now: Instant) -> bool {
         let mut windows = self.windows.lock();
-        if windows.len() > 4096 {
-            windows.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(120));
+        if windows.len() >= MAX_WINDOWS && !windows.contains_key(&address) {
+            let before = windows.len();
+            windows.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
+            if windows.len() >= MAX_WINDOWS {
+                let oldest = windows
+                    .iter()
+                    .min_by(|(left, left_window), (right, right_window)| {
+                        left_window
+                            .0
+                            .cmp(&right_window.0)
+                            .then_with(|| left.cmp(right))
+                    })
+                    .map(|(address, _)| *address);
+                if let Some(oldest) = oldest {
+                    windows.remove(&oldest);
+                }
+            }
+            debug_assert!(windows.len() < before || windows.len() == MAX_WINDOWS - 1);
         }
         let entry = windows.entry(address).or_insert((now, 0));
         if now.duration_since(entry.0) >= Duration::from_secs(60) {
@@ -428,5 +450,23 @@ mod tests {
             assert!(limiter.allow(ip));
         }
         assert!(!limiter.allow(ip));
+    }
+
+    #[test]
+    fn limiter_expires_windows_and_caps_source_ip_churn() {
+        let limiter = RateLimiter::new(1);
+        let start = Instant::now();
+        for value in 0..20_000_u32 {
+            assert!(limiter.allow_at(IpAddr::V4(Ipv4Addr::from(value)), start));
+        }
+        assert_eq!(limiter.windows.lock().len(), MAX_WINDOWS);
+        let later = start + Duration::from_secs(60);
+        assert!(limiter.allow_at(IpAddr::V4(Ipv4Addr::UNSPECIFIED), later));
+        assert_eq!(limiter.windows.lock().len(), 1);
+        assert!(!limiter.allow_at(IpAddr::V4(Ipv4Addr::UNSPECIFIED), later));
+        assert!(limiter.allow_at(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            later + Duration::from_secs(60)
+        ));
     }
 }

@@ -119,6 +119,8 @@ pub(crate) const ERROR_GUILD_FUNDS_SHORT: i32 = 484;
 
 const DEFAULT_RECENT_AVG_PRICE: i64 = 100;
 const MAX_PRICE_HISTORY: usize = 168;
+/// Keep the singleton trade ledger bounded while retaining the most recent fills.
+const MAX_TRADE_HISTORY: usize = 1_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MarketConfig {
@@ -314,6 +316,13 @@ pub(crate) struct MarketTrade {
     pub read: bool,
 }
 
+fn trim_trade_history(trades: &mut Vec<MarketTrade>) {
+    if trades.len() > MAX_TRADE_HISTORY {
+        let drop = trades.len() - MAX_TRADE_HISTORY;
+        trades.drain(0..drop);
+    }
+}
+
 /// Purely held market book. Intended `LoopState` field:
 /// `guild_market: guild_market::MarketRuntime` (default).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -330,7 +339,8 @@ impl MarketRuntime {
         &self.market
     }
 
-    pub(crate) fn load_market(&mut self, market: MarketState) {
+    pub(crate) fn load_market(&mut self, mut market: MarketState) {
+        trim_trade_history(&mut market.trades);
         self.market = market;
     }
 
@@ -1230,6 +1240,7 @@ impl MarketRuntime {
         next.next_id = next_id;
         next.stalls.retain(|stall| stall.remain_count != 0);
         next.trades.extend(trades.iter().cloned());
+        trim_trade_history(&mut next.trades);
         record_market_price_sample(&mut next, config, req.unit_price, now_ms);
         let mut resource_changed_guilds = vec![guild.id];
         resource_changed_guilds.extend(seller_order.iter().copied());
@@ -2853,6 +2864,36 @@ mod tests {
         let none = runtime.items(&config, &caller20, 20_000);
         assert_eq!(none.result, ERROR_GUILD_MISSING);
         assert!(none.items.is_empty());
+    }
+
+    #[test]
+    fn trade_history_load_keeps_only_the_recent_window() {
+        let trades = (0..MAX_TRADE_HISTORY + 2)
+            .map(|index| MarketTrade {
+                id: format!("order-{index}"),
+                seller_guild_id: 10,
+                buyer_guild_id: 20,
+                unit_price: 500,
+                count: 1,
+                fee: 0,
+                time_ms: index as i64,
+                read: index % 2 == 0,
+            })
+            .collect();
+        let mut runtime = MarketRuntime::default();
+        runtime.load_market(MarketState {
+            trades,
+            ..MarketState::default()
+        });
+        let retained = &runtime.market().trades;
+        assert_eq!(retained.len(), MAX_TRADE_HISTORY);
+        assert_eq!(retained[0].id, "order-2");
+        assert_eq!(
+            retained.last().unwrap().id,
+            format!("order-{}", MAX_TRADE_HISTORY + 1)
+        );
+        assert!(retained[0].read);
+        assert!(!retained[1].read);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Durable guild roster and membership transitions.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::{Db, DbError};
@@ -396,56 +397,33 @@ impl GuildStore {
     }
 
     pub async fn leave(&self, role_id: i64) -> Result<Option<GuildLeave>, DbError> {
+        self.db.write(move |conn| leave_tx(conn, role_id)).await
+    }
+
+    /// Removes a target only after verifying that they belong to the actor's guild.
+    /// Permission checks remain the caller's responsibility; the membership check and
+    /// removal share one transaction so a stale target cannot be removed from elsewhere.
+    pub async fn kick(
+        &self,
+        actor_guild_id: i64,
+        target_role_id: i64,
+    ) -> Result<Option<GuildLeave>, DbError> {
+        if actor_guild_id <= 0 || target_role_id <= 0 {
+            return Err(DbError::Rejected);
+        }
         self.db
             .write(move |conn| {
-                let member: Option<(i64, i64)> = conn
+                let target_guild: Option<i64> = conn
                     .query_row(
-                        "SELECT guild_id, official FROM guild_member WHERE role_id = ?1",
-                        [role_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        "SELECT guild_id FROM guild_member WHERE role_id = ?1",
+                        [target_role_id],
+                        |row| row.get(0),
                     )
                     .optional()?;
-                let Some((guild_id, official)) = member else {
-                    return Ok(None);
-                };
-                conn.execute("DELETE FROM guild_member WHERE role_id = ?1", [role_id])?;
-                conn.execute("UPDATE role SET guild_id = 0 WHERE id = ?1", [role_id])?;
-                let remaining: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM guild_member WHERE guild_id = ?1",
-                    [guild_id],
-                    |row| row.get(0),
-                )?;
-                if remaining == 0 {
-                    conn.execute("DELETE FROM guild WHERE id = ?1", [guild_id])?;
-                    return Ok(Some(GuildLeave {
-                        guild_id,
-                        disbanded: true,
-                        new_leader: None,
-                    }));
+                if target_guild != Some(actor_guild_id) {
+                    return Err(DbError::Rejected);
                 }
-                let mut new_leader = None;
-                if official == 1 {
-                    let next: i64 = conn.query_row(
-                        "SELECT role_id FROM guild_member WHERE guild_id = ?1
-                         ORDER BY joined, role_id LIMIT 1",
-                        [guild_id],
-                        |row| row.get(0),
-                    )?;
-                    conn.execute(
-                        "UPDATE guild SET leader_id = ?1 WHERE id = ?2",
-                        (next, guild_id),
-                    )?;
-                    conn.execute(
-                        "UPDATE guild_member SET official = 1 WHERE role_id = ?1",
-                        [next],
-                    )?;
-                    new_leader = Some(next);
-                }
-                Ok(Some(GuildLeave {
-                    guild_id,
-                    disbanded: false,
-                    new_leader,
-                }))
+                leave_tx(conn, target_role_id)
             })
             .await
     }
@@ -1176,25 +1154,21 @@ impl GuildStore {
                 let mut add_prestige = 0_i64;
                 let mut add_contribution = 0_i64;
                 let mut add_activity = 0_i64;
-                for (entry, count) in &amounts {
-                    if *count <= 0 {
+                let mut totals = BTreeMap::new();
+                for (entry, count) in amounts {
+                    if count <= 0 {
                         return Err(DbError::Rejected);
                     }
-                    match entry {
-                        104 => add_funds = add_funds.checked_add(*count).ok_or(DbError::Rejected)?,
-                        105 => add_prestige = add_prestige.checked_add(*count).ok_or(DbError::Rejected)?,
-                        106 => add_activity = add_activity.checked_add(*count).ok_or(DbError::Rejected)?,
-                        107 => add_contribution = add_contribution.checked_add(*count).ok_or(DbError::Rejected)?,
+                    let total = match entry {
+                        104 => &mut add_funds,
+                        105 => &mut add_prestige,
+                        106 => &mut add_activity,
+                        107 => &mut add_contribution,
                         _ => return Err(DbError::Rejected),
-                    }
-                    let available: i64 = conn.query_row(
-                        "SELECT amount FROM currency WHERE role_id = ?1 AND entry = ?2",
-                        (role_id, entry),
-                        |row| row.get(0),
-                    )?;
-                    if available < *count {
-                        return Err(DbError::Rejected);
-                    }
+                    };
+                    *total = total.checked_add(count).ok_or(DbError::Rejected)?;
+                    let aggregated = totals.entry(entry).or_insert(0_i64);
+                    *aggregated = aggregated.checked_add(count).ok_or(DbError::Rejected)?;
                 }
                 let funds = funds.checked_add(add_funds).ok_or(DbError::Rejected)?;
                 let prestige = prestige.checked_add(add_prestige).ok_or(DbError::Rejected)?;
@@ -1204,11 +1178,25 @@ impl GuildStore {
                 let cur_activity = cur_activity
                     .checked_add(add_activity)
                     .ok_or(DbError::Rejected)?;
-                for (entry, count) in &amounts {
-                    conn.execute(
-                        "UPDATE currency SET amount = amount - ?1 WHERE role_id = ?2 AND entry = ?3",
+                for (entry, count) in &totals {
+                    let available: i64 = conn.query_row(
+                        "SELECT amount FROM currency WHERE role_id = ?1 AND entry = ?2",
+                        (role_id, entry),
+                        |row| row.get(0),
+                    )?;
+                    if available < *count {
+                        return Err(DbError::Rejected);
+                    }
+                }
+                for (entry, count) in &totals {
+                    let changed = conn.execute(
+                        "UPDATE currency SET amount = amount - ?1
+                         WHERE role_id = ?2 AND entry = ?3 AND amount >= ?1",
                         (count, role_id, entry),
                     )?;
+                    if changed != 1 {
+                        return Err(DbError::Rejected);
+                    }
                 }
                 conn.execute(
                     "UPDATE guild SET activity_week = ?1, cur_activity = ?2, last_activity = ?3,
@@ -1795,6 +1783,57 @@ impl GuildStore {
     }
 }
 
+fn leave_tx(conn: &rusqlite::Connection, role_id: i64) -> Result<Option<GuildLeave>, DbError> {
+    let member: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT guild_id, official FROM guild_member WHERE role_id = ?1",
+            [role_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((guild_id, official)) = member else {
+        return Ok(None);
+    };
+    conn.execute("DELETE FROM guild_member WHERE role_id = ?1", [role_id])?;
+    conn.execute("UPDATE role SET guild_id = 0 WHERE id = ?1", [role_id])?;
+    let remaining: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM guild_member WHERE guild_id = ?1",
+        [guild_id],
+        |row| row.get(0),
+    )?;
+    if remaining == 0 {
+        conn.execute("DELETE FROM guild WHERE id = ?1", [guild_id])?;
+        return Ok(Some(GuildLeave {
+            guild_id,
+            disbanded: true,
+            new_leader: None,
+        }));
+    }
+    let mut new_leader = None;
+    if official == 1 {
+        let next: i64 = conn.query_row(
+            "SELECT role_id FROM guild_member WHERE guild_id = ?1
+             ORDER BY joined, role_id LIMIT 1",
+            [guild_id],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            "UPDATE guild SET leader_id = ?1 WHERE id = ?2",
+            (next, guild_id),
+        )?;
+        conn.execute(
+            "UPDATE guild_member SET official = 1 WHERE role_id = ?1",
+            [next],
+        )?;
+        new_leader = Some(next);
+    }
+    Ok(Some(GuildLeave {
+        guild_id,
+        disbanded: false,
+        new_leader,
+    }))
+}
+
 fn guild_founding_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GuildFoundingRow> {
     Ok(GuildFoundingRow {
         guild: GuildRow {
@@ -1930,14 +1969,14 @@ fn refund_item(
     )?;
     conn.execute(
         "INSERT INTO item(role_id, guid, entry, stack, pack, sort, expire_tm, is_locked, grid)
-         VALUES(?1, ?2, ?3, ?4, 0, ?5, 0, 0, 0)",
+         VALUES(?1, ?2, ?3, ?4, 1, ?5, 0, 0, 0)",
         (role_id, guid, entry, stack, sort),
     )?;
     Ok(crate::roles::ItemRow {
         guid,
         entry,
         stack,
-        pack: 0,
+        pack: 1,
         sort,
         expire_tm: 0,
         is_locked: false,
@@ -2077,7 +2116,7 @@ mod tests {
             guid,
             entry,
             stack,
-            pack: 0,
+            pack: 1,
             sort,
             expire_tm: 0,
             is_locked: false,
@@ -2156,7 +2195,7 @@ mod tests {
             guid,
             entry: 501,
             stack,
-            pack: 0,
+            pack: 1,
             sort: guid,
             expire_tm: 0,
             is_locked: false,
@@ -2407,6 +2446,156 @@ mod tests {
             .await
             .is_err());
         assert_eq!(roles.load_currency(ids[0]).await.unwrap(), vec![(106, 5)]);
+        drop(store);
+        drop(roles);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn guild_currency_deposit_aggregates_duplicates_before_validation() {
+        let (dir, roles, ids) = fixture_many(1).await;
+        let store = GuildStore::new(roles.db().clone());
+        let guild_id = store
+            .create(
+                ids[0],
+                "DuplicateGuild".into(),
+                1000,
+                10,
+                100,
+                String::new(),
+                vec![],
+                1,
+            )
+            .await
+            .unwrap();
+        roles
+            .save_bag(ids[0], vec![], vec![(104, 12), (106, 10)])
+            .await
+            .unwrap();
+        assert!(store
+            .deposit_guild_currencies(
+                ids[0],
+                guild_id,
+                vec![(104, 7), (104, 6), (106, 6), (106, 6)],
+                1000,
+                930,
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            roles.load_currency(ids[0]).await.unwrap(),
+            vec![(104, 12), (106, 10)]
+        );
+        assert_eq!(store.guild_resources(guild_id).await.unwrap(), (0, 0, 0));
+        assert_eq!(
+            store.guild_activity(guild_id, 1000, 930).await.unwrap(),
+            (0, 0)
+        );
+
+        store
+            .deposit_guild_currencies(
+                ids[0],
+                guild_id,
+                vec![(104, 7), (104, 5), (106, 6), (106, 4)],
+                1000,
+                930,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.guild_resources(guild_id).await.unwrap(), (12, 0, 0));
+        assert_eq!(
+            store.guild_activity(guild_id, 1000, 930).await.unwrap(),
+            (10, 0)
+        );
+        assert_eq!(
+            roles.load_currency(ids[0]).await.unwrap(),
+            vec![(104, 0), (106, 0)]
+        );
+
+        roles
+            .save_bag(ids[0], vec![], vec![(104, i64::MAX)])
+            .await
+            .unwrap();
+        assert!(store
+            .deposit_guild_currencies(ids[0], guild_id, vec![(104, i64::MAX), (104, 1)], 1000, 930,)
+            .await
+            .is_err());
+        assert_eq!(
+            roles.load_currency(ids[0]).await.unwrap(),
+            vec![(104, i64::MAX)]
+        );
+        assert_eq!(store.guild_resources(guild_id).await.unwrap(), (12, 0, 0));
+        drop(store);
+        drop(roles);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn kick_requires_target_membership_in_the_actors_guild() {
+        let (dir, roles, ids) = fixture_many(4).await;
+        let (founder, target, other_founder, other_target) = (ids[0], ids[1], ids[2], ids[3]);
+        let store = GuildStore::new(roles.db().clone());
+        let guild_id = store
+            .create(
+                founder,
+                "KickGuild".into(),
+                1000,
+                10,
+                100,
+                String::new(),
+                vec![],
+                1,
+            )
+            .await
+            .unwrap();
+        let other_guild = store
+            .create(
+                other_founder,
+                "OtherKickGuild".into(),
+                1000,
+                10,
+                100,
+                String::new(),
+                vec![],
+                1,
+            )
+            .await
+            .unwrap();
+        store
+            .add_member(guild_id, target, "Target".into(), 1000, 10, 90, 2)
+            .await
+            .unwrap();
+        store
+            .add_member(
+                other_guild,
+                other_target,
+                "OtherTarget".into(),
+                1000,
+                10,
+                90,
+                2,
+            )
+            .await
+            .unwrap();
+
+        assert!(store.kick(other_guild, target).await.is_err());
+        assert_eq!(
+            store.for_role(target).await.unwrap().unwrap().0.id,
+            guild_id
+        );
+        assert!(store.kick(guild_id, other_target).await.is_err());
+        assert_eq!(
+            store.for_role(other_target).await.unwrap().unwrap().0.id,
+            other_guild
+        );
+        assert!(store.kick(guild_id, 999_999).await.is_err());
+
+        let left = store.kick(guild_id, target).await.unwrap().unwrap();
+        assert_eq!(left.guild_id, guild_id);
+        assert!(!left.disbanded);
+        assert!(store.for_role(target).await.unwrap().is_none());
+        assert_eq!(store.members(guild_id).await.unwrap().len(), 1);
+        assert!(store.leave(target).await.unwrap().is_none());
         drop(store);
         drop(roles);
         let _ = std::fs::remove_dir_all(dir);

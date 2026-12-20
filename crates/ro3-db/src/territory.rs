@@ -68,6 +68,7 @@ pub struct TerritoryRewardPayload {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerritoryRewardRow {
+    pub zone_id: i32,
     pub instance_id: i64,
     pub role_id: i64,
     pub payload: Vec<u8>,
@@ -142,24 +143,43 @@ impl TerritoryStore {
     pub async fn capture_with_rewards(
         &self,
         zone_id: i32,
+        instance_id: i64,
         guild_id: i64,
         rewards: Vec<(i64, TerritoryRewardPayload)>,
         now: i64,
     ) -> Result<(), DbError> {
-        self.settle_with_rewards(zone_id, Some(guild_id), rewards, now)
+        self.settle_with_rewards(zone_id, instance_id, Some(guild_id), rewards, now)
             .await
     }
 
-    /// Atomically stores a battle result and its reward outbox. `None` keeps the incumbent.
+    /// Atomically stores a battle result and its durable reward outbox. `None` keeps
+    /// the incumbent. Instance and zone IDs are distinct: a later instance in the
+    /// same zone cannot overwrite an earlier unclaimed reward, and a replay of an
+    /// already-claimed instance cannot grant it again.
+    #[allow(clippy::too_many_arguments)]
     pub async fn settle_with_rewards(
         &self,
         zone_id: i32,
+        instance_id: i64,
         winner: Option<i64>,
         rewards: Vec<(i64, TerritoryRewardPayload)>,
         now: i64,
     ) -> Result<(), DbError> {
+        if zone_id <= 0 || instance_id <= 0 {
+            return Err(DbError::Rejected);
+        }
         self.db
             .write(move |conn| {
+                let bound_zone: Option<i32> = conn
+                    .query_row(
+                        "SELECT zone_id FROM territory_reward WHERE instance_id = ?1 LIMIT 1",
+                        [instance_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if bound_zone.is_some_and(|bound| bound != zone_id) {
+                    return Err(DbError::Rejected);
+                }
                 if let Some(guild_id) = winner {
                     if guild_id < 0 {
                         return Err(DbError::Rejected);
@@ -179,9 +199,10 @@ impl TerritoryStore {
                     let encoded = serde_json::to_vec(&payload)
                         .map_err(|error| DbError::Mailbox(error.to_string()))?;
                     conn.execute(
-                        "INSERT OR REPLACE INTO territory_reward(instance_id, role_id, payload, created)
-                         VALUES(?1, ?2, ?3, ?4)",
-                        (zone_id, role_id, encoded, now),
+                        "INSERT OR IGNORE INTO territory_reward(
+                            zone_id, instance_id, role_id, payload, created, claimed
+                         ) VALUES(?1, ?2, ?3, ?4, ?5, 0)",
+                        (zone_id, instance_id, role_id, encoded, now),
                     )?;
                 }
                 Ok(())
@@ -196,15 +217,16 @@ impl TerritoryStore {
         self.db
             .read(move |conn| {
                 let mut statement = conn.prepare(
-                    "SELECT instance_id, role_id, payload, created FROM territory_reward
-                     WHERE role_id = ?1 ORDER BY instance_id",
+                    "SELECT zone_id, instance_id, role_id, payload, created FROM territory_reward
+                     WHERE role_id = ?1 AND claimed = 0 ORDER BY zone_id, instance_id",
                 )?;
                 let rows = statement.query_map([role_id], |row| {
                     Ok(TerritoryRewardRow {
-                        instance_id: row.get(0)?,
-                        role_id: row.get(1)?,
-                        payload: row.get(2)?,
-                        created: row.get(3)?,
+                        zone_id: row.get(0)?,
+                        instance_id: row.get(1)?,
+                        role_id: row.get(2)?,
+                        payload: row.get(3)?,
+                        created: row.get(4)?,
                     })
                 })?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -934,6 +956,21 @@ mod tests {
         .unwrap();
     }
 
+    fn reward_payload(exp: i64) -> TerritoryRewardPayload {
+        TerritoryRewardPayload {
+            level: 1,
+            exp,
+            job_level: 1,
+            job_exp: 0,
+            items: Vec::new(),
+            currency: Vec::new(),
+            delta_version: 1,
+            rewards: HashMap::new(),
+            granted_exp: exp,
+            granted_job_exp: 0,
+        }
+    }
+
     #[tokio::test]
     async fn ownership_updates_are_atomic_and_survive_reopen() {
         let dir = std::env::temp_dir().join(format!(
@@ -1411,14 +1448,13 @@ mod tests {
             granted_job_exp: 0,
         };
         store
-            .settle_with_rewards(2, None, vec![(role, payload)], 200)
+            .settle_with_rewards(2, 9_002, None, vec![(role, payload)], 200)
             .await
             .unwrap();
         assert_eq!(store.owners().await.unwrap()[0].guild_id, 10);
-        assert_eq!(
-            store.pending_territory_rewards(role).await.unwrap().len(),
-            1
-        );
+        let pending = store.pending_territory_rewards(role).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!((pending[0].zone_id, pending[0].instance_id), (2, 9_002));
         drop(store);
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
@@ -1443,7 +1479,7 @@ mod tests {
                 guid: 1,
                 entry: 501,
                 stack: 2,
-                pack: 0,
+                pack: 1,
                 sort: 1,
                 expire_tm: 0,
                 is_locked: false,
@@ -1458,7 +1494,7 @@ mod tests {
             granted_job_exp: 0,
         };
         store
-            .capture_with_rewards(2, 10, vec![(role, payload.clone())], 100)
+            .capture_with_rewards(2, 9_002, 10, vec![(role, payload.clone())], 100)
             .await
             .unwrap();
         assert_eq!(
@@ -1467,7 +1503,7 @@ mod tests {
         );
         let roles = RoleStore::new(db.clone(), 6);
         roles
-            .save_territory_reward(2, role, payload.clone())
+            .save_territory_reward(2, 9_002, role, payload.clone())
             .await
             .unwrap();
         assert!(store
@@ -1483,13 +1519,181 @@ mod tests {
         assert_eq!(roles.load_items(role).await.unwrap(), payload.items);
         assert_eq!(roles.load_currency(role).await.unwrap(), payload.currency);
         assert!(roles
-            .save_territory_reward(2, role, payload.clone())
+            .save_territory_reward(2, 9_002, role, payload.clone())
             .await
             .is_err());
         assert_eq!(roles.load_items(role).await.unwrap(), payload.items);
         drop(store);
         drop(roles);
         drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn reward_settlement_preserves_instances_and_blocks_claim_replays() {
+        let (dir, db, guilds) = fixture(1).await;
+        let role = GuildStore::new(db.clone())
+            .get(guilds[0])
+            .await
+            .unwrap()
+            .unwrap()
+            .leader_id;
+        let store = TerritoryStore::new(db.clone());
+        store
+            .settle_with_rewards(2, 100, None, vec![(role, reward_payload(10))], 100)
+            .await
+            .unwrap();
+        // Replaying before a claim keeps the original roll and creation time.
+        store
+            .settle_with_rewards(2, 100, None, vec![(role, reward_payload(999))], 200)
+            .await
+            .unwrap();
+        // A later instance in the same zone adds an entitlement instead of replacing it.
+        store
+            .settle_with_rewards(2, 101, None, vec![(role, reward_payload(20))], 300)
+            .await
+            .unwrap();
+        let pending = store.pending_territory_rewards(role).await.unwrap();
+        assert_eq!(
+            pending
+                .iter()
+                .map(|row| (row.zone_id, row.instance_id, row.created))
+                .collect::<Vec<_>>(),
+            vec![(2, 100, 100), (2, 101, 300)]
+        );
+        assert_eq!(
+            serde_json::from_slice::<TerritoryRewardPayload>(&pending[0].payload)
+                .unwrap()
+                .exp,
+            10
+        );
+
+        let roles = RoleStore::new(db.clone(), 6);
+        roles
+            .save_territory_reward(2, 100, role, reward_payload(10))
+            .await
+            .unwrap();
+        store
+            .settle_with_rewards(2, 100, None, vec![(role, reward_payload(999))], 400)
+            .await
+            .unwrap();
+        let pending = store.pending_territory_rewards(role).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].instance_id, 101);
+        assert_eq!(roles.get(role).await.unwrap().unwrap().exp, 10);
+
+        roles
+            .save_territory_reward(2, 101, role, reward_payload(20))
+            .await
+            .unwrap();
+        assert!(store
+            .pending_territory_rewards(role)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(roles.get(role).await.unwrap().unwrap().exp, 20);
+        assert!(roles
+            .save_territory_reward(2, 101, role, reward_payload(20))
+            .await
+            .is_err());
+        assert!(store
+            .settle_with_rewards(3, 100, None, vec![(role, reward_payload(30))], 500)
+            .await
+            .is_err());
+
+        drop(store);
+        drop(roles);
+        drop(db);
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("territory.db"))).unwrap());
+        let store = TerritoryStore::new(db.clone());
+        store
+            .settle_with_rewards(2, 100, None, vec![(role, reward_payload(999))], 600)
+            .await
+            .unwrap();
+        assert!(store
+            .pending_territory_rewards(role)
+            .await
+            .unwrap()
+            .is_empty());
+        let retained: i32 = db
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM territory_reward
+                     WHERE zone_id = 2 AND instance_id = 100 AND role_id = ?1 AND claimed = 1",
+                    [role],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(retained, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn v52_migration_preserves_legacy_unclaimed_rewards_with_distinct_ids() {
+        let (dir, db, guilds) = fixture(1).await;
+        let role = GuildStore::new(db.clone())
+            .get(guilds[0])
+            .await
+            .unwrap()
+            .unwrap()
+            .leader_id;
+        let payload = reward_payload(10);
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let expected_bytes = bytes.clone();
+        db.write(move |conn| {
+            conn.execute_batch(
+                "DROP TABLE territory_reward;
+                 CREATE TABLE territory_reward(
+                     instance_id INTEGER NOT NULL,
+                     role_id INTEGER NOT NULL,
+                     payload BLOB NOT NULL,
+                     created INTEGER NOT NULL,
+                     PRIMARY KEY(instance_id, role_id)
+                 );
+                 PRAGMA user_version = 51;",
+            )?;
+            conn.execute(
+                "INSERT INTO territory_reward(instance_id, role_id, payload, created)
+                 VALUES(2, ?1, ?2, 123)",
+                rusqlite::params![role, bytes],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(db);
+
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("territory.db"))).unwrap());
+        let store = TerritoryStore::new(db.clone());
+        let pending = store.pending_territory_rewards(role).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!((pending[0].zone_id, pending[0].instance_id), (2, -2));
+        assert_eq!(pending[0].payload, expected_bytes);
+        assert_eq!(pending[0].created, 123);
+        // The migrated synthetic instance ID remains claimable.
+        RoleStore::new(db.clone(), 6)
+            .save_territory_reward(2, -2, role, payload)
+            .await
+            .unwrap();
+        assert!(store
+            .pending_territory_rewards(role)
+            .await
+            .unwrap()
+            .is_empty());
+        let retained: i32 = db
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT claimed FROM territory_reward
+                     WHERE zone_id = 2 AND instance_id = -2 AND role_id = ?1",
+                    [role],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(retained, 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 use crate::{Db, DbError};
@@ -100,6 +101,13 @@ impl PartyStore {
         self.db
             .write(move |conn| {
                 let tx = conn;
+                let current: Option<i64> = tx
+                    .query_row(
+                        "SELECT revision FROM party WHERE team_id = ?1",
+                        [team_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
                 if let Some(row) = party.as_mut() {
                     if row.members.is_empty() || row.members.len() > PARTY_CAPACITY {
                         return Err(DbError::InvalidParty("capacity must be 1..=5".into()));
@@ -107,48 +115,41 @@ impl PartyStore {
                     if !row.members.iter().any(|member| member.guid == row.leader) {
                         return Err(DbError::InvalidParty("leader is not a member".into()));
                     }
-                    let current: i64 = tx.query_row(
-                        "SELECT revision FROM party WHERE team_id = ?1",
-                        [team_id],
-                        |row| row.get(0),
-                    ).or_else(|error| match error {
-                        rusqlite::Error::QueryReturnedNoRows => Ok(0),
-                        error => Err(error),
-                    })?;
-                    if expected_revision.unwrap_or(current) != current {
-                        return Err(DbError::PartyConflict(row.team_id));
-                    }
-                    row.revision = current + 1;
-                    let is_new = current == 0;
-                    if is_new {
-                        let key = "party_next_id";
-                        let next: i64 = tx.query_row(
-                            "SELECT value FROM server_state WHERE key = ?1", [key],
-                            |row| row.get::<_, String>(0).and_then(|value| value.parse().map_err(|_| rusqlite::Error::InvalidQuery)),
-                        ).unwrap_or((1_i64 << 24) + 1);
-                        if next <= 0 {
-                            return Err(DbError::InvalidParty("invalid party id allocator".into()));
+                    match current {
+                        Some(revision) if revision > 0 && expected_revision == Some(revision) => {
+                            row.revision = revision + 1;
+                            tx.execute(
+                                "UPDATE party SET revision = ?2, leader = ?3, created = ?4, target_id = ?5, \
+                                 min_battle_point = ?6, description = ?7, area = ?8, play_book_id = ?9 \
+                                 WHERE team_id = ?1",
+                                (row.team_id, row.revision, row.leader, row.created, row.target_id,
+                                 row.min_battle_point, &row.description, &row.area, row.play_book_id),
+                            )?;
+                            tx.execute("DELETE FROM party_member WHERE team_id = ?1", [row.team_id])?;
                         }
-                        row.team_id = next;
-                        tx.execute("INSERT INTO server_state(key, value) VALUES(?1, ?2) \
-                                    ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                                   (key, (next + 1).to_string()))?;
-                        tx.execute(
-                            "INSERT INTO party(team_id, revision, leader, created, target_id, \
-                             min_battle_point, description, area, play_book_id) \
-                             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                            (row.team_id, row.revision, row.leader, row.created, row.target_id,
-                             row.min_battle_point, &row.description, &row.area, row.play_book_id),
-                        )?;
-                    } else {
-                        tx.execute(
-                            "UPDATE party SET revision = ?2, leader = ?3, created = ?4, target_id = ?5, \
-                             min_battle_point = ?6, description = ?7, area = ?8, play_book_id = ?9 \
-                             WHERE team_id = ?1",
-                            (row.team_id, row.revision, row.leader, row.created, row.target_id,
-                             row.min_battle_point, &row.description, &row.area, row.play_book_id),
-                        )?;
-                        tx.execute("DELETE FROM party_member WHERE team_id = ?1", [row.team_id])?;
+                        None if expected_revision.is_none_or(|revision| revision == 0) => {
+                            let key = "party_next_id";
+                            let next: i64 = tx.query_row(
+                                "SELECT value FROM server_state WHERE key = ?1", [key],
+                                |row| row.get::<_, String>(0).and_then(|value| value.parse().map_err(|_| rusqlite::Error::InvalidQuery)),
+                            ).unwrap_or((1_i64 << 24) + 1);
+                            if next <= 0 {
+                                return Err(DbError::InvalidParty("invalid party id allocator".into()));
+                            }
+                            row.team_id = next;
+                            row.revision = 1;
+                            tx.execute("INSERT INTO server_state(key, value) VALUES(?1, ?2) \
+                                        ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                                       (key, (next + 1).to_string()))?;
+                            tx.execute(
+                                "INSERT INTO party(team_id, revision, leader, created, target_id, \
+                                 min_battle_point, description, area, play_book_id) \
+                                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                (row.team_id, row.revision, row.leader, row.created, row.target_id,
+                                 row.min_battle_point, &row.description, &row.area, row.play_book_id),
+                            )?;
+                        }
+                        _ => return Err(DbError::PartyConflict(team_id)),
                     }
                     for (index, member) in row.members.iter().enumerate() {
                         tx.execute(
@@ -159,14 +160,14 @@ impl PartyStore {
                         )?;
                     }
                 } else {
-                    let revision: i64 = tx.query_row(
-                        "SELECT revision FROM party WHERE team_id = ?1", [team_id], |row| row.get(0),
-                    )?;
-                    if expected_revision != Some(revision) {
-                        return Err(DbError::PartyConflict(team_id));
+                    match current {
+                        Some(revision) if revision > 0 && expected_revision == Some(revision) => {
+                            tx.execute("DELETE FROM party_member WHERE team_id = ?1", [team_id])?;
+                            tx.execute("DELETE FROM party WHERE team_id = ?1", [team_id])?;
+                        }
+                        None if expected_revision.is_none_or(|revision| revision == 0) => {}
+                        _ => return Err(DbError::PartyConflict(team_id)),
                     }
-                    tx.execute("DELETE FROM party_member WHERE team_id = ?1", [team_id])?;
-                    tx.execute("DELETE FROM party WHERE team_id = ?1", [team_id])?;
                 }
                 Ok(party)
             })
@@ -290,6 +291,48 @@ mod tests {
         assert!(store.load_all().await.unwrap().is_empty());
         drop(store);
         drop(reopened);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn none_and_zero_revisions_only_create_absent_parties() {
+        let (path, _db, store) = fixture().await;
+        assert!(matches!(
+            store.commit(0, Some(party(vec![member(1)])), Some(1)).await,
+            Err(DbError::PartyConflict(_))
+        ));
+        let created = store
+            .commit(0, Some(party(vec![member(1), member(2)])), Some(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(created.revision, 1);
+        for expected in [None, Some(0)] {
+            assert!(matches!(
+                store
+                    .commit(created.team_id, Some(created.clone()), expected)
+                    .await,
+                Err(DbError::PartyConflict(_))
+            ));
+            assert!(matches!(
+                store.commit(created.team_id, None, expected).await,
+                Err(DbError::PartyConflict(_))
+            ));
+        }
+        assert_eq!(store.load_all().await.unwrap(), vec![created.clone()]);
+        store.commit(created.team_id, None, Some(1)).await.unwrap();
+        assert!(store.load_all().await.unwrap().is_empty());
+        assert!(store
+            .commit(created.team_id, None, None)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .commit(created.team_id, None, Some(0))
+            .await
+            .unwrap()
+            .is_none());
+        drop(store);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

@@ -5,7 +5,7 @@
 //! and all role point totals from one committed world snapshot. Missing sources,
 //! empty epochs, corrupt data, and failed loads fail closed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,9 @@ pub const BATTLE_GLORY_BOARD: i32 = 2102;
 /// `RankService.FullRankMax`: 2102 has no config row and uses the inferred 3000.
 const BATTLE_GLORY_DEFAULT_LIMIT: i64 = 3000;
 const SNAPSHOT_TTL: Duration = Duration::from_secs(30);
+/// Bound the work and response size of `queryUserRank`. The first distinct valid
+/// ids retain caller order; malformed and repeated ids do not consume the cap.
+const MAX_QUERY_USER_IDS: usize = 500;
 
 /// One committed Battle Merit source snapshot. The repository owns epoch
 /// resolution and decoding; Micro only applies the upstream board projection.
@@ -60,6 +63,15 @@ pub struct RankSnapshot {
 
 impl RankSnapshot {
     fn new(mut rows: Vec<RankEntry>) -> Self {
+        // Equipment item GUIDs are only unique within a role, while the protocol
+        // exposes the bare GUID as UserId. A colliding GUID cannot identify one
+        // role unambiguously, so suppress every row for that GUID rather than
+        // letting the rank index overwrite one role with another role's row.
+        let mut occurrences = HashMap::<i64, usize>::new();
+        for row in &rows {
+            *occurrences.entry(row.guid).or_default() += 1;
+        }
+        rows.retain(|row| occurrences.get(&row.guid) == Some(&1));
         rows.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.guid.cmp(&b.guid)));
         let ranks = rows
             .iter()
@@ -308,12 +320,9 @@ impl RankService {
         let snapshot = self.glory_snapshot().await?;
         let count = snapshot.rows.len();
         let mut rows = Vec::new();
-        if let Some(ids) = arg(params, 1, "UserIds").and_then(Value::as_array) {
-            for id in ids {
-                let Some(id) = integer(id) else { continue };
-                if let Some(index) = snapshot.ranks.get(&id) {
-                    rows.push(row_value(&snapshot.rows[*index], *index + 1));
-                }
+        for id in query_user_ids(params) {
+            if let Some(index) = snapshot.ranks.get(&id) {
+                rows.push(row_value(&snapshot.rows[*index], *index + 1));
             }
         }
         Ok(reply(rows, count))
@@ -404,12 +413,9 @@ impl RankService {
         let snapshot = self.snapshot().await?;
         let count = snapshot.rows.len();
         let mut rows = Vec::new();
-        if let Some(ids) = arg(params, 1, "UserIds").and_then(Value::as_array) {
-            for id in ids {
-                let Some(id) = integer(id) else { continue };
-                if let Some(index) = snapshot.ranks.get(&id) {
-                    rows.push(row_value(&snapshot.rows[*index], *index + 1));
-                }
+        for id in query_user_ids(params) {
+            if let Some(index) = snapshot.ranks.get(&id) {
+                rows.push(row_value(&snapshot.rows[*index], *index + 1));
             }
         }
         Ok(reply(rows, count))
@@ -489,6 +495,25 @@ fn integer(value: &Value) -> Option<i64> {
         Value::String(text) => text.as_str()?.parse().ok(),
         _ => None,
     }
+}
+
+fn query_user_ids(params: &Value) -> Vec<i64> {
+    let Some(ids) = arg(params, 1, "UserIds").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::with_capacity(ids.len().min(MAX_QUERY_USER_IDS));
+    let mut accepted = Vec::with_capacity(ids.len().min(MAX_QUERY_USER_IDS));
+    for value in ids {
+        let Some(id) = integer(value) else { continue };
+        if !seen.insert(id) {
+            continue;
+        }
+        accepted.push(id);
+        if accepted.len() == MAX_QUERY_USER_IDS {
+            break;
+        }
+    }
+    accepted
 }
 
 fn reply(rows: Vec<Value>, count: usize) -> Value {
@@ -734,6 +759,17 @@ mod tests {
         ])
     }
 
+    fn equipment_query_params(ids: &[i64]) -> Value {
+        Value::Array(vec![
+            Value::String("1:1401".into()),
+            Value::Array(
+                ids.iter()
+                    .map(|id| Value::String(id.to_string().into()))
+                    .collect(),
+            ),
+        ])
+    }
+
     fn glory_surrounding_params(id: i64, before: i64, after: i64) -> Value {
         Value::Map(vec![
             (key("RankId"), Value::String("1:2102".into())),
@@ -854,6 +890,51 @@ mod tests {
                 .map(|row| map_get(row, "Rank").unwrap().as_i64().unwrap())
                 .collect::<Vec<_>>(),
             vec![1, 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn rank_queries_deduplicate_and_cap_user_ids() {
+        let total = i64::try_from(MAX_QUERY_USER_IDS).unwrap() + 25;
+        let (fixture, _) = fixture_with_glory(GloryRankSource {
+            epoch: "season:101".into(),
+            role_points: (1..=total).map(|id| (id, id)).collect(),
+        })
+        .await;
+        let conn = connection();
+        let state = service_state(&fixture);
+        let reply = fixture
+            .service
+            .invoke(
+                &conn,
+                &state,
+                "queryUserRank",
+                &glory_query_params(&[3, 3, 2, 1, 2]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&reply).iter().map(row_user_id).collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
+
+        let requested = (1..=total).collect::<Vec<_>>();
+        let reply = fixture
+            .service
+            .invoke(
+                &conn,
+                &state,
+                "queryUserRank",
+                &glory_query_params(&requested),
+            )
+            .await
+            .unwrap();
+        assert_eq!(count(&reply), usize::try_from(total).unwrap());
+        assert_eq!(rows(&reply).len(), MAX_QUERY_USER_IDS);
+        assert_eq!(row_user_id(rows(&reply).first().unwrap()), 1);
+        assert_eq!(
+            row_user_id(rows(&reply).last().unwrap()),
+            i64::try_from(MAX_QUERY_USER_IDS).unwrap()
         );
     }
 
@@ -1082,6 +1163,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rank_equipment_suppresses_guids_shared_across_roles() {
+        let fixture = fixture().await;
+        let other = fixture
+            .roles
+            .create(NewRole {
+                account: "other",
+                area: 1,
+                name: "OtherHero",
+                sex: 1,
+                career: 1000,
+                hair: 0,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap()
+            .id;
+        save(
+            &fixture,
+            vec![item(7, 605, true, 1, 2), item(1, 605, true, 1, 1)],
+        )
+        .await;
+        fixture
+            .roles
+            .save_bag(
+                other,
+                vec![item(7, 605, true, 1, 9), item(2, 605, true, 2, 1)],
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let conn = connection();
+        let state = service_state(&fixture);
+
+        let range = fixture
+            .service
+            .invoke(&conn, &state, "rangeUserRank", &range_params(1, 200))
+            .await
+            .unwrap();
+        assert_eq!(count(&range), 2);
+        assert_eq!(
+            rows(&range).iter().map(row_user_id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        let query = fixture
+            .service
+            .invoke(
+                &conn,
+                &state,
+                "queryUserRank",
+                &equipment_query_params(&[7, 1, 2, 7]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(count(&query), 2);
+        assert_eq!(
+            rows(&query).iter().map(row_user_id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        for (row, expected_role) in rows(&query).iter().zip([fixture.role_id, other]) {
+            let data =
+                LeaderBoardUserDada::decode(map_get(row, "GameData").unwrap().as_slice().unwrap())
+                    .unwrap();
+            let Some(leader_board_user_dada::Val::EquipMetaData(equip)) = data.val else {
+                panic!("missing equip metadata")
+            };
+            assert_eq!(equip.user_id, expected_role);
+        }
+
+        fixture.service.invalidate();
+        let rebuilt = fixture
+            .service
+            .invoke(&conn, &state, "rangeUserRank", &range_params(1, 200))
+            .await
+            .unwrap();
+        assert_eq!(count(&range), count(&rebuilt));
+        assert_eq!(
+            rows(&range)
+                .iter()
+                .map(|row| (
+                    row_user_id(row),
+                    map_get(row, "Rank").unwrap().as_i64().unwrap(),
+                    row_values(row),
+                ))
+                .collect::<Vec<_>>(),
+            rows(&rebuilt)
+                .iter()
+                .map(|row| (
+                    row_user_id(row),
+                    map_get(row, "Rank").unwrap().as_i64().unwrap(),
+                    row_values(row),
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
     async fn rank_equipment_query_and_surrounding_are_contiguous() {
         let fixture = fixture().await;
         save(
@@ -1109,6 +1286,20 @@ mod tests {
         assert_eq!(
             map_get(&rows(&reply)[0], "Rank").unwrap().as_i64().unwrap(),
             2
+        );
+        let duplicate = fixture
+            .service
+            .invoke(
+                &conn,
+                &state,
+                "queryUserRank",
+                &equipment_query_params(&[2, 2, 1, 2]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&duplicate).iter().map(row_user_id).collect::<Vec<_>>(),
+            vec![2, 1]
         );
         let unknown = Value::Array(vec![
             Value::String("1:1401".into()),

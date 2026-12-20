@@ -24,7 +24,12 @@ pub struct MsgCatalog {
 impl MsgCatalog {
     pub fn load(root: &Path) -> Self {
         let path = root.join("msgtable.tsv");
-        let text = match std::fs::read_to_string(&path) {
+        let text = match crate::read_regular_file(&path, crate::MAX_DATA_FILE_BYTES).and_then(
+            |bytes| {
+                String::from_utf8(bytes)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+            },
+        ) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 warn!(

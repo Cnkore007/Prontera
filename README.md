@@ -7,7 +7,7 @@ Prontera 是面向 *Ragnarok Online 3: Genesis* 协议的独立 Rust 游戏服�
 ## v0.0.1 亮点
 
 - 12 个 crate 组成的模块化 Rust 工作区，主服务端输出单一可执行文件 `prontera-server`，测试机器人输出 `prontera-bot`。
-- 玩家角色 ID 自增下限提升至 `100_000_001`（数据库 Schema v51），与客户端本地 NPC ID（`1, 2, 3, ...`）及服务端 NPC/怪物命名空间（`1 << 40` / `1 << 41`）彻底隔离。
+- 玩家角色 ID 自增下限提升至 `100_000_001`（数据库 Schema v52），与客户端本地 NPC ID（`1, 2, 3, ...`）及服务端 NPC/怪物命名空间（`1 << 40` / `1 << 41`）彻底隔离。
 - 怪物刷怪坐标自动吸附至导航网格可行走高度（`walk_height`），避免平层场景编辑器坐标导致的怪物浮空。
 - 重连任务快照同步改为 `DbTaskInfoIncrement`（`sync_all_mark = true`）格式，与客户端协议预期一致。
 - 运维面与配置命名统一为 `prontera.toml`、`prontera.db`、`/prontera/*`、`x-prontera-operator` 与 `PRONTERA_OPERATOR_TOKEN`。
@@ -34,7 +34,7 @@ Prontera 是面向 *Ragnarok Online 3: Genesis* 协议的独立 Rust 游戏服�
 | `ro3-private-files` | 私钥与敏感运行文件权限保护 |
 | `ro3-net` | TCP 帧编解码、背压、会话与网络计数器 |
 | `ro3-metrics` | 固定直方图与消息指标快照 |
-| `ro3-db` | SQLite WAL 持久化与 Schema 迁移（v51） |
+| `ro3-db` | SQLite WAL 持久化与 Schema 迁移（v52） |
 | `ro3-data` | 游戏配置表、场景编辑器、导航网格、本地化覆盖层与 `l10n` 工具 |
 | `ro3-http` | 登录、区服列表、公钥分发与运维 HTTP 接口 |
 | `ro3-micro` | MicroGate（邮件、社交、排行榜等微服务） |

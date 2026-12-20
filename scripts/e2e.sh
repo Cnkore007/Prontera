@@ -481,11 +481,13 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 curl -sf "http://127.0.0.1:$http_port/prontera/status" >/dev/null
+# Inspect the live WAL database read-only: a read-write Python SQLite connection may
+# checkpoint and unlink the WAL on close while the server still holds it open.
 python3 -I - "$tmp/data/prontera.db" > "$tmp/server-open-time" <<'PY'
 import sqlite3
 import sys
 
-conn = sqlite3.connect(sys.argv[1])
+conn = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 row = conn.execute(
     "SELECT value FROM server_state WHERE key='server_open_time_secs'"
 ).fetchone()
@@ -1111,7 +1113,7 @@ python3 -I - "$tmp/data/prontera.db" "$tmp/server-open-time" <<'PY'
 import sqlite3
 import sys
 
-conn = sqlite3.connect(sys.argv[1])
+conn = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 row = conn.execute(
     "SELECT value FROM server_state WHERE key='server_open_time_secs'"
 ).fetchone()
@@ -1147,7 +1149,7 @@ python3 -I - "$tmp/data/prontera.db" "$tmp/server-open-time" <<'PY'
 import sqlite3
 import sys
 
-conn = sqlite3.connect(sys.argv[1])
+conn = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 row = conn.execute(
     "SELECT value FROM server_state WHERE key='server_open_time_secs'"
 ).fetchone()
@@ -1213,7 +1215,7 @@ grep -q "chat other scene: old_push=0" "$tmp/chat-depart.log"
 
 python3 -I - "$tmp/data/prontera.db" <<'PY'
 import sqlite3, sys
-conn = sqlite3.connect(sys.argv[1])
+conn = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 count = conn.execute("SELECT COUNT(*) FROM operation_receipt WHERE command_kind = 'cd13a/kill-reward'").fetchone()[0]
 assert count > 0, count
 print(f"kill receipts verified: {count}")

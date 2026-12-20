@@ -1,5 +1,7 @@
 //! Generate a client `Localization_en.json` from a display overlay without touching the base export.
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -155,8 +157,11 @@ fn export(args: &Args) -> Result<LocalizationReport, String> {
     let glossary = match &args.glossary {
         Some(path) => {
             let path = absolute(path);
-            let input = std::fs::read_to_string(&path)
-                .map_err(|error| format!("read {}: {error}", path.display()))?;
+            let input = String::from_utf8(
+                ro3_data::read_regular_file(&path, ro3_data::MAX_DATA_FILE_BYTES)
+                    .map_err(|error| format!("read {}: {error}", path.display()))?,
+            )
+            .map_err(|error| format!("read {}: {error}", path.display()))?;
             Some(
                 Glossary::parse_csv(&input)
                     .map_err(|error| format!("invalid {}: {error}", path.display()))?,
@@ -167,8 +172,11 @@ fn export(args: &Args) -> Result<LocalizationReport, String> {
     let tm = match &args.tm {
         Some(path) => {
             let path = absolute(path);
-            let input = std::fs::read_to_string(&path)
-                .map_err(|error| format!("read {}: {error}", path.display()))?;
+            let input = String::from_utf8(
+                ro3_data::read_regular_file(&path, ro3_data::MAX_DATA_FILE_BYTES)
+                    .map_err(|error| format!("read {}: {error}", path.display()))?,
+            )
+            .map_err(|error| format!("read {}: {error}", path.display()))?;
             Some(
                 TranslationMemory::parse_csv(&input)
                     .map_err(|error| format!("invalid {}: {error}", path.display()))?,
@@ -199,7 +207,10 @@ fn export(args: &Args) -> Result<LocalizationReport, String> {
         let texts = match &plan {
             Some(plan) => &plan.texts,
             None => {
-                existing = read_pack_texts(&pack.join(&args.locale).join("text.json"))?;
+                existing = read_pack_texts(
+                    &ro3_data::localization::localized_text_path(&pack, &args.locale)
+                        .map_err(|error| error.to_string())?,
+                )?;
                 &existing
             }
         };
@@ -279,7 +290,7 @@ struct ImportPlan {
 }
 
 fn read_pack_texts(path: &Path) -> Result<std::collections::BTreeMap<i64, String>, String> {
-    match std::fs::read(path) {
+    match ro3_data::read_regular_file(path, ro3_data::MAX_DATA_FILE_BYTES) {
         Ok(bytes) => serde_json::from_slice::<std::collections::BTreeMap<i64, String>>(&bytes)
             .map_err(|error| format!("invalid {}: {error}", path.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
@@ -293,13 +304,17 @@ fn plan_imports(
     imports: &[PathBuf],
     data: &GameData,
 ) -> Result<ImportPlan, String> {
-    let path = pack.join(locale).join("text.json");
+    let path = ro3_data::localization::localized_text_path(pack, locale)
+        .map_err(|error| error.to_string())?;
     let mut texts = read_pack_texts(&path)?;
     for import in imports {
+        let bytes = ro3_data::read_regular_file(import, ro3_data::MAX_DATA_FILE_BYTES)
+            .map_err(|error| format!("read {}: {error}", import.display()))?;
+        let input = String::from_utf8(bytes)
+            .map_err(|error| format!("read {}: {error}", import.display()))?;
         let mut reader = csv::ReaderBuilder::new()
             .flexible(false)
-            .from_path(import)
-            .map_err(|error| format!("read {}: {error}", import.display()))?;
+            .from_reader(input.as_bytes());
         let headers = reader
             .headers()
             .map_err(|error| format!("read {}: {error}", import.display()))?
@@ -372,10 +387,70 @@ fn absolute(path: &Path) -> PathBuf {
     }
 }
 
+fn temp_nonce() -> u128 {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    let mut first = RandomState::new().build_hasher();
+    first.write_u128(std::process::id().into());
+    let mut second = RandomState::new().build_hasher();
+    second.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    );
+    (u128::from(first.finish()) << 64) | u128::from(second.finish())
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes).map_err(|error| format!("write {}: {error}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|error| format!("replace {}: {error}", path.display()))
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("create {}: {error}", parent.display()))?;
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if !metadata.file_type().is_file() {
+            return Err(format!(
+                "refusing to replace non-regular file {}",
+                path.display()
+            ));
+        }
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("invalid output path {}", path.display()))?
+        .to_os_string();
+    for _ in 0..8 {
+        let mut temporary_name = name.clone();
+        temporary_name.push(format!(".tmp.{}.{:032x}", std::process::id(), temp_nonce()));
+        let temporary = parent.join(temporary_name);
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!("write {}: {error}", temporary.display()));
+            }
+        };
+        let result = (|| {
+            file.write_all(bytes).map_err(|error| error.to_string())?;
+            file.sync_all().map_err(|error| error.to_string())?;
+            drop(file);
+            std::fs::rename(&temporary, path)
+                .map_err(|error| format!("replace {}: {error}", path.display()))
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        return result;
+    }
+    Err(format!(
+        "cannot allocate a temporary file for {}",
+        path.display()
+    ))
 }
 
 fn write_report_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -658,6 +733,48 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.contains("--tm-query requires --tm"));
+    }
+
+    #[test]
+    fn atomic_write_does_not_touch_a_fixed_temporary_symlink() {
+        let temp = temp();
+        let sentinel = temp.0.join("sentinel");
+        std::fs::write(&sentinel, b"untouched").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sentinel, temp.0.join("out.json.tmp")).unwrap();
+        let out = temp.0.join("out.json");
+        write_atomic(&out, b"first").unwrap();
+        write_atomic(&out, b"second").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"second");
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");
+        assert_eq!(
+            std::fs::read_dir(&temp.0)
+                .unwrap()
+                .filter(|entry| entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tmp"))
+                .count(),
+            if cfg!(unix) { 1 } else { 0 }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn locale_paths_cannot_traverse_or_follow_an_intermediate_symlink() {
+        let temp = temp();
+        assert!(
+            ro3_data::localization::localized_text_path(&temp.0.join("pack"), "../outside")
+                .is_err()
+        );
+        let outside = temp.0.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, temp.0.join("pack/linked")).unwrap();
+        assert!(
+            ro3_data::localization::localized_text_path(&temp.0.join("pack"), "linked").is_err()
+        );
     }
 
     use std::time::{SystemTime, UNIX_EPOCH};

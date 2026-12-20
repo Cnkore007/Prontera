@@ -192,10 +192,10 @@ async fn v16_upgrade_preserves_role_friend_and_mailbox_data() {
              VALUES('legacy',X'01',X'02','2026-01-01');
              INSERT INTO role(id,account,area,name,sex,career,create_time,last_login_time,
                                scene_entry,pos_x,pos_y,pos_z)
-             VALUES(7,'legacy',1,'Legacy',1,1000,1,1,10111,1,2,3);
-             INSERT INTO friend_link(owner,other,since,intimacy) VALUES(7,8,10,20);
-             INSERT INTO friend_application(target,applicant,created) VALUES(8,7,11);
-             INSERT INTO mailbox(role_id,payload) VALUES(7,X'010203');
+             VALUES(100000007,'legacy',1,'Legacy',1,1000,1,1,10111,1,2,3);
+             INSERT INTO friend_link(owner,other,since,intimacy) VALUES(100000007,100000008,10,20);
+             INSERT INTO friend_application(target,applicant,created) VALUES(100000008,100000007,11);
+             INSERT INTO mailbox(role_id,payload) VALUES(100000007,X'010203');
              PRAGMA user_version=16;",
         )
         .unwrap();
@@ -205,23 +205,24 @@ async fn v16_upgrade_preserves_role_friend_and_mailbox_data() {
         .read(|conn| {
             let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
             let role: (String, i32) =
-                conn.query_row("SELECT name,area FROM role WHERE id=7", [], |row| {
+                conn.query_row("SELECT name,area FROM role WHERE id=100000007", [], |row| {
                     Ok((row.get(0)?, row.get(1)?))
                 })?;
             let friend: (i64, i64, i64) = conn.query_row(
-                "SELECT other,since,intimacy FROM friend_link WHERE owner=7",
+                "SELECT other,since,intimacy FROM friend_link WHERE owner=100000007",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             let application: (i64, i64) = conn.query_row(
-                "SELECT applicant,created FROM friend_application WHERE target=8",
+                "SELECT applicant,created FROM friend_application WHERE target=100000008",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let mailbox: Vec<u8> =
-                conn.query_row("SELECT payload FROM mailbox WHERE role_id=7", [], |row| {
-                    row.get(0)
-                })?;
+            let mailbox: Vec<u8> = conn.query_row(
+                "SELECT payload FROM mailbox WHERE role_id=100000007",
+                [],
+                |row| row.get(0),
+            )?;
             let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
             let broken = stmt.query_map([], |_| Ok(()))?.count();
             Ok((version, role, friend, application, mailbox, broken))
@@ -233,8 +234,8 @@ async fn v16_upgrade_preserves_role_friend_and_mailbox_data() {
         (
             SCHEMA_VERSION,
             ("Legacy".into(), 1),
-            (8, 10, 20),
-            (7, 11),
+            (100000008, 10, 20),
+            (100000007, 11),
             vec![1, 2, 3],
             0
         )
