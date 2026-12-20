@@ -25233,7 +25233,14 @@ mod tests {
         });
         state.checkpoints = writer.clone();
         let channel = test_channel().await;
-        let stored = match state.roles.get(1).await.unwrap() {
+        let stored = match state
+            .roles
+            .for_account("checkpoint")
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+        {
             Some(role) => role,
             None => state
                 .roles
@@ -25418,9 +25425,9 @@ mod tests {
         (state, data)
     }
 
-    fn party_buff_swing(skill: i32, area: bool) -> PendingSwing {
+    fn party_buff_swing(role: i64, skill: i32, area: bool) -> PendingSwing {
         PendingSwing {
-            role: 1,
+            role,
             target: 2,
             skill,
             session_id: 1,
@@ -25463,7 +25470,8 @@ mod tests {
     }
 
     fn start_test_hymn(state: &mut LoopState) -> ActiveHymn {
-        state.resolve_buff_swing(party_buff_swing(800003, false));
+        let caster = state.sessions[&1].role.as_ref().unwrap().row.id;
+        state.resolve_buff_swing(party_buff_swing(caster, 800003, false));
         for session_id in [1, 2, 3] {
             let role = state
                 .sessions
@@ -25583,6 +25591,7 @@ mod tests {
     #[tokio::test]
     async fn hymn_keeps_running_when_no_party_member_is_in_range() {
         let (mut state, _) = hymn_state().await;
+        let caster = state.sessions[&1].role.as_ref().unwrap().row.id;
         let hymn = start_test_hymn(&mut state);
         state
             .sessions
@@ -25595,7 +25604,7 @@ mod tests {
         state.tick_hymns(hymn.next_tick_ms);
         assert_eq!(state.sessions[&1].role.as_ref().unwrap().hp, 140);
         assert_eq!(state.sessions[&2].role.as_ref().unwrap().hp, 100);
-        state.role_owner.remove(&1);
+        state.role_owner.remove(&caster);
         state.tick_hymns(hymn.next_tick_ms + 1_000);
         assert!(state.hymns.is_empty());
     }
@@ -25614,15 +25623,16 @@ mod tests {
     #[tokio::test]
     async fn hymn_survives_stable_owner_replacement_but_full_cleanup_stops_it() {
         let (mut state, _) = hymn_state().await;
+        let caster = state.sessions[&1].role.as_ref().unwrap().row.id;
         let hymn = start_test_hymn(&mut state);
         let replacement = test_channel().await;
-        let session_id = state.role_owner[&1];
+        let session_id = state.role_owner[&caster];
         state.sessions.get_mut(&session_id).unwrap().channel = replacement;
         state.tick_hymns(hymn.next_tick_ms);
         assert_eq!(state.sessions[&1].role.as_ref().unwrap().hp, 140);
         state.final_cleanup(session_id).await;
         assert!(state.hymns.is_empty());
-        assert!(!state.role_owner.contains_key(&1));
+        assert!(!state.role_owner.contains_key(&caster));
     }
 
     #[tokio::test]
@@ -25641,8 +25651,9 @@ mod tests {
     #[tokio::test]
     async fn hymn_stops_on_death_travel_cancel_and_restart_has_one_loop() {
         let (mut state, _) = hymn_state().await;
+        let caster = state.sessions[&1].role.as_ref().unwrap().row.id;
         let _hymn = start_test_hymn(&mut state);
-        state.cancel_role_casts(1, 1, 10111);
+        state.cancel_role_casts(1, caster, 10111);
         assert!(state.hymns.is_empty());
         let _hymn = start_test_hymn(&mut state);
         state.clear_player_death_buffs(1);
@@ -25658,44 +25669,45 @@ mod tests {
     #[tokio::test]
     async fn hymn_cast_requires_valid_description_and_never_starts_before_hit() {
         let (mut state, _) = hymn_state().await;
-        state.resolve_buff_swing(party_buff_swing(800004, false));
+        let caster = state.sessions[&1].role.as_ref().unwrap().row.id;
+        state.resolve_buff_swing(party_buff_swing(caster, 800004, false));
         assert!(state.hymns.is_empty());
         state.cast_skill(
             1,
             &CastSkillReq {
                 skill_id: 800003,
-                target_id: 1,
+                target_id: caster,
                 ..Default::default()
             }
             .encode_to_vec(),
         );
         assert!(state.hymns.is_empty());
         assert_eq!(state.pending_swings.len(), 1);
-        state.cancel_role_casts(1, 1, 10111);
+        state.cancel_role_casts(1, caster, 10111);
         assert!(state.hymns.is_empty());
     }
 
     #[tokio::test]
     async fn party_buff_impacts_revalidate_membership_scene_and_offline_ownership() {
         let (mut state, _) = party_buff_state().await;
+        let first = state.sessions[&1].role.as_ref().unwrap().row.id;
         let row = state
             .world_data
             .data()
             .row("SkillConfig", 800002)
             .unwrap()
             .clone();
-        assert_eq!(state.sessions[&1].role.as_ref().unwrap().row.id, 1);
         assert_eq!(
             (
-                state.parties.team_id_of(1),
+                state.parties.team_id_of(first),
                 state.parties.team_id_of(2),
                 state.parties.team_id_of(3)
             ),
             (1, 1, 0)
         );
         assert_eq!(row["_kScriptLogic"], "Praefatio", "{row}");
-        assert!(state.skill_buff_recipient(&row, 1, 2));
-        assert!(!state.skill_buff_recipient(&row, 1, 3));
+        assert!(state.skill_buff_recipient(&row, first, 2));
+        assert!(!state.skill_buff_recipient(&row, first, 3));
         state
             .sessions
             .get_mut(&2)
@@ -25704,7 +25716,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .dead = true;
-        assert!(!state.skill_buff_recipient(&row, 1, 2));
+        assert!(!state.skill_buff_recipient(&row, first, 2));
         state
             .sessions
             .get_mut(&2)
@@ -25721,7 +25733,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .scene_loading = true;
-        assert!(!state.skill_buff_recipient(&row, 1, 2));
+        assert!(!state.skill_buff_recipient(&row, first, 2));
         state
             .sessions
             .get_mut(&2)
@@ -25734,7 +25746,7 @@ mod tests {
             &state.sessions[&1].role.as_ref().unwrap().properties,
             attr::MAX_HP,
         );
-        state.resolve_buff_swing(party_buff_swing(800002, true));
+        state.resolve_buff_swing(party_buff_swing(first, 800002, true));
         assert_eq!(state.sessions[&1].role.as_ref().unwrap().buffs.len(), 1);
         assert_eq!(state.sessions[&2].role.as_ref().unwrap().buffs.len(), 1);
         assert!(state.sessions[&3].role.as_ref().unwrap().buffs.is_empty());
@@ -25769,14 +25781,14 @@ mod tests {
             before: Some(before.clone()),
             after: None,
         });
-        state.resolve_buff_swing(party_buff_swing(800002, true));
+        state.resolve_buff_swing(party_buff_swing(first, 800002, true));
         assert_eq!(state.sessions[&1].role.as_ref().unwrap().buffs.len(), 1);
         assert_eq!(state.sessions[&2].role.as_ref().unwrap().buffs.len(), 1);
         assert_eq!(
-            (state.parties.team_id_of(1), state.parties.team_id_of(2)),
+            (state.parties.team_id_of(first), state.parties.team_id_of(2)),
             (0, 0)
         );
-        assert!(!state.skill_buff_recipient(&row, 1, 2));
+        assert!(!state.skill_buff_recipient(&row, first, 2));
 
         state.parties.apply(party::PartyChange {
             team_id: 1,
@@ -25791,7 +25803,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .scene = 20222;
-        state.resolve_buff_swing(party_buff_swing(800002, true));
+        state.resolve_buff_swing(party_buff_swing(first, 800002, true));
         assert_eq!(state.sessions[&2].role.as_ref().unwrap().buffs.len(), 1);
         state
             .sessions
@@ -25811,7 +25823,7 @@ mod tests {
             .buffs
             .clear();
         state.role_owner.remove(&2);
-        state.resolve_buff_swing(party_buff_swing(800001, false));
+        state.resolve_buff_swing(party_buff_swing(first, 800001, false));
         assert!(state.sessions[&2].role.as_ref().unwrap().buffs.is_empty());
     }
 
@@ -25833,13 +25845,14 @@ mod tests {
     #[tokio::test]
     async fn successful_cast_immediately_publishes_skill_cooldown() {
         let (mut state, _) = hymn_state().await;
+        let caster = state.sessions[&1].role.as_ref().unwrap().row.id;
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         state.sessions.get_mut(&1).unwrap().channel = ChannelHandle::test_channel(tx);
         state.cast_skill(
             1,
             &CastSkillReq {
                 skill_id: 800003,
-                target_id: 1,
+                target_id: caster,
                 ..Default::default()
             }
             .encode_to_vec(),
@@ -25850,7 +25863,7 @@ mod tests {
         let (msg_id, payload) = test_game_frame(rx.recv().await.unwrap());
         assert_eq!(msg_id, msg_id::SKILL_CD_NOTIFY);
         let notice = SkillCdNotify::decode(payload.as_slice()).unwrap();
-        assert_eq!(notice.uuid, 1);
+        assert_eq!(notice.uuid, caster);
         assert!(notice.infos.iter().any(|info| {
             info.skill_id == 800003
                 && info.skill_mode == 2
@@ -25862,7 +25875,7 @@ mod tests {
             1,
             &CastSkillReq {
                 skill_id: 800003,
-                target_id: 1,
+                target_id: caster,
                 ..Default::default()
             }
             .encode_to_vec(),
@@ -25929,13 +25942,14 @@ mod tests {
     #[tokio::test]
     async fn lock_cast_blocks_walking_until_hit_or_cancel() {
         let (mut state, _) = hymn_state().await;
+        let caster = state.sessions[&1].role.as_ref().unwrap().row.id;
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
         state.sessions.get_mut(&1).unwrap().channel = ChannelHandle::test_channel(tx);
         state.cast_skill(
             1,
             &CastSkillReq {
                 skill_id: 800007,
-                target_id: 1,
+                target_id: caster,
                 ..Default::default()
             }
             .encode_to_vec(),
@@ -25988,13 +26002,13 @@ mod tests {
             1,
             &CastSkillReq {
                 skill_id: 800007,
-                target_id: 1,
+                target_id: caster,
                 ..Default::default()
             }
             .encode_to_vec(),
         );
         assert!(state.sessions[&1].role.as_ref().unwrap().walk_hold_until_ms > now_ms());
-        state.cancel_role_casts(1, 1, 10111);
+        state.cancel_role_casts(1, caster, 10111);
         assert_eq!(
             state.sessions[&1].role.as_ref().unwrap().walk_hold_until_ms,
             0
@@ -26012,13 +26026,14 @@ mod tests {
     #[tokio::test]
     async fn lock_cast_walk_hold_expires_on_the_tick() {
         let (mut state, _) = hymn_state().await;
+        let caster = state.sessions[&1].role.as_ref().unwrap().row.id;
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
         state.sessions.get_mut(&1).unwrap().channel = ChannelHandle::test_channel(tx);
         state.cast_skill(
             1,
             &CastSkillReq {
                 skill_id: 800007,
-                target_id: 1,
+                target_id: caster,
                 ..Default::default()
             }
             .encode_to_vec(),
@@ -26142,6 +26157,7 @@ mod tests {
         let context = state.connections[&1].context;
         let channel = state.sessions[&1].channel.clone();
         let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+        let role_id = role.row.id;
         role.pos = [91.0, 92.0, 93.0];
         role.checkpoint.pos = role.pos;
         let (world, online) = shutdown_loop(state);
@@ -26164,7 +26180,7 @@ mod tests {
         assert!(!channel.is_open());
         assert_eq!(online.load(Ordering::Relaxed), 0);
         assert_eq!(writer.writes.load(Ordering::Relaxed), 1);
-        let saved = roles.get(1).await.unwrap().unwrap();
+        let saved = roles.get(role_id).await.unwrap().unwrap();
         assert_eq!((saved.pos_x, saved.pos_y, saved.pos_z), (91.0, 92.0, 93.0));
     }
 
@@ -26289,6 +26305,7 @@ mod tests {
         let interval = Duration::from_millis(20);
         state.config.position_save_interval = interval;
         let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+        let role_id = role.row.id;
         role.pos = [7.0, 8.0, 9.0];
         role.face = 123.0;
         mark_checkpoint_dirty(role);
@@ -26299,7 +26316,7 @@ mod tests {
         state.tick().await;
         assert_eq!(writer.writes.load(Ordering::Relaxed), 1);
         tokio::time::sleep(interval + Duration::from_millis(5)).await;
-        let saved = state.roles.get(1).await.unwrap().unwrap();
+        let saved = state.roles.get(role_id).await.unwrap().unwrap();
         assert_eq!(
             (
                 saved.scene_entry,
@@ -26313,7 +26330,7 @@ mod tests {
         state.tick().await;
         assert!(!state.sessions[&1].role.as_ref().unwrap().dirty);
         assert_eq!(writer.writes.load(Ordering::Relaxed), 2);
-        let saved = state.roles.get(1).await.unwrap().unwrap();
+        let saved = state.roles.get(role_id).await.unwrap().unwrap();
         assert_eq!(
             (
                 saved.scene_entry,
@@ -26343,7 +26360,7 @@ mod tests {
             .unwrap()
             .last_save = std::time::Instant::now() - Duration::from_secs(10);
         state.tick().await;
-        let saved = state.roles.get(1).await.unwrap().unwrap();
+        let saved = state.roles.get(role_id).await.unwrap().unwrap();
         assert_eq!(
             (saved.pos_x, saved.pos_y, saved.pos_z, saved.face),
             (10.0, 11.0, 12.0, 234.0)
@@ -26357,6 +26374,7 @@ mod tests {
         let interval = Duration::from_millis(20);
         state.config.position_save_interval = interval;
         let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+        let role_id = role.row.id;
         role.pos = [7.0, 8.0, 9.0];
         mark_checkpoint_dirty(role);
         writer.persistent_failure.store(true, Ordering::Relaxed);
@@ -26382,7 +26400,7 @@ mod tests {
         let role = state.sessions[&1].role.as_ref().unwrap();
         assert!(!role.dirty);
         assert!(role.last_save > last_save);
-        let saved = state.roles.get(1).await.unwrap().unwrap();
+        let saved = state.roles.get(role_id).await.unwrap().unwrap();
         assert_eq!((saved.pos_x, saved.pos_y, saved.pos_z), (7.0, 8.0, 9.0));
     }
 
@@ -26392,6 +26410,7 @@ mod tests {
         let interval = Duration::from_millis(20);
         state.config.position_save_interval = interval;
         let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+        let role_id = role.row.id;
         role.pos = [7.0, 8.0, 9.0];
         role.face = 123.0;
         mark_checkpoint_dirty(role);
@@ -26414,15 +26433,15 @@ mod tests {
             _ => unreachable!(),
         }
         assert_eq!(writer.writes.load(Ordering::Relaxed), 1);
-        assert!(state.pending_final_checkpoints.contains_key(&1));
-        assert!(!state.role_owner.contains_key(&1));
-        assert_eq!(state.pending_final_checkpoints[&1].checkpoint, expected);
+        assert!(state.pending_final_checkpoints.contains_key(&role_id));
+        assert!(!state.role_owner.contains_key(&role_id));
+        assert_eq!(state.pending_final_checkpoints[&role_id].checkpoint, expected);
         if removal == "disconnect" || removal == "displacement" {
             assert!(!state.sessions.contains_key(&1));
         } else {
             assert!(state.sessions[&1].role.is_none());
         }
-        let stale = roles.get(1).await.unwrap().unwrap();
+        let stale = roles.get(role_id).await.unwrap().unwrap();
         assert_eq!((stale.pos_x, stale.pos_y, stale.pos_z), (1.0, 2.0, 3.0));
 
         if removal == "disconnect" {
@@ -26438,13 +26457,13 @@ mod tests {
         }
         let select_session = if removal == "leave" { 1 } else { 2 };
         let request = AccountLoginSelectRoleReq {
-            id: 1,
+            id: role_id,
             ..Default::default()
         }
         .encode_to_vec();
         state.select_role(select_session, &request).await.unwrap();
         assert!(state.sessions[&select_session].role.is_none());
-        assert!(state.pending_final_checkpoints.contains_key(&1));
+        assert!(state.pending_final_checkpoints.contains_key(&role_id));
         assert_eq!(state.metrics.role_selects.load(Ordering::Relaxed), 0);
 
         let writes = writer.writes.load(Ordering::Relaxed);
@@ -26453,15 +26472,15 @@ mod tests {
         tokio::time::sleep(interval + Duration::from_millis(5)).await;
         state.tick().await;
         assert_eq!(writer.writes.load(Ordering::Relaxed), writes + 1);
-        assert!(state.pending_final_checkpoints.contains_key(&1));
+        assert!(state.pending_final_checkpoints.contains_key(&role_id));
         state.tick().await;
         assert_eq!(writer.writes.load(Ordering::Relaxed), writes + 1);
         writer.persistent_failure.store(false, Ordering::Relaxed);
         tokio::time::sleep(interval + Duration::from_millis(5)).await;
         state.tick().await;
-        assert!(!state.pending_final_checkpoints.contains_key(&1));
+        assert!(!state.pending_final_checkpoints.contains_key(&role_id));
         assert_eq!(writer.writes.load(Ordering::Relaxed), writes + 2);
-        let saved = roles.get(1).await.unwrap().unwrap();
+        let saved = roles.get(role_id).await.unwrap().unwrap();
         assert_eq!(
             (
                 saved.scene_entry,
@@ -26482,7 +26501,7 @@ mod tests {
             ),
             (expected.scene, expected.pos, expected.face)
         );
-        assert_eq!(state.role_owner.get(&1), Some(&select_session));
+        assert_eq!(state.role_owner.get(&role_id), Some(&select_session));
     }
 
     #[tokio::test]
@@ -32904,13 +32923,14 @@ mod tests {
             20222
         );
         let role = state.sessions[&1].role.as_ref().unwrap();
+        let role_id = role.row.id;
         assert_eq!((role.scene, role.checkpoint.scene), (20222, 10111));
         assert_eq!(role.pos, [expected.x, expected.y, expected.z]);
         assert_eq!(role.face, expected.face);
         assert!(role.scene_loading);
         assert!(!state.scenes.contains_key(&10111));
         state.tick().await;
-        let saved = state.roles.get(1).await.unwrap().unwrap();
+        let saved = state.roles.get(role_id).await.unwrap().unwrap();
         assert_eq!(saved.scene_entry, 10111);
         state
             .scene_loaded(
@@ -32923,7 +32943,7 @@ mod tests {
             )
             .await;
         state.tick().await;
-        let saved = state.roles.get(1).await.unwrap().unwrap();
+        let saved = state.roles.get(role_id).await.unwrap().unwrap();
         assert_eq!(
             (
                 saved.scene_entry,
@@ -32939,6 +32959,7 @@ mod tests {
     #[tokio::test]
     async fn name_boards_exclude_aoi_players_and_use_guild_limit_and_snapshot() {
         let (mut state, _) = party_buff_state().await;
+        let first = state.sessions[&1].role.as_ref().unwrap().row.id;
         for session_id in [1, 2, 3] {
             state.join_scene(session_id);
         }
@@ -32963,7 +32984,7 @@ mod tests {
         assert_eq!(msg_id, msg_id::NAME_BOARDS);
         let notice = NameBoardListNotify::decode(payload.as_slice()).unwrap();
         assert_eq!(notice.datas.len(), 1);
-        assert_eq!(notice.datas[0].uid, 1);
+        assert_eq!(notice.datas[0].uid, first as u64);
 
         state.aoi.get_mut(&1).unwrap().remove(&aoi::Entity::Role(2));
         state.send_name_boards(1);
@@ -33253,6 +33274,7 @@ mod tests {
         let (mut state, _writer) = checkpoint_state(roles, data).await;
         state.butterfly_wing_jump(1, 20222);
         let role = state.sessions[&1].role.as_ref().unwrap();
+        let role_id = role.row.id;
         assert_eq!((role.scene, role.checkpoint.scene), (20222, 10111));
         assert_eq!(role.pos, [401.0, 0.0, 501.0]);
         assert!(role.scene_loading);
@@ -33280,7 +33302,7 @@ mod tests {
             .await;
         assert!(!state.sessions[&1].role.as_ref().unwrap().scene_loading);
         state.tick().await;
-        let saved = state.roles.get(1).await.unwrap().unwrap();
+        let saved = state.roles.get(role_id).await.unwrap().unwrap();
         assert_eq!(
             (
                 saved.scene_entry,
@@ -33298,9 +33320,10 @@ mod tests {
     {
         let (_root, roles, data) = checkpoint_fixture();
         let (mut state, _writer) = checkpoint_state(roles.clone(), data.clone()).await;
+        let role_id = state.sessions[&1].role.as_ref().unwrap().row.id;
         state.butterfly_wing_jump(1, 20222);
         state.disconnect(state.connections[&1].context).await;
-        let saved = roles.get(1).await.unwrap().unwrap();
+        let saved = roles.get(role_id).await.unwrap().unwrap();
         assert_eq!(
             (saved.scene_entry, saved.pos_x, saved.pos_y, saved.pos_z),
             (10111, 1.0, 2.0, 3.0)
@@ -33319,7 +33342,7 @@ mod tests {
             )
             .await;
         state.final_cleanup(1).await;
-        let saved = roles.get(1).await.unwrap().unwrap();
+        let saved = roles.get(role_id).await.unwrap().unwrap();
         assert_eq!(
             (
                 saved.scene_entry,
@@ -33344,7 +33367,7 @@ mod tests {
             )
             .await;
         state.disconnect(state.connections[&1].context).await;
-        let saved = roles.get(1).await.unwrap().unwrap();
+        let saved = roles.get(role_id).await.unwrap().unwrap();
         assert_eq!(
             (
                 saved.scene_entry,
@@ -35763,6 +35786,7 @@ mod tests {
     #[tokio::test]
     async fn healing_adds_hatred_only_on_monsters_fighting_the_healed_player() {
         let (mut state, _) = hymn_state().await;
+        let healer = state.sessions[&1].role.as_ref().unwrap().row.id;
         let mut unit = test_monster();
         unit.uid = 9001;
         unit.scene = 10111;
@@ -35791,14 +35815,14 @@ mod tests {
         );
         state.monsters.insert(other.uid, other);
 
-        state.add_heal_hatred(1, 2, 0, 100);
-        assert!(!state.monsters[&9001].threat.contains_key(&1));
-        state.add_heal_hatred(1, 2, 100, 100);
-        assert_eq!(state.monsters[&9001].threat[&1].value, 50);
+        state.add_heal_hatred(healer, 2, 0, 100);
+        assert!(!state.monsters[&9001].threat.contains_key(&healer));
+        state.add_heal_hatred(healer, 2, 100, 100);
+        assert_eq!(state.monsters[&9001].threat[&healer].value, 50);
         assert_eq!(state.monsters[&9001].target, Some(2));
-        assert!(!state.monsters[&9002].threat.contains_key(&1));
-        state.add_heal_hatred(1, 2, 1000, 200);
-        assert_eq!(state.monsters[&9001].target, Some(1));
+        assert!(!state.monsters[&9002].threat.contains_key(&healer));
+        state.add_heal_hatred(healer, 2, 1000, 200);
+        assert_eq!(state.monsters[&9001].target, Some(healer));
 
         state
             .sessions
