@@ -1211,7 +1211,7 @@ impl LoopState {
                     .await
             } else if req.tp == 7 {
                 self.guild_store
-                    .set_auto_create_helper(guild.id, role.row.id, req.auto_create_helper)
+                    .set_auto_create_helper(role.row.id, guild.id, req.auto_create_helper)
                     .await
             } else {
                 self.guild_store
