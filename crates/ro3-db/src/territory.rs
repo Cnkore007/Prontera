@@ -787,7 +787,7 @@ impl TerritoryStore {
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()?;
-                if !round.is_some_and(|(_, settled)| settled == 0) {
+                if round.is_none_or(|(_, settled)| settled != 0) {
                     return Err(DbError::Rejected);
                 }
                 conn.execute(

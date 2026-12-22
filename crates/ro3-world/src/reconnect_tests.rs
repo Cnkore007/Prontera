@@ -4646,7 +4646,7 @@ fn handler_crypto_seal(
     handler
         .shared()
         .crypto
-        .seal_session_key(key, token, rand::thread_rng())
+        .seal_session_key(key, token)
         .unwrap()
 }
 

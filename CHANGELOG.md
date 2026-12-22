@@ -2,6 +2,23 @@
 
 本文件记录 Prontera 的发布变更。版本号与 `Cargo.toml` 的 workspace 版本保持一致。
 
+## [Unreleased]
+
+### Added
+
+- GitHub Actions CI for formatting, shell syntax, Clippy, and workspace tests.
+- Dependabot configuration for Cargo and GitHub Actions dependencies, plus `cargo audit` in CI.
+- Security policy, private vulnerability reporting guidance, and Agent collaboration rules.
+- Copilot repository instructions and a pull request checklist for validation and security review.
+- Expanded `.gitignore` coverage for private keys, environment files, and SQLite databases.
+
+### Changed
+
+- Restructured the README with release/CI badges, an architecture diagram, quick navigation, and clearer security and Agent guidance.
+- Upgraded the `rsa` crate from 0.9 to 0.10 to address RUSTSEC-2023-0071 / CVE-2023-49092.
+- Raised the minimum supported Rust version to 1.89 for the patched RSA and SQLite dependency stacks.
+- Upgraded `rusqlite` and `serde_json` to resolve RUSTSEC-2026-0459, RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659.
+
 ## [0.0.2] - 2026-12-22
 
 ### 新增
