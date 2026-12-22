@@ -29,6 +29,99 @@ impl Default for Spawn {
     }
 }
 
+/// Durable MVP daily counters and optional shared reward-bank balances.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MvpInfo {
+    pub player_id: i64,
+    pub first_num: i64,
+    pub end_num: i64,
+    pub join_num: i64,
+    pub team_num: i64,
+    pub last_time: i64,
+    /// `None` means the weekly reward bank has not been initialized.
+    pub join_remain: Option<i64>,
+    pub team_remain: Option<i64>,
+    pub first_remain: Option<i64>,
+    pub last_remain: Option<i64>,
+}
+
+/// Compare-and-swap update for one role's complete MVP counter/bank row.
+#[derive(Debug, Clone, Copy)]
+pub struct MvpInfoUpdate {
+    pub expected: MvpInfo,
+    pub next: MvpInfo,
+}
+
+/// Compare-and-swap replacement for one role's opaque `DBWildAFKInfo` blob.
+#[derive(Debug, Clone)]
+pub struct WildAfkUpdate {
+    pub expected: Option<Vec<u8>>,
+    pub next: Vec<u8>,
+}
+
+/// Compare-and-swap replacement for life restriction and daily-runtime blobs.
+#[derive(Debug, Clone)]
+pub struct LifeStateUpdate {
+    pub expected: Option<(Vec<u8>, Vec<u8>)>,
+    pub restrict: Vec<u8>,
+    pub runtime: Vec<u8>,
+}
+
+/// Compare-and-swap replacement for one role's opaque `DBLifeJobInfo` blob.
+#[derive(Debug, Clone)]
+pub struct LifeJobUpdate {
+    pub expected: Option<Vec<u8>>,
+    pub next: Vec<u8>,
+}
+
+/// Compare-and-swap replacement for the role's opaque timed-battle JSON blob.
+#[derive(Debug, Clone)]
+pub struct TimedBattleUpdate {
+    pub expected: Option<Vec<u8>>,
+    pub next: Vec<u8>,
+}
+
+/// A frozen timed-battle result retained until the client has observed it.
+#[derive(Debug, Clone)]
+pub struct TimedBattleObligationRow {
+    pub source_key: String,
+    pub match_id: i64,
+    pub entry: i32,
+    pub role_id: i64,
+    pub grants: Vec<u8>,
+    pub costs: Vec<u8>,
+    pub next_state: Vec<u8>,
+    pub result: Vec<u8>,
+}
+
+/// One role's complete OnePiece settlement leg.
+#[derive(Debug, Clone)]
+pub struct OnePieceSettlement {
+    pub source_key: String,
+    pub match_id: i64,
+    pub entry: i32,
+    pub role_id: i64,
+    pub expected_timed: Option<Vec<u8>>,
+    pub next_timed: Vec<u8>,
+    pub expected_task: Option<Vec<u8>>,
+    pub next_task: Option<Vec<u8>>,
+    pub grants: Vec<u8>,
+    pub costs: Vec<u8>,
+    pub result: Vec<u8>,
+}
+
+/// Assets computed from the recipient's current state for one frozen obligation.
+#[derive(Debug, Clone)]
+pub struct TimedBattleAward {
+    pub role_id: i64,
+    pub level: i32,
+    pub exp: i64,
+    pub job_level: i32,
+    pub job_exp: i64,
+    pub items: Vec<ItemRow>,
+    pub currency: Vec<(i32, i64)>,
+}
+
 /// One character as stored. `Career` 1000 is Novice; `Sex` 1 male, 2 female.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoleRow {
@@ -166,6 +259,57 @@ pub struct DungeonJournalRow {
     pub role_id: i64,
     pub payload: Vec<u8>,
     pub created: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct GuildChallengeGood {
+    pub entry: i32,
+    pub count: i64,
+    pub bind: i32,
+}
+
+/// Frozen settlement record. The attempt id is the idempotency key for task
+/// participation, personal claims and the guild progress update.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct GuildChallengeAttemptRecord {
+    pub id: String,
+    pub guild_id: i64,
+    pub season: i32,
+    pub cycle: i64,
+    pub difficulty: i32,
+    pub stage: i32,
+    pub won: bool,
+    #[serde(default)]
+    pub stage_time_ms: i64,
+    pub pass_time_ms: i64,
+    pub is_new: bool,
+    pub result: Vec<u8>,
+    pub personal: std::collections::BTreeMap<i64, Vec<GuildChallengeGood>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GuildChallengeRoleUpdate {
+    pub role_id: i64,
+    pub expected_personal: Option<Vec<u8>>,
+    pub next_personal: Option<Vec<u8>>,
+    pub expected_task: Option<Vec<u8>>,
+    pub next_task: Option<Vec<u8>>,
+    pub reward: Option<GuildChallengeRoleReward>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GuildChallengeRoleReward {
+    pub items: Vec<ItemRow>,
+    pub currency: Vec<(i32, i64)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GuildChallengeSettlement {
+    pub attempt: GuildChallengeAttemptRecord,
+    pub state: Option<crate::guild::GuildChallengeUpdate>,
+    pub roles: Vec<GuildChallengeRoleUpdate>,
 }
 
 pub struct RoleStore {
@@ -435,6 +579,483 @@ impl RoleStore {
             .await
     }
 
+    /// Loads one role's opaque `DBWildAFKInfo`, if it has been initialized.
+    pub async fn load_wild_afk(&self, id: i64) -> Result<Option<Vec<u8>>, DbError> {
+        self.db
+            .read(move |conn| {
+                let raw = conn
+                    .query_row(
+                        "SELECT payload FROM role_wild_afk WHERE role_id = ?1",
+                        [id],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )
+                    .optional()?;
+                Ok(raw)
+            })
+            .await
+    }
+
+    /// Atomically replaces WildAFK state only when the prior revision still matches.
+    pub async fn save_wild_afk(&self, id: i64, update: WildAfkUpdate) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| write_wild_afk_in(conn, id, &update))
+            .await
+    }
+
+    /// Loads the opaque life restriction and daily-runtime blobs.
+    pub async fn load_life_state(&self, id: i64) -> Result<Option<(Vec<u8>, Vec<u8>)>, DbError> {
+        self.db
+            .read(move |conn| {
+                let state = conn
+                    .query_row(
+                        "SELECT restrict_payload, runtime_payload FROM role_life WHERE role_id = ?1",
+                        [id],
+                        |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                    )
+                    .optional()?;
+                Ok(state)
+            })
+            .await
+    }
+
+    /// Atomically replaces life restriction/runtime state after a full-state CAS check.
+    pub async fn save_life_state(&self, id: i64, update: LifeStateUpdate) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| write_life_state_in(conn, id, &update))
+            .await
+    }
+
+    /// Loads the opaque life-profession blob.
+    pub async fn load_life_job(&self, id: i64) -> Result<Option<Vec<u8>>, DbError> {
+        self.db
+            .read(move |conn| {
+                let raw = conn
+                    .query_row(
+                        "SELECT payload FROM role_life_job WHERE role_id = ?1",
+                        [id],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )
+                    .optional()?;
+                Ok(raw)
+            })
+            .await
+    }
+
+    pub async fn save_life_job(&self, id: i64, update: LifeJobUpdate) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| write_life_job_in(conn, id, &update))
+            .await
+    }
+
+    /// Loads the opaque timed-battle JSON blob.
+    pub async fn load_timed_battle(&self, id: i64) -> Result<Option<Vec<u8>>, DbError> {
+        self.db
+            .read(move |conn| {
+                let raw = conn
+                    .query_row(
+                        "SELECT payload FROM role_timed_battle WHERE role_id = ?1",
+                        [id],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )
+                    .optional()?;
+                Ok(raw)
+            })
+            .await
+    }
+
+    pub async fn save_timed_battle(
+        &self,
+        id: i64,
+        update: TimedBattleUpdate,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| write_timed_battle_in(conn, id, &update))
+            .await
+    }
+
+    pub async fn load_guild_challenge_personal(&self, id: i64) -> Result<Option<Vec<u8>>, DbError> {
+        self.db
+            .read(move |conn| {
+                let raw = conn
+                    .query_row(
+                        "SELECT payload FROM role_guild_challenge WHERE role_id = ?1",
+                        [id],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )
+                    .optional()?;
+                Ok(raw)
+            })
+            .await
+    }
+
+    pub async fn load_guild_challenge_attempt(
+        &self,
+        attempt_id: String,
+    ) -> Result<Option<GuildChallengeAttemptRecord>, DbError> {
+        self.db
+            .read(move |conn| {
+                let raw: Option<Vec<u8>> = conn
+                    .query_row(
+                        "SELECT payload FROM guild_challenge_attempt WHERE attempt_id = ?1",
+                        [attempt_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                raw.map(|bytes| {
+                    serde_json::from_slice(&bytes).map_err(|error| {
+                        DbError::Commit(format!("invalid Guild Challenge attempt: {error}"))
+                    })
+                })
+                .transpose()
+            })
+            .await
+    }
+
+    pub async fn guild_challenge_attempts(
+        &self,
+        guild_id: i64,
+    ) -> Result<Vec<GuildChallengeAttemptRecord>, DbError> {
+        self.db
+            .read(move |conn| {
+                let mut statement = conn.prepare(
+                    "SELECT payload FROM guild_challenge_attempt
+                     WHERE guild_id = ?1 ORDER BY season, cycle, difficulty, stage, attempt_id",
+                )?;
+                let rows = statement.query_map([guild_id], |row| row.get::<_, Vec<u8>>(0))?;
+                let mut attempts = Vec::new();
+                for row in rows {
+                    let bytes = row?;
+                    attempts.push(serde_json::from_slice(&bytes).map_err(|error| {
+                        DbError::Commit(format!("invalid Guild Challenge attempt: {error}"))
+                    })?);
+                }
+                Ok(attempts)
+            })
+            .await
+    }
+
+    /// Commits one settled stage attempt, its guild progress and every present
+    /// member's task/personal/bag update in a single writer transaction.
+    pub async fn settle_guild_challenge(
+        &self,
+        settlement: GuildChallengeSettlement,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                let attempt = settlement.attempt;
+                let payload = serde_json::to_vec(&attempt)
+                    .map_err(|error| DbError::Commit(error.to_string()))?;
+                let existing: Option<Vec<u8>> = conn
+                    .query_row(
+                        "SELECT payload FROM guild_challenge_attempt WHERE attempt_id = ?1",
+                        [&attempt.id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(existing) = existing {
+                    if existing != payload {
+                        return Err(DbError::EconomyConflict(
+                            "Guild Challenge attempt is bound to different semantics".into(),
+                        ));
+                    }
+                    return Ok(());
+                }
+                if let Some(state) = settlement.state {
+                    crate::guild::GuildStore::write_challenge_in(conn, attempt.guild_id, &state)?;
+                }
+                for update in settlement.roles {
+                    if let Some(bytes) = update.next_task {
+                        let changed = conn.execute(
+                            "UPDATE role SET task_book = ?2 WHERE id = ?1 AND task_book IS ?3",
+                            rusqlite::params![update.role_id, bytes, update.expected_task],
+                        )?;
+                        if changed != 1 {
+                            return Err(DbError::Commit("task-book revision conflict".into()));
+                        }
+                    }
+                    if let Some(bytes) = update.next_personal {
+                        let current: Option<Vec<u8>> = conn
+                            .query_row(
+                                "SELECT payload FROM role_guild_challenge WHERE role_id = ?1",
+                                [update.role_id],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        if current != update.expected_personal {
+                            return Err(DbError::Commit(
+                                "guild-challenge personal revision conflict".into(),
+                            ));
+                        }
+                        if current.is_none() {
+                            conn.execute(
+                                "INSERT INTO role_guild_challenge(role_id, payload) VALUES(?1, ?2)",
+                                rusqlite::params![update.role_id, bytes],
+                            )?;
+                        } else {
+                            conn.execute(
+                                "UPDATE role_guild_challenge SET payload = ?1 WHERE role_id = ?2",
+                                rusqlite::params![bytes, update.role_id],
+                            )?;
+                        }
+                    }
+                    if let Some(reward) = update.reward {
+                        let exists: bool = conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM role WHERE id = ?1)",
+                            [update.role_id],
+                            |row| row.get(0),
+                        )?;
+                        if !exists {
+                            return Err(DbError::Rejected);
+                        }
+                        replace_bag(conn, update.role_id, &reward.items, &reward.currency)?;
+                    }
+                }
+                conn.execute(
+                    "INSERT INTO guild_challenge_attempt(
+                        attempt_id, guild_id, season, cycle, difficulty, stage, won, payload
+                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    rusqlite::params![
+                        attempt.id,
+                        attempt.guild_id,
+                        attempt.season,
+                        attempt.cycle,
+                        attempt.difficulty,
+                        attempt.stage,
+                        attempt.won,
+                        payload
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Commits every recipient's timed state, task book and frozen result in one
+    /// writer transaction. Assets are applied only by `apply_timed_battle_obligation`.
+    pub async fn save_onepiece_settlements(
+        &self,
+        settlements: Vec<OnePieceSettlement>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                for settlement in settlements {
+                    type ExistingObligation = (i64, i32, i64, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+                    let existing: Option<ExistingObligation> = conn
+                        .query_row(
+                            "SELECT match_id, entry, role_id, grants, costs, next_state, result
+                             FROM timed_battle_obligation WHERE source_key = ?1",
+                            [&settlement.source_key],
+                            |row| {
+                                Ok((
+                                    row.get(0)?,
+                                    row.get(1)?,
+                                    row.get(2)?,
+                                    row.get(3)?,
+                                    row.get(4)?,
+                                    row.get(5)?,
+                                    row.get(6)?,
+                                ))
+                            },
+                        )
+                        .optional()?;
+                    if let Some(existing) = existing {
+                        if existing
+                            != (
+                                settlement.match_id,
+                                settlement.entry,
+                                settlement.role_id,
+                                settlement.grants.clone(),
+                                settlement.costs.clone(),
+                                settlement.next_timed.clone(),
+                                settlement.result.clone(),
+                            )
+                        {
+                            return Err(DbError::EconomyConflict(format!(
+                                "OnePiece settlement {} is already bound to different semantics",
+                                settlement.source_key
+                            )));
+                        }
+                        continue;
+                    }
+                    write_timed_battle_in(
+                        conn,
+                        settlement.role_id,
+                        &TimedBattleUpdate {
+                            expected: settlement.expected_timed,
+                            next: settlement.next_timed.clone(),
+                        },
+                    )?;
+                    if let Some(bytes) = settlement.next_task {
+                        let changed = conn.execute(
+                            "UPDATE role SET task_book = ?2 WHERE id = ?1 AND task_book IS ?3",
+                            rusqlite::params![settlement.role_id, bytes, settlement.expected_task],
+                        )?;
+                        if changed != 1 {
+                            return Err(DbError::Commit("task-book revision conflict".into()));
+                        }
+                    }
+                    conn.execute(
+                        "INSERT INTO timed_battle_obligation(
+                            source_key, match_id, entry, role_id, grants, costs, next_state, result
+                         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        rusqlite::params![
+                            settlement.source_key,
+                            settlement.match_id,
+                            settlement.entry,
+                            settlement.role_id,
+                            settlement.grants,
+                            settlement.costs,
+                            settlement.next_timed,
+                            settlement.result
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// Applies a frozen award and marks it delivered atomically. Returns false
+    /// when an earlier attempt already committed the assets.
+    pub async fn apply_timed_battle_obligation(
+        &self,
+        source_key: String,
+        award: TimedBattleAward,
+    ) -> Result<bool, DbError> {
+        self.db
+            .write(move |conn| {
+                let (obligation_role, delivered): (i64, bool) = conn.query_row(
+                    "SELECT role_id, delivered FROM timed_battle_obligation WHERE source_key = ?1",
+                    [&source_key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                if obligation_role != award.role_id {
+                    return Err(DbError::EconomyConflict(
+                        "timed-battle obligation recipient mismatch".into(),
+                    ));
+                }
+                if delivered {
+                    return Ok(false);
+                }
+                let changed = conn.execute(
+                    "UPDATE role SET level = ?2, exp = ?3, job_level = ?4, job_exp = ?5
+                     WHERE id = ?1",
+                    rusqlite::params![
+                        award.role_id,
+                        award.level,
+                        award.exp,
+                        award.job_level,
+                        award.job_exp
+                    ],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Rejected);
+                }
+                replace_bag(conn, award.role_id, &award.items, &award.currency)?;
+                conn.execute(
+                    "UPDATE timed_battle_obligation SET delivered = 1 WHERE source_key = ?1",
+                    [&source_key],
+                )?;
+                Ok(true)
+            })
+            .await
+    }
+
+    pub async fn pending_timed_battle_obligations(
+        &self,
+        role_id: i64,
+    ) -> Result<Vec<TimedBattleObligationRow>, DbError> {
+        self.db
+            .read(move |conn| {
+                let mut statement = conn.prepare(
+                    "SELECT source_key, match_id, entry, role_id, grants, costs, next_state, result
+                     FROM timed_battle_obligation WHERE role_id = ?1 AND delivered = 0
+                     ORDER BY match_id, source_key",
+                )?;
+                let rows = statement
+                    .query_map([role_id], |row| {
+                        Ok(TimedBattleObligationRow {
+                            source_key: row.get(0)?,
+                            match_id: row.get(1)?,
+                            entry: row.get(2)?,
+                            role_id: row.get(3)?,
+                            grants: row.get(4)?,
+                            costs: row.get(5)?,
+                            next_state: row.get(6)?,
+                            result: row.get(7)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    pub async fn mark_timed_battle_obligation_delivered(
+        &self,
+        source_key: String,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE timed_battle_obligation SET delivered = 1 WHERE source_key = ?1",
+                    [source_key],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Life-job action: bag/currency, task progress, restriction/runtime and the
+    /// profession blob either all commit or all roll back.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_life_job_action(
+        &self,
+        id: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+        task_update: Option<(Option<Vec<u8>>, Vec<u8>)>,
+        life_update: Option<LifeStateUpdate>,
+        job_update: LifeJobUpdate,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                if let Some((expected, bytes)) = task_update {
+                    let changed = conn.execute(
+                        "UPDATE role SET task_book = ?2 WHERE id = ?1 AND task_book IS ?3",
+                        rusqlite::params![id, bytes, expected],
+                    )?;
+                    if changed != 1 {
+                        return Err(DbError::Commit("task-book revision conflict".into()));
+                    }
+                }
+                if let Some(update) = life_update {
+                    write_life_state_in(conn, id, &update)?;
+                }
+                write_life_job_in(conn, id, &job_update)?;
+                replace_bag(conn, id, &items, &currency)?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Atomically reconciles the life profession blob with its restriction and
+    /// daily-runtime state after a season/content change.
+    pub async fn save_life_job_state(
+        &self,
+        id: i64,
+        life_update: LifeStateUpdate,
+        job_update: LifeJobUpdate,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                write_life_state_in(conn, id, &life_update)?;
+                write_life_job_in(conn, id, &job_update)?;
+                Ok(())
+            })
+            .await
+    }
+
     pub async fn save_auto_decompose(&self, id: i64, blob: Vec<u8>) -> Result<(), DbError> {
         self.db
             .write(move |conn| {
@@ -596,30 +1217,74 @@ impl RoleStore {
     ) -> Result<(), DbError> {
         self.db
             .write(move |conn| {
-                if let Some((level, exp, job_level, job_exp)) = progress {
-                    conn.execute(
-                        "UPDATE role SET level = ?1, exp = ?2, job_level = ?3, job_exp = ?4 WHERE id = ?5",
-                        rusqlite::params![level, exp, job_level, job_exp, id],
-                    )?;
-                }
-                if let Some((expected, bytes)) = task_update {
-                    let changed = conn.execute(
-                        "UPDATE role SET task_book = ?2 WHERE id = ?1 AND task_book IS ?3",
-                        rusqlite::params![id, bytes, expected],
-                    )?;
-                    if changed != 1 {
-                        return Err(DbError::Commit("task-book revision conflict".into()));
-                    }
-                }
-                let changed = conn.execute(
-                    "UPDATE role SET item_use_times = ?1 WHERE id = ?2",
-                    rusqlite::params![use_times, id],
-                )?;
-                if changed != 1 {
-                    return Err(DbError::Commit("item-use role missing".into()));
-                }
-                replace_bag(conn, id, &items, &currency)?;
-                Ok(())
+                write_item_use_in(
+                    conn,
+                    id,
+                    &items,
+                    &currency,
+                    &use_times,
+                    progress,
+                    task_update,
+                )
+            })
+            .await
+    }
+
+    /// Item consumption and its optional life-vigor recovery commit together.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_item_use_with_life(
+        &self,
+        id: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+        use_times: Vec<u8>,
+        progress: Option<(i32, i64, i32, i64)>,
+        task_update: Option<(Option<Vec<u8>>, Vec<u8>)>,
+        life_update: LifeStateUpdate,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                write_life_state_in(conn, id, &life_update)?;
+                write_item_use_in(
+                    conn,
+                    id,
+                    &items,
+                    &currency,
+                    &use_times,
+                    progress,
+                    task_update,
+                )
+            })
+            .await
+    }
+
+    /// Life magic-food consumption commits its profession counter together with
+    /// the reconciled life state and the ordinary item-use legs.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_item_use_with_life_job(
+        &self,
+        id: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+        use_times: Vec<u8>,
+        progress: Option<(i32, i64, i32, i64)>,
+        task_update: Option<(Option<Vec<u8>>, Vec<u8>)>,
+        life_update: LifeStateUpdate,
+        job_update: LifeJobUpdate,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                write_life_state_in(conn, id, &life_update)?;
+                write_life_job_in(conn, id, &job_update)?;
+                write_item_use_in(
+                    conn,
+                    id,
+                    &items,
+                    &currency,
+                    &use_times,
+                    progress,
+                    task_update,
+                )
             })
             .await
     }
@@ -848,7 +1513,7 @@ impl RoleStore {
         receipt: EconomyCommit,
     ) -> Result<EconomyAppend, DbError> {
         self.save_kill_with_task_receipt(
-            id, level, exp, job_level, job_exp, items, currency, receipt, None, None,
+            id, level, exp, job_level, job_exp, items, currency, receipt, None, None, None,
         )
         .await
     }
@@ -866,7 +1531,8 @@ impl RoleStore {
         currency: Vec<(i32, i64)>,
         receipt: EconomyCommit,
         task_update: Option<(Option<Vec<u8>>, Vec<u8>)>,
-        mvp_update: Option<(i64, i64, i64)>,
+        mvp_update: Option<MvpInfoUpdate>,
+        wild_afk_update: Option<WildAfkUpdate>,
     ) -> Result<EconomyAppend, DbError> {
         self.db
             .write(move |conn| {
@@ -883,16 +1549,11 @@ impl RoleStore {
                         return Err(DbError::Commit("task-book revision conflict".into()));
                     }
                 }
-                if let Some((expected_end, new_end, last_time)) = mvp_update {
-                    let changed = conn.execute(
-                        "INSERT INTO mvp_player(player_id, end_num, last_time) VALUES(?1, ?2, ?3)
-                         ON CONFLICT(player_id) DO UPDATE SET end_num=excluded.end_num, last_time=excluded.last_time
-                         WHERE mvp_player.end_num = ?4",
-                        rusqlite::params![id, new_end, last_time, expected_end],
-                    )?;
-                    if changed != 1 {
-                        return Err(DbError::Commit("MVP counter revision conflict".into()));
-                    }
+                if let Some(update) = mvp_update {
+                    write_mvp_info_in(conn, &update)?;
+                }
+                if let Some(update) = wild_afk_update {
+                    write_wild_afk_in(conn, id, &update)?;
                 }
                 conn.execute(
                     "UPDATE role SET level = ?1, exp = ?2, job_level = ?3, job_exp = ?4
@@ -1311,29 +1972,44 @@ impl RoleStore {
             .await
     }
 
-    pub async fn load_mvp_info(&self, id: i64) -> Result<(i64, i64, i64, i64, i64, i64), DbError> {
+    pub async fn load_mvp_info(&self, id: i64) -> Result<MvpInfo, DbError> {
         self.db
             .read(move |conn| {
                 let info = conn
                     .query_row(
-                        "SELECT player_id, first_num, end_num, join_num, team_num, last_time
+                        "SELECT player_id, first_num, end_num, join_num, team_num, last_time,
+                                join_remain, team_remain, first_remain, last_remain
                          FROM mvp_player WHERE player_id = ?1",
                         [id],
                         |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, i64>(1)?,
-                                row.get::<_, i64>(2)?,
-                                row.get::<_, i64>(3)?,
-                                row.get::<_, i64>(4)?,
-                                row.get::<_, i64>(5)?,
-                            ))
+                            Ok(MvpInfo {
+                                player_id: row.get(0)?,
+                                first_num: row.get(1)?,
+                                end_num: row.get(2)?,
+                                join_num: row.get(3)?,
+                                team_num: row.get(4)?,
+                                last_time: row.get(5)?,
+                                join_remain: row.get(6)?,
+                                team_remain: row.get(7)?,
+                                first_remain: row.get(8)?,
+                                last_remain: row.get(9)?,
+                            })
                         },
                     )
                     .optional()?
-                    .unwrap_or((id, 0, 0, 0, 0, 0));
+                    .unwrap_or(MvpInfo {
+                        player_id: id,
+                        ..Default::default()
+                    });
                 Ok(info)
             })
+            .await
+    }
+
+    /// Atomically replaces one role's MVP counters/banks after a full-state CAS check.
+    pub async fn save_mvp_info(&self, update: MvpInfoUpdate) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| write_mvp_info_in(conn, &update))
             .await
     }
 
@@ -1362,6 +2038,8 @@ impl RoleStore {
         daily_epoch: i64,
         weekly_epoch: i64,
         task_update: Option<(Option<Vec<u8>>, Vec<u8>)>,
+        wild_afk_update: Option<WildAfkUpdate>,
+        life_update: Option<LifeStateUpdate>,
     ) -> Result<(), DbError> {
         self.db
             .write(move |conn| {
@@ -1377,6 +2055,12 @@ impl RoleStore {
                     if changed != 1 {
                         return Err(DbError::Commit("task-book revision conflict".into()));
                     }
+                }
+                if let Some(update) = wild_afk_update {
+                    write_wild_afk_in(conn, id, &update)?;
+                }
+                if let Some(update) = life_update {
+                    write_life_state_in(conn, id, &update)?;
                 }
                 save_activity_epoch_in(conn, id, daily_epoch, weekly_epoch)?;
                 Ok(())
@@ -1437,6 +2121,223 @@ impl RoleStore {
 }
 
 /// Upserts the independent daily/weekly rollover epochs inside an existing transaction.
+fn write_mvp_info_in(conn: &rusqlite::Connection, update: &MvpInfoUpdate) -> Result<(), DbError> {
+    let next = update.next;
+    let expected = update.expected;
+    let banks = [
+        next.join_remain,
+        next.team_remain,
+        next.first_remain,
+        next.last_remain,
+    ];
+    if banks.iter().any(Option::is_none) && banks.iter().any(Option::is_some)
+        || banks.iter().flatten().any(|value| *value < 0)
+        || [next.first_num, next.end_num, next.join_num, next.team_num]
+            .iter()
+            .any(|value| *value < 0)
+    {
+        return Err(DbError::Commit("invalid MVP counter/bank state".into()));
+    }
+    let changed = conn.execute(
+        "INSERT INTO mvp_player(
+            player_id, first_num, end_num, join_num, team_num, last_time,
+            join_remain, team_remain, first_remain, last_remain
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(player_id) DO UPDATE SET
+            first_num=excluded.first_num, end_num=excluded.end_num,
+            join_num=excluded.join_num, team_num=excluded.team_num,
+            last_time=excluded.last_time,
+            join_remain=excluded.join_remain, team_remain=excluded.team_remain,
+            first_remain=excluded.first_remain, last_remain=excluded.last_remain
+         WHERE mvp_player.first_num = ?11
+           AND mvp_player.end_num = ?12
+           AND mvp_player.join_num = ?13
+           AND mvp_player.team_num = ?14
+           AND mvp_player.last_time = ?15
+           AND mvp_player.join_remain IS ?16
+           AND mvp_player.team_remain IS ?17
+           AND mvp_player.first_remain IS ?18
+           AND mvp_player.last_remain IS ?19",
+        rusqlite::params![
+            next.player_id,
+            next.first_num,
+            next.end_num,
+            next.join_num,
+            next.team_num,
+            next.last_time,
+            next.join_remain,
+            next.team_remain,
+            next.first_remain,
+            next.last_remain,
+            expected.first_num,
+            expected.end_num,
+            expected.join_num,
+            expected.team_num,
+            expected.last_time,
+            expected.join_remain,
+            expected.team_remain,
+            expected.first_remain,
+            expected.last_remain,
+        ],
+    )?;
+    if changed != 1 {
+        return Err(DbError::Commit("MVP counter/bank revision conflict".into()));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_item_use_in(
+    conn: &rusqlite::Connection,
+    id: i64,
+    items: &[ItemRow],
+    currency: &[(i32, i64)],
+    use_times: &[u8],
+    progress: Option<(i32, i64, i32, i64)>,
+    task_update: Option<(Option<Vec<u8>>, Vec<u8>)>,
+) -> Result<(), DbError> {
+    if let Some((level, exp, job_level, job_exp)) = progress {
+        conn.execute(
+            "UPDATE role SET level = ?1, exp = ?2, job_level = ?3, job_exp = ?4 WHERE id = ?5",
+            rusqlite::params![level, exp, job_level, job_exp, id],
+        )?;
+    }
+    if let Some((expected, bytes)) = task_update {
+        let changed = conn.execute(
+            "UPDATE role SET task_book = ?2 WHERE id = ?1 AND task_book IS ?3",
+            rusqlite::params![id, bytes, expected],
+        )?;
+        if changed != 1 {
+            return Err(DbError::Commit("task-book revision conflict".into()));
+        }
+    }
+    let changed = conn.execute(
+        "UPDATE role SET item_use_times = ?1 WHERE id = ?2",
+        rusqlite::params![use_times, id],
+    )?;
+    if changed != 1 {
+        return Err(DbError::Commit("item-use role missing".into()));
+    }
+    replace_bag(conn, id, items, currency)?;
+    Ok(())
+}
+
+pub(crate) fn write_wild_afk_in(
+    conn: &rusqlite::Connection,
+    role_id: i64,
+    update: &WildAfkUpdate,
+) -> Result<(), DbError> {
+    let current: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT payload FROM role_wild_afk WHERE role_id = ?1",
+            [role_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if current != update.expected {
+        return Err(DbError::Commit("WildAFK revision conflict".into()));
+    }
+    if current.is_none() {
+        conn.execute(
+            "INSERT INTO role_wild_afk(role_id, payload) VALUES(?1, ?2)",
+            rusqlite::params![role_id, update.next],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE role_wild_afk SET payload = ?1 WHERE role_id = ?2",
+            rusqlite::params![update.next, role_id],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_life_job_in(
+    conn: &rusqlite::Connection,
+    role_id: i64,
+    update: &LifeJobUpdate,
+) -> Result<(), DbError> {
+    let current: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT payload FROM role_life_job WHERE role_id = ?1",
+            [role_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if current != update.expected {
+        return Err(DbError::Commit("life-job revision conflict".into()));
+    }
+    if current.is_none() {
+        conn.execute(
+            "INSERT INTO role_life_job(role_id, payload) VALUES(?1, ?2)",
+            rusqlite::params![role_id, update.next],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE role_life_job SET payload = ?1 WHERE role_id = ?2",
+            rusqlite::params![update.next, role_id],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_timed_battle_in(
+    conn: &rusqlite::Connection,
+    role_id: i64,
+    update: &TimedBattleUpdate,
+) -> Result<(), DbError> {
+    let current: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT payload FROM role_timed_battle WHERE role_id = ?1",
+            [role_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if current != update.expected {
+        return Err(DbError::Commit("timed-battle revision conflict".into()));
+    }
+    if current.is_none() {
+        conn.execute(
+            "INSERT INTO role_timed_battle(role_id, payload) VALUES(?1, ?2)",
+            rusqlite::params![role_id, update.next],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE role_timed_battle SET payload = ?1 WHERE role_id = ?2",
+            rusqlite::params![update.next, role_id],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_life_state_in(
+    conn: &rusqlite::Connection,
+    role_id: i64,
+    update: &LifeStateUpdate,
+) -> Result<(), DbError> {
+    let current: Option<(Vec<u8>, Vec<u8>)> = conn
+        .query_row(
+            "SELECT restrict_payload, runtime_payload FROM role_life WHERE role_id = ?1",
+            [role_id],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()?;
+    if current != update.expected {
+        return Err(DbError::Commit("life-state revision conflict".into()));
+    }
+    if current.is_none() {
+        conn.execute(
+            "INSERT INTO role_life(role_id, restrict_payload, runtime_payload) VALUES(?1, ?2, ?3)",
+            rusqlite::params![role_id, update.restrict, update.runtime],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE role_life SET restrict_payload = ?1, runtime_payload = ?2 WHERE role_id = ?3",
+            rusqlite::params![update.restrict, update.runtime, role_id],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn save_activity_epoch_in(
     conn: &rusqlite::Connection,
     role_id: i64,
@@ -1808,6 +2709,113 @@ mod purchase_tests {
     }
 
     #[tokio::test]
+    async fn daily_rollover_commits_afk_and_life_state_or_rolls_everything_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3roles-daily-content-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db.clone(), 6);
+        let role = store
+            .create(NewRole {
+                account: "daily-content",
+                area: 1,
+                name: "DailyContent",
+                sex: 1,
+                career: 1000,
+                hair: 1,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        store
+            .save_wild_afk(
+                role.id,
+                WildAfkUpdate {
+                    expected: None,
+                    next: vec![1],
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .save_life_state(
+                role.id,
+                LifeStateUpdate {
+                    expected: None,
+                    restrict: vec![2],
+                    runtime: vec![3],
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .save_progression_activity(
+                role.id,
+                b"daily-1".to_vec(),
+                b"stage".to_vec(),
+                b"growth".to_vec(),
+                10,
+                10,
+                None,
+                Some(WildAfkUpdate {
+                    expected: Some(vec![1]),
+                    next: vec![4],
+                }),
+                Some(LifeStateUpdate {
+                    expected: Some((vec![2], vec![3])),
+                    restrict: vec![5],
+                    runtime: vec![6],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.load_wild_afk(role.id).await.unwrap(), Some(vec![4]));
+        assert_eq!(
+            store.load_life_state(role.id).await.unwrap(),
+            Some((vec![5], vec![6]))
+        );
+        assert!(store
+            .save_progression_activity(
+                role.id,
+                b"daily-2".to_vec(),
+                b"stage".to_vec(),
+                b"growth".to_vec(),
+                11,
+                11,
+                None,
+                Some(WildAfkUpdate {
+                    expected: None,
+                    next: vec![7],
+                }),
+                Some(LifeStateUpdate {
+                    expected: Some((vec![5], vec![6])),
+                    restrict: vec![8],
+                    runtime: vec![9],
+                }),
+            )
+            .await
+            .is_err());
+        let daily: Vec<u8> = db
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT daily_activity FROM role WHERE id = ?1",
+                    [role.id],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(daily, b"daily-1");
+        assert_eq!(store.load_wild_afk(role.id).await.unwrap(), Some(vec![4]));
+        assert_eq!(
+            store.load_life_state(role.id).await.unwrap(),
+            Some((vec![5], vec![6]))
+        );
+    }
+
+    #[tokio::test]
     async fn schema_twelve_upgrade_adds_shop_and_parties_without_replacing_roles() {
         let dir = std::env::temp_dir().join(format!(
             "ro3-shop-migration-{}-{}",
@@ -1872,6 +2880,592 @@ mod purchase_tests {
 mod tests {
     use super::*;
     use crate::DbConfig;
+
+    #[tokio::test]
+    async fn wild_afk_blob_persists_and_rejects_stale_revisions() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3roles-wild-afk-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db, 6);
+        let role = store
+            .create(NewRole {
+                account: "afk",
+                area: 1,
+                name: "Afk",
+                sex: 1,
+                career: 1000,
+                hair: 1,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.load_wild_afk(role.id).await.unwrap(), None);
+        assert!(store
+            .save_wild_afk(
+                role.id,
+                WildAfkUpdate {
+                    expected: Some(vec![7]),
+                    next: vec![9],
+                },
+            )
+            .await
+            .is_err());
+        store
+            .save_wild_afk(
+                role.id,
+                WildAfkUpdate {
+                    expected: None,
+                    next: vec![1, 2, 3],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load_wild_afk(role.id).await.unwrap(),
+            Some(vec![1, 2, 3])
+        );
+        assert!(store
+            .save_wild_afk(
+                role.id,
+                WildAfkUpdate {
+                    expected: None,
+                    next: vec![9],
+                },
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            store.load_wild_afk(role.id).await.unwrap(),
+            Some(vec![1, 2, 3])
+        );
+        store
+            .save_wild_afk(
+                role.id,
+                WildAfkUpdate {
+                    expected: Some(vec![1, 2, 3]),
+                    next: vec![4, 5],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load_wild_afk(role.id).await.unwrap(),
+            Some(vec![4, 5])
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_battle_blob_is_revisioned_and_obligations_survive_until_delivery() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3roles-timed-battle-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db.clone(), 6);
+        let role = store
+            .create(NewRole {
+                account: "rift",
+                area: 1,
+                name: "Rift",
+                sex: 1,
+                career: 1000,
+                hair: 1,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.load_timed_battle(role.id).await.unwrap(), None);
+        store
+            .save_timed_battle(
+                role.id,
+                TimedBattleUpdate {
+                    expected: None,
+                    next: br#"{"OnePieceExtraUsed":1}"#.to_vec(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(store
+            .save_timed_battle(
+                role.id,
+                TimedBattleUpdate {
+                    expected: None,
+                    next: vec![9],
+                },
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            store.load_timed_battle(role.id).await.unwrap(),
+            Some(br#"{"OnePieceExtraUsed":1}"#.to_vec())
+        );
+        let role_id = role.id;
+        db.write(move |conn| {
+            conn.execute(
+                "INSERT INTO timed_battle_obligation(
+                    source_key, match_id, entry, role_id, grants, costs, next_state, result
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    "timed_battle/onepiece/1/100000001",
+                    1_i64,
+                    3200101_i32,
+                    role_id,
+                    vec![1_u8],
+                    vec![2_u8],
+                    vec![3_u8],
+                    vec![4_u8]
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let pending = store
+            .pending_timed_battle_obligations(role.id)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].grants, vec![1]);
+        store
+            .mark_timed_battle_obligation_delivered(pending[0].source_key.clone())
+            .await
+            .unwrap();
+        assert!(store
+            .pending_timed_battle_obligations(role.id)
+            .await
+            .unwrap()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn onepiece_multi_role_settlement_rolls_back_replays_and_survives_store_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3roles-onepiece-atomic-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db.clone(), 6);
+        let mut roles = Vec::new();
+        for index in 0..2 {
+            roles.push(
+                store
+                    .create(NewRole {
+                        account: if index == 0 { "rift-a" } else { "rift-b" },
+                        area: 1,
+                        name: if index == 0 { "RiftA" } else { "RiftB" },
+                        sex: 1,
+                        career: 1000,
+                        hair: 1,
+                        spawn: Spawn::default(),
+                    })
+                    .await
+                    .unwrap(),
+            );
+        }
+        store
+            .save_timed_battle(
+                roles[1].id,
+                TimedBattleUpdate {
+                    expected: None,
+                    next: br#"{"OnePieceExtraUsed":4}"#.to_vec(),
+                },
+            )
+            .await
+            .unwrap();
+        let settlement = |role: &RoleRow, source: &str, expected: Option<Vec<u8>>, used: i32| {
+            OnePieceSettlement {
+                source_key: source.into(),
+                match_id: 9,
+                entry: 3200101,
+                role_id: role.id,
+                expected_timed: expected,
+                next_timed: format!(r#"{{"OnePieceExtraUsed":{used}}}"#).into_bytes(),
+                expected_task: None,
+                next_task: None,
+                grants: b"[[501,1]]".to_vec(),
+                costs: Vec::new(),
+                result: vec![1, 2, 3],
+            }
+        };
+        let first = settlement(&roles[0], "timed_battle/onepiece/9/1/1000/1", None, 1);
+        let stale_second = settlement(&roles[1], "timed_battle/onepiece/9/1/1000/2", None, 5);
+        assert!(store
+            .save_onepiece_settlements(vec![first.clone(), stale_second])
+            .await
+            .is_err());
+        assert_eq!(store.load_timed_battle(roles[0].id).await.unwrap(), None);
+        assert!(store
+            .pending_timed_battle_obligations(roles[0].id)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(store.load_currency(roles[0].id).await.unwrap().is_empty());
+
+        let second = settlement(
+            &roles[1],
+            "timed_battle/onepiece/9/1/1000/2",
+            Some(br#"{"OnePieceExtraUsed":4}"#.to_vec()),
+            5,
+        );
+        let committed = vec![first.clone(), second.clone()];
+        store
+            .save_onepiece_settlements(committed.clone())
+            .await
+            .unwrap();
+        let reopened = RoleStore::new(db, 6);
+        reopened.save_onepiece_settlements(committed).await.unwrap();
+        for (role, used) in roles.iter().zip([1, 5]) {
+            assert_eq!(
+                reopened.load_timed_battle(role.id).await.unwrap(),
+                Some(format!(r#"{{"OnePieceExtraUsed":{used}}}"#).into_bytes())
+            );
+            assert!(reopened.load_currency(role.id).await.unwrap().is_empty());
+            assert_eq!(
+                reopened
+                    .pending_timed_battle_obligations(role.id)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        let award = |role: &RoleRow| TimedBattleAward {
+            role_id: role.id,
+            level: 45,
+            exp: 12,
+            job_level: 2,
+            job_exp: 3,
+            items: Vec::new(),
+            currency: vec![(7, 50)],
+        };
+        assert!(reopened
+            .apply_timed_battle_obligation(first.source_key.clone(), award(&roles[1]))
+            .await
+            .is_err());
+        assert!(reopened
+            .apply_timed_battle_obligation(first.source_key.clone(), award(&roles[0]))
+            .await
+            .unwrap());
+        assert!(!reopened
+            .apply_timed_battle_obligation(first.source_key.clone(), award(&roles[0]))
+            .await
+            .unwrap());
+        assert!(reopened
+            .apply_timed_battle_obligation(second.source_key.clone(), award(&roles[1]))
+            .await
+            .unwrap());
+        for role in &roles {
+            assert_eq!(
+                reopened.load_currency(role.id).await.unwrap(),
+                vec![(7, 50)]
+            );
+            assert!(reopened
+                .pending_timed_battle_obligations(role.id)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+        let mut conflict = first;
+        conflict.result = vec![9];
+        assert!(reopened
+            .save_onepiece_settlements(vec![conflict])
+            .await
+            .is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn wild_afk_conflict_rolls_back_kill_receipt_progress_and_bag() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3roles-wild-afk-kill-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db.clone(), 6);
+        let role = store
+            .create(NewRole {
+                account: "afk-kill",
+                area: 1,
+                name: "AfkKill",
+                sex: 1,
+                career: 1000,
+                hair: 1,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        let original = ItemRow {
+            guid: 1,
+            entry: 501,
+            stack: 1,
+            pack: 1,
+            sort: 1,
+            expire_tm: 0,
+            is_locked: false,
+            grid: 0,
+            attrs: Default::default(),
+            enchantments: Default::default(),
+        };
+        store
+            .save_kill(role.id, 1, 0, 1, 0, vec![original.clone()], vec![(1, 5)])
+            .await
+            .unwrap();
+        let receipt = EconomyCommit {
+            operation_id: "kill-afk-1".into(),
+            actor_account: role.account.clone(),
+            actor_role: role.id,
+            command_kind: "cd13a/kill-reward".into(),
+            request_fingerprint: "request".into(),
+            source_key: "kill:afk:1".into(),
+            intent_hash: "intent".into(),
+            intent_payload: b"{}".to_vec(),
+            outcome: b"{}".to_vec(),
+            child_receipts: Vec::new(),
+            before_revisions: "[]".into(),
+            after_revisions: "[]".into(),
+            leg_count: 3,
+            effective_utc_ms: 1,
+        };
+        assert!(store
+            .save_kill_with_task_receipt(
+                role.id,
+                2,
+                10,
+                2,
+                20,
+                Vec::new(),
+                vec![(1, 9)],
+                receipt,
+                None,
+                None,
+                Some(WildAfkUpdate {
+                    expected: Some(vec![7]),
+                    next: vec![8],
+                }),
+            )
+            .await
+            .is_err());
+        let saved = store.get(role.id).await.unwrap().unwrap();
+        assert_eq!(
+            (saved.level, saved.exp, saved.job_level, saved.job_exp),
+            (1, 0, 1, 0)
+        );
+        assert_eq!(store.load_items(role.id).await.unwrap(), vec![original]);
+        assert_eq!(store.load_currency(role.id).await.unwrap(), vec![(1, 5)]);
+        assert_eq!(store.load_wild_afk(role.id).await.unwrap(), None);
+        let receipts: i64 = db
+            .read(|conn| {
+                Ok(
+                    conn.query_row("SELECT COUNT(*) FROM operation_receipt", [], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(receipts, 0);
+    }
+
+    #[tokio::test]
+    async fn life_state_blobs_persist_and_reject_stale_revisions() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3roles-life-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db, 6);
+        let role = store
+            .create(NewRole {
+                account: "life",
+                area: 1,
+                name: "Life",
+                sex: 1,
+                career: 1000,
+                hair: 1,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.load_life_state(role.id).await.unwrap(), None);
+        store
+            .save_life_state(
+                role.id,
+                LifeStateUpdate {
+                    expected: None,
+                    restrict: vec![1, 2],
+                    runtime: vec![3, 4],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load_life_state(role.id).await.unwrap(),
+            Some((vec![1, 2], vec![3, 4]))
+        );
+        assert!(store
+            .save_life_state(
+                role.id,
+                LifeStateUpdate {
+                    expected: None,
+                    restrict: vec![9],
+                    runtime: vec![9],
+                },
+            )
+            .await
+            .is_err());
+        store
+            .save_life_state(
+                role.id,
+                LifeStateUpdate {
+                    expected: Some((vec![1, 2], vec![3, 4])),
+                    restrict: vec![5],
+                    runtime: vec![6],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load_life_state(role.id).await.unwrap(),
+            Some((vec![5], vec![6]))
+        );
+    }
+
+    #[tokio::test]
+    async fn life_job_blob_and_combined_action_are_atomic_and_revisioned() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3roles-life-job-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db, 6);
+        let role = store
+            .create(NewRole {
+                account: "life-job",
+                area: 1,
+                name: "LifeJob",
+                sex: 1,
+                career: 1000,
+                hair: 1,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.load_life_job(role.id).await.unwrap(), None);
+        store
+            .save_life_job(
+                role.id,
+                LifeJobUpdate {
+                    expected: None,
+                    next: vec![1, 2],
+                },
+            )
+            .await
+            .unwrap();
+        assert!(store
+            .save_life_job(
+                role.id,
+                LifeJobUpdate {
+                    expected: None,
+                    next: vec![9],
+                },
+            )
+            .await
+            .is_err());
+        store
+            .save_life_state(
+                role.id,
+                LifeStateUpdate {
+                    expected: None,
+                    restrict: vec![3],
+                    runtime: vec![4],
+                },
+            )
+            .await
+            .unwrap();
+        let item = ItemRow {
+            guid: 1,
+            entry: 501,
+            stack: 2,
+            pack: 1,
+            sort: 1,
+            expire_tm: 0,
+            is_locked: false,
+            grid: 0,
+            attrs: Default::default(),
+            enchantments: Default::default(),
+        };
+        let stale = store
+            .save_life_job_action(
+                role.id,
+                vec![item.clone()],
+                vec![(407, 7)],
+                None,
+                Some(LifeStateUpdate {
+                    expected: Some((vec![3], vec![4])),
+                    restrict: vec![5],
+                    runtime: vec![6],
+                }),
+                LifeJobUpdate {
+                    expected: None,
+                    next: vec![7],
+                },
+            )
+            .await;
+        assert!(stale.is_err());
+        assert!(store.load_items(role.id).await.unwrap().is_empty());
+        assert_eq!(
+            store.load_life_job(role.id).await.unwrap(),
+            Some(vec![1, 2])
+        );
+        assert_eq!(
+            store.load_life_state(role.id).await.unwrap(),
+            Some((vec![3], vec![4]))
+        );
+        store
+            .save_life_job_action(
+                role.id,
+                vec![item.clone()],
+                vec![(407, 7)],
+                None,
+                Some(LifeStateUpdate {
+                    expected: Some((vec![3], vec![4])),
+                    restrict: vec![5],
+                    runtime: vec![6],
+                }),
+                LifeJobUpdate {
+                    expected: Some(vec![1, 2]),
+                    next: vec![7],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.load_items(role.id).await.unwrap(), vec![item]);
+        assert_eq!(store.load_currency(role.id).await.unwrap(), vec![(407, 7)]);
+        assert_eq!(store.load_life_job(role.id).await.unwrap(), Some(vec![7]));
+        assert_eq!(
+            store.load_life_state(role.id).await.unwrap(),
+            Some((vec![5], vec![6]))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[tokio::test]
     async fn creates_and_reads_a_role() {
@@ -2386,6 +3980,315 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(version, crate::SCHEMA_VERSION);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn mvp_banks_persist_and_reject_stale_or_partial_updates() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3roles-mvp-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db, 6);
+        let role = store
+            .create(NewRole {
+                account: "mvp-bank",
+                area: 1,
+                name: "MvpBank",
+                sex: 1,
+                career: 1000,
+                hair: 0,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        let expected = store.load_mvp_info(role.id).await.unwrap();
+        assert_eq!(expected.player_id, role.id);
+        assert_eq!(expected.join_remain, None);
+        let mut next = expected;
+        next.join_remain = Some(5);
+        next.team_remain = Some(3);
+        next.first_remain = Some(3);
+        next.last_remain = Some(2);
+        next.end_num = 1;
+        next.last_time = 1234;
+        store
+            .save_mvp_info(MvpInfoUpdate { expected, next })
+            .await
+            .unwrap();
+        assert_eq!(store.load_mvp_info(role.id).await.unwrap(), next);
+
+        let mut stale = next;
+        stale.last_remain = Some(1);
+        assert!(matches!(
+            store.save_mvp_info(MvpInfoUpdate { expected, next: stale }).await,
+            Err(DbError::Commit(message)) if message.contains("revision conflict")
+        ));
+        assert_eq!(store.load_mvp_info(role.id).await.unwrap(), next);
+
+        let mut partial = next;
+        partial.team_remain = None;
+        assert!(matches!(
+            store.save_mvp_info(MvpInfoUpdate { expected: next, next: partial }).await,
+            Err(DbError::Commit(message)) if message.contains("invalid MVP")
+        ));
+        assert_eq!(store.load_mvp_info(role.id).await.unwrap(), next);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod guild_challenge_reward_tests {
+    use super::*;
+    use crate::{DbConfig, GuildChallengeUpdate, GuildStore};
+
+    fn attempt(guild_id: i64) -> GuildChallengeAttemptRecord {
+        GuildChallengeAttemptRecord {
+            id: "guild:1:1:1:1:10".into(),
+            guild_id,
+            season: 1,
+            cycle: 1,
+            difficulty: 1,
+            stage: 1,
+            won: true,
+            stage_time_ms: 1234,
+            pass_time_ms: 1234,
+            is_new: true,
+            result: vec![8, 0],
+            personal: std::collections::BTreeMap::from([(
+                100000001,
+                vec![GuildChallengeGood {
+                    entry: 1,
+                    count: 5000,
+                    bind: 0,
+                }],
+            )]),
+        }
+    }
+
+    #[tokio::test]
+    async fn settlement_is_atomic_and_replay_does_not_regrant() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3-guild-challenge-reward-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let roles = RoleStore::new(db.clone(), 4);
+        let first = roles
+            .create(NewRole {
+                account: "first",
+                area: 1,
+                name: "First",
+                sex: 1,
+                career: 1000,
+                hair: 0,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        let second = roles
+            .create(NewRole {
+                account: "second",
+                area: 1,
+                name: "Second",
+                sex: 1,
+                career: 1000,
+                hair: 0,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        let guilds = GuildStore::new(db.clone());
+        let guild_id = guilds
+            .create(
+                first.id,
+                "RewardGuild".into(),
+                1000,
+                50,
+                100,
+                String::new(),
+                vec![],
+                1,
+            )
+            .await
+            .unwrap();
+        let initial = br#"{"Season":1,"Cycle":1,"Stage":1}"#.to_vec();
+        guilds
+            .save_challenge(
+                guild_id,
+                GuildChallengeUpdate {
+                    expected: None,
+                    next: initial.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let settlement = GuildChallengeSettlement {
+            attempt: attempt(guild_id),
+            state: Some(GuildChallengeUpdate {
+                expected: Some(initial.clone()),
+                next: br#"{"Season":1,"Cycle":1,"Stage":2}"#.to_vec(),
+            }),
+            roles: vec![
+                GuildChallengeRoleUpdate {
+                    role_id: first.id,
+                    expected_personal: None,
+                    next_personal: Some(br#"{"Granted":{"1:1:1":1}}"#.to_vec()),
+                    expected_task: None,
+                    next_task: Some(b"task-first".to_vec()),
+                    reward: Some(GuildChallengeRoleReward {
+                        items: Vec::new(),
+                        currency: vec![(1, 5000)],
+                    }),
+                },
+                GuildChallengeRoleUpdate {
+                    role_id: second.id,
+                    expected_personal: None,
+                    next_personal: Some(br#"{"Granted":{"1:1:1":1}}"#.to_vec()),
+                    expected_task: None,
+                    next_task: Some(b"task-second".to_vec()),
+                    reward: Some(GuildChallengeRoleReward {
+                        items: Vec::new(),
+                        currency: vec![(1, 5000)],
+                    }),
+                },
+            ],
+        };
+        roles
+            .settle_guild_challenge(settlement.clone())
+            .await
+            .unwrap();
+        roles.settle_guild_challenge(settlement).await.unwrap();
+        assert_eq!(
+            roles.load_currency(first.id).await.unwrap(),
+            vec![(1, 5000)]
+        );
+        assert_eq!(
+            roles.load_currency(second.id).await.unwrap(),
+            vec![(1, 5000)]
+        );
+        assert_eq!(
+            roles.load_guild_challenge_personal(first.id).await.unwrap(),
+            Some(br#"{"Granted":{"1:1:1":1}}"#.to_vec())
+        );
+        assert_eq!(
+            guilds.load_challenge(guild_id).await.unwrap(),
+            Some(br#"{"Season":1,"Cycle":1,"Stage":2}"#.to_vec())
+        );
+        assert_eq!(
+            roles
+                .load_guild_challenge_attempt("guild:1:1:1:1:10".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .pass_time_ms,
+            1234
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn one_stale_role_rolls_back_state_attempt_tasks_and_rewards() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3-guild-challenge-rollback-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let roles = RoleStore::new(db.clone(), 4);
+        let first = roles
+            .create(NewRole {
+                account: "first",
+                area: 1,
+                name: "First",
+                sex: 1,
+                career: 1000,
+                hair: 0,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        let second = roles
+            .create(NewRole {
+                account: "second",
+                area: 1,
+                name: "Second",
+                sex: 1,
+                career: 1000,
+                hair: 0,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        let guilds = GuildStore::new(db.clone());
+        let guild_id = guilds
+            .create(
+                first.id,
+                "RollbackGuild".into(),
+                1000,
+                50,
+                100,
+                String::new(),
+                vec![],
+                1,
+            )
+            .await
+            .unwrap();
+        let initial = br#"{"Season":1,"Cycle":1,"Stage":1}"#.to_vec();
+        guilds
+            .save_challenge(
+                guild_id,
+                GuildChallengeUpdate {
+                    expected: None,
+                    next: initial.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let update = |role_id, expected_task| GuildChallengeRoleUpdate {
+            role_id,
+            expected_personal: None,
+            next_personal: Some(b"personal".to_vec()),
+            expected_task,
+            next_task: Some(b"task".to_vec()),
+            reward: Some(GuildChallengeRoleReward {
+                items: Vec::new(),
+                currency: vec![(1, 5000)],
+            }),
+        };
+        assert!(roles
+            .settle_guild_challenge(GuildChallengeSettlement {
+                attempt: attempt(guild_id),
+                state: Some(GuildChallengeUpdate {
+                    expected: Some(initial.clone()),
+                    next: b"next".to_vec(),
+                }),
+                roles: vec![
+                    update(first.id, None),
+                    update(second.id, Some(b"stale".to_vec()))
+                ],
+            })
+            .await
+            .is_err());
+        assert_eq!(
+            guilds.load_challenge(guild_id).await.unwrap(),
+            Some(initial)
+        );
+        assert!(roles
+            .load_guild_challenge_attempt("guild:1:1:1:1:10".into())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(roles.load_currency(first.id).await.unwrap().is_empty());
+        assert!(roles.load_currency(second.id).await.unwrap().is_empty());
+        assert!(roles
+            .load_guild_challenge_personal(first.id)
+            .await
+            .unwrap()
+            .is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

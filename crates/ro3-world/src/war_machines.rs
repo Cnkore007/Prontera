@@ -2813,6 +2813,7 @@ impl WarMachineRuntime {
         self.sites.get_mut(&room_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn building_room(&self, guild_id: i64, role_id: i64) -> Option<i64> {
         self.build_rooms.get(&(guild_id, role_id)).copied()
     }
@@ -3212,17 +3213,6 @@ impl LoopState {
         let result = self.war_machine_store().delete_guild(guild_id).await;
         if result.is_ok() {
             self.war_machines.pending_guild_deletes.remove(&guild_id);
-        }
-        self.flush_war_machine_store().await;
-        result
-    }
-
-    /// Explicit battle-room cleanup: removes memory and deletes the room row.
-    pub(crate) async fn delete_war_machine_room(&mut self, room_id: i64) -> Result<bool, DbError> {
-        self.war_machines.remove_room(room_id);
-        let result = self.war_machine_store().delete_room(room_id).await;
-        if result.is_ok() {
-            self.war_machines.pending_room_deletes.remove(&room_id);
         }
         self.flush_war_machine_store().await;
         result

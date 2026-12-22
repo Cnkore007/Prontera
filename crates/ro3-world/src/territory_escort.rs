@@ -3259,70 +3259,9 @@ impl LoopState {
         Ok(actor)
     }
 
-    /// Minimal message path. `claim_reward` and `cargo_reward` are commit-aware:
-    /// they receive the staged role/ledger and must return `true` only after the
-    /// reward plus those bytes commit atomically. Other mutations use `persist`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn territory_escort_message<F, Fut>(
-        &mut self,
-        session_id: u64,
-        runtime: &mut EscortRuntime,
-        msg_id: u32,
-        body: &[u8],
-        mut claim_reward: impl FnMut(&RewardObligation, &EscortRoleState) -> bool,
-        mut cargo_reward: impl FnMut(CargoPickupGrant, &EscortLedger) -> bool,
-        mut persist: F,
-    ) -> Result<bool, String>
-    where
-        F: FnMut(&EscortRuntime) -> Fut,
-        Fut: Future<Output = Result<(), String>>,
-    {
-        let session = self
-            .sessions
-            .get(&session_id)
-            .cloned()
-            .ok_or_else(|| "escort session missing".to_string())?;
-        let actor = self.territory_escort_actor(&session).await?;
-        let config = self.territory_escort_config(runtime);
-        let now = crate::now_secs() as i64;
-        let round = Self::territory_escort_round(&config, &actor, now);
-        let mut next = runtime.clone();
-        let Some(result) = dispatch_escort_message(
-            &mut next,
-            &config,
-            &actor,
-            self.world_data.as_ref(),
-            now,
-            round,
-            msg_id,
-            body,
-            &mut claim_reward,
-            &mut cargo_reward,
-        )
-        .map_err(|error| format!("bad escort message: {error}"))?
-        else {
-            return Ok(false);
-        };
-        if next == *runtime {
-            self.send_territory_escort_result(session_id, &next, round, result, body);
-            return Ok(true);
-        }
-        let externally_committed = match &result {
-            EscortMessageResult::Claim(claim) => claim.accepted,
-            EscortMessageResult::Cargo(cargo) => cargo.accepted,
-            _ => false,
-        };
-        if !externally_committed {
-            persist(&next).await?;
-        }
-        *runtime = next;
-        self.send_territory_escort_result(session_id, runtime, round, result, body);
-        Ok(true)
-    }
-
-    /// Commit-aware message path with real award/cargo grants. Unlike the legacy
-    /// callback adapter this resolves the reward, writes character + escort state
-    /// in one transaction, and only then installs/publishes the staged runtime.
+    /// Commit-aware message path with real award/cargo grants. This resolves the
+    /// reward, writes character + escort state in one transaction, and only then
+    /// installs/publishes the staged runtime.
     /// `persist` remains the boundary for non-reward mutations.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn territory_escort_message_committed<F, Fut>(
@@ -3496,50 +3435,6 @@ impl LoopState {
         }
     }
 
-    /// Combat callback entry point. The caller supplies authoritative cart
-    /// position/HP/damage after the normal combat path has validated the hit.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn territory_escort_damage<F, Fut>(
-        &mut self,
-        session_id: u64,
-        runtime: &mut EscortRuntime,
-        cart_id: i64,
-        cart_position: [f32; 3],
-        max_hp: i64,
-        hp_after: i64,
-        effective_damage: i64,
-        mut persist: F,
-    ) -> Result<CartDamageResult, String>
-    where
-        F: FnMut(&EscortRuntime) -> Fut,
-        Fut: Future<Output = Result<(), String>>,
-    {
-        let session = self
-            .sessions
-            .get(&session_id)
-            .cloned()
-            .ok_or_else(|| "escort damage session missing".to_string())?;
-        let actor = self.territory_escort_actor(&session).await?;
-        let config = self.territory_escort_config(runtime);
-        let now = crate::now_secs() as i64;
-        let mut next = runtime.clone();
-        let result = next.apply_cart_damage(
-            &config,
-            &actor,
-            cart_id,
-            cart_position,
-            max_hp,
-            hp_after,
-            effective_damage,
-            now,
-        );
-        if next != *runtime {
-            persist(&next).await?;
-            *runtime = next;
-        }
-        Ok(result)
-    }
-
     /// Combat callback entry point with a transient cart projection. The
     /// projection must still hold pre-hit HP; `effective_damage` is subtracted
     /// exactly once here. Actor and runtime advance only after the full snapshot
@@ -3618,33 +3513,6 @@ impl LoopState {
             });
         }
         cleanup
-    }
-
-    /// Instance cleanup hook. Cargo is main-line content, so every cargo actor in
-    /// a departing instance viewer's AOI set is retired. Returns `(session, uid)`
-    /// pairs for the parent to notify without re-entering this aggregate.
-    pub(crate) fn territory_escort_cleanup_instance_aoi(
-        &mut self,
-        instance_id: i64,
-    ) -> Vec<(u64, i64)> {
-        let sessions = self
-            .sessions
-            .iter()
-            .filter_map(|(session_id, session)| {
-                session
-                    .role
-                    .as_ref()
-                    .filter(|role| role.instance_id == instance_id)
-                    .map(|_| *session_id)
-            })
-            .collect::<Vec<_>>();
-        let mut removed = Vec::new();
-        for session_id in sessions {
-            for uid in self.territory_escort_cleanup_viewer_aoi(session_id) {
-                removed.push((session_id, uid));
-            }
-        }
-        removed
     }
 
     /// One-second reconcile entry point. Guild qualification is read from the

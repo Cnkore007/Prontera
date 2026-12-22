@@ -577,6 +577,7 @@ mod tests {
     use ro3_proto::romsg::BatchBuyCommodityItem;
 
     const NOW: u64 = 1_796_965_200;
+    static NEXT_ROOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     fn fixture() -> (std::path::PathBuf, ro3_data::GameData) {
         let root = std::env::temp_dir().join(format!(
@@ -586,6 +587,10 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
+        ));
+        let root = root.with_extension(format!(
+            "{}",
+            NEXT_ROOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(root.join("config")).unwrap();
         let tables = serde_json::json!({

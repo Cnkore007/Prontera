@@ -38,8 +38,8 @@ pub use economy::{
     append_economy_receipt, append_economy_receipt_in, EconomyAppend, EconomyCommit, EconomyReceipt,
 };
 pub use guild::{
-    ExpiredFounding, GuildApplicationRow, GuildBuildingRow, GuildFoundingRow, GuildLogParam,
-    GuildLogRow, GuildMemberRow, GuildRow, GuildStore, HelperDecision,
+    ExpiredFounding, GuildApplicationRow, GuildBuildingRow, GuildChallengeUpdate, GuildFoundingRow,
+    GuildLogParam, GuildLogRow, GuildMemberRow, GuildRow, GuildStore, HelperDecision,
 };
 pub use guild_campfire::GuildCampfireStore;
 pub use guild_caravan::{GuildCaravanMemberRow, GuildCaravanStore, GuildCaravanVersionRow};
@@ -52,7 +52,10 @@ pub use league::{
 pub use party::{PartyMember, PartyRow, PartyStore, PARTY_CAPACITY};
 pub use roles::{
     DungeonJournalRow, DungeonSettlementPayload, EquipCraftInfo, EquipLevels, EquipPlan,
-    ItemEnchantment, ItemRow, NewRole, RoleRow, RoleStore, Spawn,
+    GuildChallengeAttemptRecord, GuildChallengeGood, GuildChallengeRoleReward,
+    GuildChallengeRoleUpdate, GuildChallengeSettlement, ItemEnchantment, ItemRow, LifeJobUpdate,
+    LifeStateUpdate, MvpInfo, MvpInfoUpdate, NewRole, OnePieceSettlement, RoleRow, RoleStore,
+    Spawn, TimedBattleAward, TimedBattleObligationRow, TimedBattleUpdate, WildAfkUpdate,
 };
 pub use social::{FriendStore, MailboxStore, PrivateChatStore, PRIVATE_CHAT_RETENTION_SECONDS};
 pub use territory::{
@@ -67,7 +70,7 @@ pub use territory_season::{
 pub use war_machines::WarMachineStore;
 
 /// Schema version written to `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i32 = 52;
+pub const SCHEMA_VERSION: i32 = 58;
 
 /// Minimum auto-assigned player role ID.
 ///
@@ -304,10 +307,269 @@ fn restrict_db_files(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn validate_guild_challenge_schema(tx: &Transaction<'_>) -> Result<(), DbError> {
+    let columns: Vec<(String, String, i32)> = tx
+        .prepare("SELECT name, type, pk FROM pragma_table_info('guild_challenge') ORDER BY cid")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if columns
+        .iter()
+        .map(|(name, kind, pk)| (name.as_str(), kind.to_ascii_uppercase(), *pk))
+        .collect::<Vec<_>>()
+        != vec![
+            ("guild_id", "INTEGER".to_owned(), 1),
+            ("payload", "BLOB".to_owned(), 0),
+        ]
+    {
+        return Err(DbError::SchemaMigration(
+            "guild_challenge has an unexpected schema".into(),
+        ));
+    }
+    let foreign_keys: Vec<(String, String, String, String)> = tx
+        .prepare(
+            "SELECT \"table\", \"from\", \"to\", on_delete FROM pragma_foreign_key_list('guild_challenge')",
+        )?
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let expected = vec![(
+        "guild".to_owned(),
+        "guild_id".to_owned(),
+        "id".to_owned(),
+        "CASCADE".to_owned(),
+    )];
+    if foreign_keys != expected {
+        return Err(DbError::SchemaMigration(
+            "guild_challenge must have only guild(guild_id) -> guild(id) ON DELETE CASCADE".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_guild_challenge_reward_schema(tx: &Transaction<'_>) -> Result<(), DbError> {
+    let expected = [
+        (
+            "role_guild_challenge",
+            vec![("role_id", "INTEGER", 1), ("payload", "BLOB", 0)],
+        ),
+        (
+            "guild_challenge_attempt",
+            vec![
+                ("attempt_id", "TEXT", 1),
+                ("guild_id", "INTEGER", 0),
+                ("season", "INTEGER", 0),
+                ("cycle", "INTEGER", 0),
+                ("difficulty", "INTEGER", 0),
+                ("stage", "INTEGER", 0),
+                ("won", "INTEGER", 0),
+                ("payload", "BLOB", 0),
+            ],
+        ),
+    ];
+    for (table, expected) in expected {
+        let mut statement =
+            tx.prepare("SELECT name, type, pk FROM pragma_table_info(?1) ORDER BY cid")?;
+        let columns = statement
+            .query_map([table], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i32>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let actual = columns
+            .iter()
+            .map(|(name, kind, pk)| (name.as_str(), kind.to_ascii_uppercase(), *pk))
+            .collect::<Vec<_>>();
+        let expected = expected
+            .into_iter()
+            .map(|(name, kind, pk)| (name, kind.to_string(), pk))
+            .collect::<Vec<_>>();
+        if actual != expected {
+            return Err(DbError::SchemaMigration(format!(
+                "{table} has an unexpected schema"
+            )));
+        }
+    }
+    let attempt_foreign_keys: i32 = tx.query_row(
+        "SELECT COUNT(*) FROM pragma_foreign_key_list('guild_challenge_attempt')",
+        [],
+        |row| row.get(0),
+    )?;
+    if attempt_foreign_keys != 0 {
+        return Err(DbError::SchemaMigration(
+            "guild_challenge_attempt must not cascade with guild or role deletion".into(),
+        ));
+    }
+    let foreign_keys: i32 = tx.query_row(
+        "SELECT COUNT(*) FROM pragma_foreign_key_list('role_guild_challenge')",
+        [],
+        |row| row.get(0),
+    )?;
+    let foreign_key: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT \"table\", \"from\", \"to\" FROM pragma_foreign_key_list('role_guild_challenge')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if foreign_keys != 1
+        || foreign_key
+            .as_ref()
+            .map(|(table, from, to)| (table.as_str(), from.as_str(), to.as_str()))
+            != Some(("role", "role_id", "id"))
+    {
+        return Err(DbError::SchemaMigration(
+            "role_guild_challenge must reference role(role_id) -> role(id)".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_content_state_schema(
+    tx: &Transaction<'_>,
+    include_life_job: bool,
+    include_timed_battle: bool,
+    include_guild_challenge: bool,
+    include_guild_challenge_rewards: bool,
+) -> Result<(), DbError> {
+    if include_guild_challenge_rewards {
+        validate_guild_challenge_reward_schema(tx)?;
+    }
+    if include_guild_challenge {
+        validate_guild_challenge_schema(tx)?;
+    }
+    let mut tables = vec![
+        (
+            "role_wild_afk",
+            vec![("role_id", "INTEGER", 1), ("payload", "BLOB", 0)],
+        ),
+        (
+            "role_life",
+            vec![
+                ("role_id", "INTEGER", 1),
+                ("restrict_payload", "BLOB", 0),
+                ("runtime_payload", "BLOB", 0),
+            ],
+        ),
+    ];
+    if include_life_job {
+        tables.push((
+            "role_life_job",
+            vec![("role_id", "INTEGER", 1), ("payload", "BLOB", 0)],
+        ));
+    }
+    if include_timed_battle {
+        tables.push((
+            "role_timed_battle",
+            vec![("role_id", "INTEGER", 1), ("payload", "BLOB", 0)],
+        ));
+        tables.push((
+            "timed_battle_obligation",
+            vec![
+                ("source_key", "TEXT", 1),
+                ("match_id", "INTEGER", 0),
+                ("entry", "INTEGER", 0),
+                ("role_id", "INTEGER", 0),
+                ("grants", "BLOB", 0),
+                ("costs", "BLOB", 0),
+                ("next_state", "BLOB", 0),
+                ("result", "BLOB", 0),
+                ("delivered", "INTEGER", 0),
+            ],
+        ));
+    }
+    for (table, expected) in tables {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(DbError::SchemaMigration(format!(
+                "{table} table is missing; cannot validate content state"
+            )));
+        }
+        let mut statement =
+            tx.prepare("SELECT name, type, pk FROM pragma_table_info(?1) ORDER BY cid")?;
+        let columns = statement
+            .query_map([table], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i32>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let actual = columns
+            .iter()
+            .map(|(name, kind, pk)| (name.as_str(), kind.to_ascii_uppercase(), *pk))
+            .collect::<Vec<_>>();
+        let expected = expected
+            .into_iter()
+            .map(|(name, kind, pk)| (name, kind.to_string(), pk))
+            .collect::<Vec<_>>();
+        if actual != expected {
+            return Err(DbError::SchemaMigration(format!(
+                "{table} has an unexpected content-state schema"
+            )));
+        }
+        let foreign_key_count: i32 = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_foreign_key_list(?1)",
+            [table],
+            |row| row.get(0),
+        )?;
+        let foreign_key: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT \"table\", \"from\", \"to\" FROM pragma_foreign_key_list(?1)",
+                [table],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if foreign_key_count != 1
+            || foreign_key
+                .as_ref()
+                .map(|(table, from, to)| (table.as_str(), from.as_str(), to.as_str()))
+                != Some(("role", "role_id", "id"))
+        {
+            return Err(DbError::SchemaMigration(format!(
+                "{table} must reference role(role_id) -> role(id)"
+            )));
+        }
+        let duplicates: i32 = tx.query_row(
+            &format!("SELECT COUNT(*) - COUNT(DISTINCT role_id) FROM {table}"),
+            [],
+            |row| row.get(0),
+        )?;
+        if duplicates != 0 {
+            return Err(DbError::SchemaMigration(format!(
+                "{table} contains duplicate role rows"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), DbError> {
     let version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(DbError::SchemaTooNew(version));
+    }
+    if version >= 54 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        validate_content_state_schema(
+            &tx,
+            version >= 55,
+            version >= 56,
+            version >= 57,
+            version >= 58,
+        )?;
+        if version == SCHEMA_VERSION {
+            return Ok(());
+        }
+        tx.commit()?;
     }
     if version == SCHEMA_VERSION {
         return Ok(());
@@ -1284,6 +1546,124 @@ fn migrate(conn: &mut Connection) -> Result<(), DbError> {
              ON territory_reward(instance_id, role_id);",
         )?;
     }
+    if version < 53 {
+        let mvp_table_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mvp_player')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !mvp_table_exists {
+            return Err(DbError::SchemaMigration(
+                "mvp_player table is missing; cannot migrate MVP reward banks".into(),
+            ));
+        }
+        for column in ["join_remain", "team_remain", "first_remain", "last_remain"] {
+            let has_column = tx.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('mvp_player') WHERE name = ?1",
+                [column],
+                |row| row.get::<_, i32>(0),
+            )? > 0;
+            if !has_column {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE mvp_player ADD COLUMN {column} INTEGER;"
+                ))?;
+            }
+        }
+    }
+    if version < 54 {
+        let role_table_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'role')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !role_table_exists {
+            return Err(DbError::SchemaMigration(
+                "role table is missing; cannot migrate WildAFK state".into(),
+            ));
+        }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS role_wild_afk(
+                role_id INTEGER PRIMARY KEY REFERENCES role(id) ON DELETE CASCADE,
+                payload BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS role_life(
+                role_id INTEGER PRIMARY KEY REFERENCES role(id) ON DELETE CASCADE,
+                restrict_payload BLOB NOT NULL,
+                runtime_payload BLOB NOT NULL
+            );",
+        )?;
+        let columns: i32 = tx.query_row(
+            "SELECT (SELECT COUNT(*) FROM pragma_table_info('role_wild_afk')
+                     WHERE name IN ('role_id', 'payload'))
+                  + (SELECT COUNT(*) FROM pragma_table_info('role_life')
+                     WHERE name IN ('role_id', 'restrict_payload', 'runtime_payload'))",
+            [],
+            |row| row.get(0),
+        )?;
+        if columns != 5 {
+            return Err(DbError::SchemaMigration(
+                "WildAFK/life tables have a partial v54 schema".into(),
+            ));
+        }
+    }
+    if version < 55 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS role_life_job(
+                role_id INTEGER PRIMARY KEY REFERENCES role(id) ON DELETE CASCADE,
+                payload BLOB NOT NULL
+            );",
+        )?;
+    }
+    if version < 56 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS role_timed_battle(
+                role_id INTEGER PRIMARY KEY REFERENCES role(id) ON DELETE CASCADE,
+                payload BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS timed_battle_obligation (
+                source_key TEXT PRIMARY KEY,
+                match_id INTEGER NOT NULL,
+                entry INTEGER NOT NULL,
+                role_id INTEGER NOT NULL REFERENCES role(id) ON DELETE CASCADE,
+                grants BLOB NOT NULL,
+                costs BLOB NOT NULL,
+                next_state BLOB NOT NULL,
+                result BLOB NOT NULL,
+                delivered INTEGER NOT NULL DEFAULT 0 CHECK(delivered IN (0,1))
+            );
+            CREATE INDEX IF NOT EXISTS timed_battle_pending_role
+                ON timed_battle_obligation(role_id, delivered);",
+        )?;
+    }
+    if version < 57 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS guild_challenge(
+                guild_id INTEGER PRIMARY KEY REFERENCES guild(id) ON DELETE CASCADE,
+                payload BLOB NOT NULL
+            );",
+        )?;
+    }
+    if version < 58 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS role_guild_challenge(
+                role_id INTEGER PRIMARY KEY REFERENCES role(id) ON DELETE CASCADE,
+                payload BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS guild_challenge_attempt(
+                attempt_id TEXT PRIMARY KEY,
+                guild_id INTEGER NOT NULL,
+                season INTEGER NOT NULL,
+                cycle INTEGER NOT NULL,
+                difficulty INTEGER NOT NULL,
+                stage INTEGER NOT NULL,
+                won INTEGER NOT NULL CHECK(won IN (0,1)),
+                payload BLOB NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS guild_challenge_attempt_guild
+                ON guild_challenge_attempt(guild_id, season, cycle, difficulty, stage);",
+        )?;
+    }
+    validate_content_state_schema(&tx, true, true, true, true)?;
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     tx.commit()?;
     Ok(())
@@ -1470,6 +1850,182 @@ mod tests {
         let db = Db::open(DbConfig::new(&path)).unwrap();
         db.flush().await.unwrap();
         drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn mvp_bank_v53_migration_is_nullable_and_idempotent() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3db-mvp-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let path = dir.join("prontera.db");
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        db.write(|conn| {
+            conn.execute(
+                "INSERT INTO role(id, account, area, name, sex, career, create_time,
+                                  last_login_time, scene_entry, pos_x, pos_y, pos_z)
+                 VALUES(100000001, 'mvp', 1, 'Mvp', 1, 1000, 1, 1, 10111, 0, 0, 0)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO mvp_player(player_id, first_num, end_num, join_num, team_num, last_time,
+                                        join_remain, team_remain, first_remain, last_remain)
+                 VALUES(100000001, 1, 2, 3, 4, 5, 6, 7, 8, 9)",
+                [],
+            )?;
+            conn.execute_batch(
+                "ALTER TABLE mvp_player DROP COLUMN join_remain;
+                 ALTER TABLE mvp_player DROP COLUMN team_remain;
+                 ALTER TABLE mvp_player DROP COLUMN first_remain;
+                 ALTER TABLE mvp_player DROP COLUMN last_remain;
+                 PRAGMA user_version = 52;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(db);
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        let snapshot: (i32, i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>) = db
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT (SELECT COUNT(*) FROM pragma_table_info('mvp_player')
+                             WHERE name IN ('join_remain','team_remain','first_remain','last_remain')),
+                            end_num, join_remain, team_remain, first_remain, last_remain
+                     FROM mvp_player WHERE player_id=100000001",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(snapshot, (4, 2, None, None, None, None));
+        drop(db);
+        let _ = Db::open(DbConfig::new(&path)).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn content_state_v55_migration_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3db-wild-afk-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let path = dir.join("prontera.db");
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        db.write(|conn| {
+            conn.execute(
+                "INSERT INTO role(id, account, area, name, sex, career, create_time,
+                                  last_login_time, scene_entry, pos_x, pos_y, pos_z)
+                 VALUES(100000001, 'afk', 1, 'Afk', 1, 1000, 1, 1, 10111, 0, 0, 0)",
+                [],
+            )?;
+            conn.execute_batch(
+                "DROP TABLE role_wild_afk; DROP TABLE role_life; PRAGMA user_version = 53;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(db);
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        let snapshot: (i32, i32) = db
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT (SELECT COUNT(*) FROM pragma_table_info('role_wild_afk')
+                             WHERE name IN ('role_id','payload'))
+                          + (SELECT COUNT(*) FROM pragma_table_info('role_life')
+                             WHERE name IN ('role_id','restrict_payload','runtime_payload'))
+                          + (SELECT COUNT(*) FROM pragma_table_info('role_life_job')
+                             WHERE name IN ('role_id','payload')),
+                            (SELECT COUNT(*) FROM role_wild_afk WHERE role_id=100000001)
+                          + (SELECT COUNT(*) FROM role_life WHERE role_id=100000001)
+                          + (SELECT COUNT(*) FROM role_life_job WHERE role_id=100000001)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(snapshot, (7, 0));
+        drop(db);
+        let _ = Db::open(DbConfig::new(&path)).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn life_job_v55_migration_preserves_v54_content() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3db-life-job-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let path = dir.join("prontera.db");
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        db.write(|conn| {
+            conn.execute(
+                "INSERT INTO role(id, account, area, name, sex, career, create_time,
+                                  last_login_time, scene_entry, pos_x, pos_y, pos_z)
+                 VALUES(100000001, 'life', 1, 'Life', 1, 1000, 1, 1, 10111, 0, 0, 0)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO role_wild_afk(role_id, payload) VALUES(100000001, ?1)",
+                [vec![1, 2]],
+            )?;
+            conn.execute(
+                "INSERT INTO role_life(role_id, restrict_payload, runtime_payload)
+                 VALUES(100000001, ?1, ?2)",
+                rusqlite::params![vec![3u8, 4], vec![5u8, 6]],
+            )?;
+            conn.execute_batch("DROP TABLE role_life_job; PRAGMA user_version = 54;")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(db);
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        let snapshot: (i32, Vec<u8>, Vec<u8>, Vec<u8>) = db
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT (SELECT COUNT(*) FROM pragma_table_info('role_life_job')),
+                            (SELECT payload FROM role_wild_afk WHERE role_id=100000001),
+                            (SELECT restrict_payload FROM role_life WHERE role_id=100000001),
+                            (SELECT runtime_payload FROM role_life WHERE role_id=100000001)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(snapshot, (2, vec![1, 2], vec![3, 4], vec![5, 6]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn malformed_existing_v54_content_table_fails_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3db-malformed-content-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let path = dir.join("prontera.db");
+        let db = Db::open(DbConfig::new(&path)).unwrap();
+        db.write(|conn| {
+            conn.execute_batch(
+                "DROP TABLE role_wild_afk;
+                 CREATE TABLE role_wild_afk(role_id INTEGER, payload BLOB);
+                 PRAGMA user_version = 54;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(db);
+        assert!(Db::open(DbConfig::new(&path)).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

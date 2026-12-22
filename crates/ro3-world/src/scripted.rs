@@ -16,8 +16,9 @@
 //! helpers map a validated ring interaction through its one action-210 message
 //! to the post-swap Bell slot; ambiguous message/ring mappings fail closed.
 //! `lib.rs` still owns the final step/tick and 32700 wiring for those helpers.
-//! Scenes requiring seek, shelter, cannons, rides or companions therefore
-//! remain closed.
+//! Scenes requiring shelter, cannons, rides or companions therefore
+//! remain closed. Seek is driven by a generation-tagged, single-callback
+//! runtime on the world tick; its points complete only the winning lookup.
 
 use std::collections::{HashMap, HashSet};
 
@@ -38,17 +39,20 @@ use crate::{msg_id, LoopState};
 /// own UID namespace below 2^53 so a 32700 on them never reaches world NPCs.
 pub const SCENE_ACTOR_UID_BASE: u64 = 1 << 47;
 pub const SCENE_ACTOR_UID_LIMIT: u64 = SCENE_ACTOR_UID_BASE << 1;
+/// `LC_DunGeon_VarDefine` PGuideWayList: scene-editor routes the client draws.
+pub const GUIDE_WAY_VAR: i32 = 10021;
 
 pub fn is_scene_actor_uid(uid: u64) -> bool {
     (SCENE_ACTOR_UID_BASE..SCENE_ACTOR_UID_LIMIT).contains(&uid)
 }
 
-/// The two `NPCConfig._iNPCType` values upstream allows a scene actor to use:
-/// 1 is a monster unit, 2 is an NPC. Any other type fails closed.
+/// The `NPCConfig._iNPCType` values used by scripted scene actors: 1 is a
+/// monster unit, 2 an NPC, and 10 a bullet/prop unit such as Whaleback clouds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActorKind {
     Monster,
     Npc,
+    Prop,
 }
 
 impl ActorKind {
@@ -56,15 +60,17 @@ impl ActorKind {
         match npc_type {
             1 => Some(Self::Monster),
             2 => Some(Self::Npc),
+            10 => Some(Self::Prop),
             _ => None,
         }
     }
 
-    /// Entity type the client receives: `UT_Monster` 1 or `UT_Npc` 2.
+    /// Entity type the client receives (`UT_Monster` 1, `UT_Npc` 2, bullet 10).
     pub fn entity_type(self) -> i32 {
         match self {
             Self::Monster => 1,
             Self::Npc => 2,
+            Self::Prop => 10,
         }
     }
 }
@@ -229,16 +235,40 @@ impl Shelter {
     }
 }
 
-/// The slide/shuffle/reaction/shelter blocks of one scripted step, parsed
+/// Moonlight Flower's hide-and-seek game (upstream `ReconstructedDungeons.Seek`).
+/// The step's Point triggers are hiding places, not immediate completions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Seek {
+    pub rounds: i32,
+    pub searched_radius: f32,
+    pub opening: Vec<i32>,
+    pub round: i32,
+    pub countdown: i32,
+    pub longer: i32,
+    pub won: i32,
+    pub found: i32,
+}
+
+/// The slide/shuffle/reaction/shelter/seek blocks of one scripted step, parsed
 /// independently of [`ScriptedStep`]. Scene-level clear fields are attached to
 /// the terminal step by [`parse_scene`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StepMechanics {
+    /// `None`: the scene does not author per-step routes; `Some([])`: hide all.
+    pub guides: Option<Vec<i64>>,
+    pub cannon: Option<Cannon>,
     pub slide: Option<Slide>,
     pub shuffle: Option<Shuffle>,
     pub reaction: Option<StepReaction>,
     pub shelter: Option<Shelter>,
+    pub seek: Option<Seek>,
     pub clear_policy: SceneClearPolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cannon {
+    pub interaction: i64,
+    pub fire: i32,
 }
 
 /// A scene-editor point plus the actor's authored placement offset.
@@ -275,6 +305,9 @@ pub trait ActorResolver {
     fn npc_type(&self, npc: i32) -> Option<i64>;
     fn has_point(&self, point: i64) -> bool;
     fn has_buff(&self, buff: i32) -> bool;
+    fn has_guide_route(&self, _route: i64) -> bool {
+        false
+    }
 
     /// Scene-editor point placement for runtime sync. Resolvers that only model
     /// validation can leave this as `None`; runtime sync then fails closed.
@@ -295,6 +328,13 @@ pub trait ActorResolver {
     /// `ChatConfig` row presence used by shuffle announcement lines.
     fn has_chat(&self, _chat: i32) -> bool {
         false
+    }
+
+    /// `ChatConfig._iTime` in milliseconds. `None` means a missing row or a
+    /// malformed duration; callers must distinguish these before using seek's
+    /// absent-row-only 5000 ms fallback.
+    fn chat_time_ms(&self, _chat: i32) -> Option<u64> {
+        None
     }
 
     /// `SkillConfig` row presence used by a slide's end animation.
@@ -451,21 +491,91 @@ pub fn validate_reaction(
         && effect_valid(&reaction.complete)
 }
 
-/// Validates the slide/shuffle/reaction blocks parsed for one step atomically.
+/// Validates seek against the same references as upstream's catalog. The point
+/// triggers are exclusively hiding places; mixing in another mechanic would
+/// leave competing completion/cleanup paths, so those combinations fail closed.
+pub fn validate_seek(
+    actors: &[SceneActor],
+    complete: &[Trigger],
+    seek: &Seek,
+    resolver: &impl ActorResolver,
+) -> bool {
+    validate_seek_shape(actors, seek, resolver)
+        && !complete.is_empty()
+        && complete.iter().all(|trigger| {
+            trigger.kind == TriggerKind::Point
+                && trigger.id > 0
+                && trigger.radius.is_finite()
+                && trigger.radius > 0.0
+                && resolver.has_point(trigger.id)
+        })
+}
+
+fn validate_seek_shape(actors: &[SceneActor], seek: &Seek, resolver: &impl ActorResolver) -> bool {
+    !actors.is_empty()
+        && seek.rounds > 0
+        && seek.searched_radius.is_finite()
+        && seek.searched_radius >= 0.0
+        && seek
+            .opening
+            .iter()
+            .chain([
+                &seek.round,
+                &seek.countdown,
+                &seek.longer,
+                &seek.won,
+                &seek.found,
+            ])
+            .all(|chat| *chat > 0 && resolver.has_chat(*chat))
+        && resolver.chat_time_ms(seek.countdown).is_some()
+}
+
+/// Validates the slide/shuffle/reaction/shelter/seek blocks parsed for one step
+/// atomically, including conflicts with the seek completion protocol.
 pub fn validate_step_mechanics(
     actors: &[SceneActor],
     mechanics: &StepMechanics,
     resolver: &impl ActorResolver,
 ) -> bool {
-    mechanics
-        .slide
-        .as_ref()
-        .is_none_or(|slide| validate_slide(slide, resolver))
+    let guides_valid = mechanics.guides.as_ref().is_none_or(|routes| {
+        routes
+            .iter()
+            .all(|route| *route > 0 && resolver.has_guide_route(*route))
+    });
+    let cannon_valid = mechanics.cannon.as_ref().is_none_or(|cannon| {
+        cannon.interaction > 0 && cannon.fire > 0 && resolver.has_skill(cannon.fire)
+    });
+    let seek_conflict = mechanics.seek.is_some()
+        && (mechanics.slide.is_some()
+            || mechanics.shuffle.is_some()
+            || mechanics.reaction.is_some()
+            || mechanics.shelter.is_some());
+    guides_valid
+        && cannon_valid
+        && !seek_conflict
+        && mechanics
+            .slide
+            .as_ref()
+            .is_none_or(|slide| validate_slide(slide, resolver))
         && mechanics
             .shuffle
             .as_ref()
             .is_none_or(|shuffle| validate_shuffle(actors, shuffle, resolver))
         && validate_reaction(actors, mechanics, resolver)
+        && mechanics
+            .seek
+            .as_ref()
+            .is_none_or(|seek| validate_seek_shape(actors, seek, resolver))
+}
+
+/// Validates seek's step-specific completion triggers. Kept separate from the
+/// actor/mechanics validator because ordinary point validation also applies to
+/// steps without seek.
+pub fn validate_step_seek_triggers(step: &ScriptedStep, resolver: &impl ActorResolver) -> bool {
+    step.mechanics
+        .seek
+        .as_ref()
+        .is_none_or(|seek| validate_seek(&step.actors, &step.complete, seek, resolver) && !step.all)
 }
 
 /// Validates a shelter's numeric rules and every upstream catalog reference:
@@ -577,7 +687,7 @@ pub fn actor_entity_profile(
                 speed_cm: template.speed_cm,
             })
         }
-        ActorKind::Npc => {
+        ActorKind::Npc | ActorKind::Prop => {
             let row = data.row("NPCConfig", i64::from(actor.npc()))?;
             Some(ActorEntityProfile {
                 name: data.display_text_of(row, "_kName"),
@@ -665,7 +775,7 @@ pub fn actor_entity_snapshot(
             buff_data,
             ..Default::default()
         },
-        ActorKind::Npc => {
+        ActorKind::Npc | ActorKind::Prop => {
             let npc = WorldNpc {
                 uid: actor.uid as i64,
                 scene: 0,
@@ -681,6 +791,7 @@ pub fn actor_entity_snapshot(
                 entry: Value::Null,
             };
             let mut entity = crate::npc_entity(&npc);
+            entity.entity_type = actor.kind.entity_type();
             if let Some(movement) = entity.movement_info.as_mut() {
                 movement.server_time = now as i64;
             }
@@ -696,7 +807,7 @@ pub fn actor_entity_snapshot(
 pub fn actor_aoi_entity(actor: &SceneActorInstance) -> aoi::Entity {
     match actor.kind {
         ActorKind::Monster => aoi::Entity::Monster(actor.uid as i64),
-        ActorKind::Npc => aoi::Entity::Npc(actor.uid as i64),
+        ActorKind::Npc | ActorKind::Prop => aoi::Entity::Npc(actor.uid as i64),
     }
 }
 
@@ -1655,6 +1766,7 @@ pub fn match_scripted_trigger(
 pub struct FightSpawn {
     pub npc: i32,
     pub point: i64,
+    pub route: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1680,6 +1792,12 @@ pub struct ScriptedScene {
 }
 
 impl ScriptedScene {
+    pub fn has_step_guides(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| step.mechanics.guides.is_some())
+    }
+
     /// The authored delay between the terminal completion and scene transition.
     pub fn continue_after_ms(&self) -> u64 {
         self.steps
@@ -1698,6 +1816,26 @@ impl ScriptedScene {
         self.steps
             .last()
             .map_or_default(|step| step.mechanics.clear_policy)
+    }
+
+    /// The current step's authored routes. Settlement returns an empty list so
+    /// the client removes the arrows; the caller decides whether the scene has
+    /// any routes and is eligible for solo guide arrows.
+    pub fn guide_routes(&self, step: usize, settled: bool) -> Option<Vec<i64>> {
+        if settled {
+            return Some(Vec::new());
+        }
+        if !self.has_step_guides() {
+            return None;
+        }
+        Some(
+            self.steps
+                .get(step)?
+                .mechanics
+                .guides
+                .clone()
+                .unwrap_or_default(),
+        )
     }
 }
 
@@ -1771,6 +1909,13 @@ impl ActorResolver for LoopActorResolver<'_> {
         self.world_data.map(self.scene).points.contains_key(&point)
     }
 
+    fn has_guide_route(&self, route: i64) -> bool {
+        self.world_data
+            .map(self.scene)
+            .guide_paths
+            .contains_key(&route)
+    }
+
     fn has_buff(&self, buff: i32) -> bool {
         self.world_data
             .data()
@@ -1811,6 +1956,11 @@ impl ActorResolver for LoopActorResolver<'_> {
             .is_some()
     }
 
+    fn chat_time_ms(&self, chat: i32) -> Option<u64> {
+        let row = self.world_data.data().row("ChatConfig", i64::from(chat))?;
+        u64::try_from(row.get("_iTime")?.as_i64()?).ok()
+    }
+
     fn scene_point(&self, point: i64) -> Option<MapPoint> {
         self.world_data.map(self.scene).points.get(&point).copied()
     }
@@ -1832,6 +1982,7 @@ fn actor_active_buff(buff: &ActorBuff) -> crate::ActiveBuff {
         shield: 0,
         state: 0,
         periodic_source: None,
+        cooked_food_attribute: None,
         next_periodic_ms: 0,
     }
 }
@@ -1893,7 +2044,7 @@ impl SceneActorWorld for LoopState {
                     Some(actor_aoi_entity(actor)),
                 );
             }
-            ActorKind::Npc => {
+            ActorKind::Npc | ActorKind::Prop => {
                 let Some(profile) = actor_entity_profile(self.world_data.data().as_ref(), actor)
                 else {
                     return;
@@ -1981,7 +2132,7 @@ impl SceneActorWorld for LoopState {
                 }
                 self.refresh_monster_buffs(uid);
             }
-            ActorKind::Npc => {
+            ActorKind::Npc | ActorKind::Prop => {
                 if !delta.removed_guids.is_empty() {
                     self.broadcast_scene_at_instance(
                         scene,
@@ -2031,7 +2182,6 @@ impl SceneActorWorld for LoopState {
     }
 }
 
-#[allow(dead_code)]
 impl LoopState {
     fn actor_viewers(&self, scene: i64, instance_id: i64, pos: [f32; 3], radius: f32) -> Vec<u64> {
         self.scenes
@@ -2235,7 +2385,7 @@ impl LoopState {
                 .get(&(actor.uid as i64))
                 .filter(|unit| unit.scene == scene)
                 .map(|unit| crate::monster_entity(unit, now)),
-            ActorKind::Npc => {
+            ActorKind::Npc | ActorKind::Prop => {
                 let profile = actor_entity_profile(self.world_data.data().as_ref(), actor)?;
                 actors.entity_snapshot(actor, &profile, now)
             }
@@ -2259,7 +2409,8 @@ impl LoopState {
                 // Monster actors already live in `LoopState::monsters` (and
                 // therefore the normal AOI candidate sweep); only NPC actors
                 // (or a monster missing from the unit map) need an extra entry.
-                actor.kind == ActorKind::Npc || !self.monsters.contains_key(&(actor.uid as i64))
+                matches!(actor.kind, ActorKind::Npc | ActorKind::Prop)
+                    || !self.monsters.contains_key(&(actor.uid as i64))
             })
             .filter_map(|actor| {
                 let placement = actors.placement(actor.uid).or_else(|| {
@@ -2324,7 +2475,7 @@ impl ScriptedMechanicsWorld for LoopState {
                 };
                 actors.can_sync_runtime(wanted, &resolver)
             }
-            MechanicsEffect::ShuffleSay { .. } => true,
+            MechanicsEffect::ShuffleSay { .. } | MechanicsEffect::SeekSay { .. } => true,
         }
     }
 
@@ -2451,30 +2602,46 @@ impl ScriptedMechanicsWorld for LoopState {
                 instance_id,
                 notify,
             } => {
-                let members: Vec<u64> = self
-                    .scenes
-                    .get(&scene)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .collect();
-                for session in members {
-                    let visible = self.sessions.get(&session).is_some_and(|session| {
-                        !session.self_pending
-                            && session.role.as_ref().is_some_and(|role| {
-                                role.instance_id == *instance_id && !role.scene_loading
-                            })
-                    });
-                    if visible {
-                        self.send_game(session, SYSTEM_BOARD_CAST_MSG, notify);
-                    }
-                }
+                self.send_seek_or_shuffle_say(scene, *instance_id, notify);
+            }
+            MechanicsEffect::SeekSay {
+                instance_id,
+                notify,
+            } => {
+                self.send_seek_or_shuffle_say(scene, *instance_id, notify);
             }
         }
     }
 }
 
 impl LoopState {
+    fn send_seek_or_shuffle_say(
+        &mut self,
+        scene: i64,
+        instance_id: i64,
+        notify: &SystemBoardCastMsgNtf,
+    ) {
+        let members: Vec<u64> = self
+            .scenes
+            .get(&scene)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        for session in members {
+            let visible = self.sessions.get(&session).is_some_and(|session| {
+                !session.self_pending
+                    && session
+                        .role
+                        .as_ref()
+                        .is_some_and(|role| role.instance_id == instance_id && !role.scene_loading)
+            });
+            if visible {
+                self.send_game(session, SYSTEM_BOARD_CAST_MSG, notify);
+            }
+        }
+    }
+
     fn mechanics_player(&self, player: i64) -> Option<u64> {
         let session_id = *self.role_owner.get(&player)?;
         let session = self.sessions.get(&session_id)?;
@@ -2538,7 +2705,7 @@ impl LoopState {
             .clone();
         match actor.kind {
             ActorKind::Monster if !self.monsters.contains_key(&(actor.uid as i64)) => None,
-            ActorKind::Npc => {
+            ActorKind::Npc | ActorKind::Prop => {
                 let resolver = LoopActorResolver {
                     world_data: self.world_data.as_ref(),
                     scene,
@@ -3401,6 +3568,257 @@ pub fn apply_reaction_buff(
 /// Wire ids local to this slice; `lib.rs` does not need new constants to call it.
 pub const CUSTOM_DATA_CHANGE: u32 = 31018;
 pub const SYSTEM_BOARD_CAST_MSG: u32 = 1022;
+pub const SEEK_OPENING_GAP_MS: u64 = 1_500;
+pub const SEEK_WARN_MS: u64 = 3_000;
+pub const SEEK_PAUSE_MS: u64 = 3_000;
+pub const SEEK_FALLBACK_COUNTDOWN_MS: u64 = 5_000;
+
+/// One loaded participant at lookup time. The caller filters loading and
+/// non-instance members; dead/reconnect-pending participants still count, matching
+/// upstream `Present(a).Where(Loaded && !SceneLoading)`. Positions are horizontal X/Z metres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeekParticipant {
+    pub role: i64,
+    pub pos: [f32; 3],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeekPhase {
+    Opening { next: usize },
+    Round { round: i32 },
+    Countdown { lookup_at_ms: u64 },
+    Look { round: i32 },
+}
+
+/// The only current delayed callback for a game. Replacing the runtime also
+/// replaces its generation, so no callback from an older game can survive.
+#[derive(Debug, Clone)]
+pub struct SeekRuntime {
+    pub instance_id: i64,
+    pub scene: i64,
+    pub generation: u64,
+    seek: Seek,
+    hiding_points: Vec<(i64, f32)>,
+    phase: SeekPhase,
+    pub due_at_ms: u64,
+    pub round: i32,
+    pub searched: HashSet<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SeekLook {
+    /// No loaded participants: upstream does nothing and leaves no timer.
+    Empty,
+    Found,
+    /// Chats precede committing the completion through the normal step path.
+    Won {
+        completion_index: usize,
+        point: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SeekEvent {
+    Say(SystemBoardCastMsgNtf),
+    Look(SeekLook),
+    /// A present but malformed countdown row fails closed instead of falling
+    /// back to an invented duration.
+    InvalidCountdown,
+}
+
+/// Upstream `SeekChatAsync`: 1022 System, source Npc, scene actor uid as the
+/// bubble target. A missing actor uses uid zero, not a fabricated world unit.
+pub fn seek_chat(chat: i32, actor_uid: u64) -> SystemBoardCastMsgNtf {
+    SystemBoardCastMsgNtf {
+        source: MsgSource::Npc as i32,
+        chat_id: chat,
+        player_id: i64::try_from(actor_uid).unwrap_or(i64::MAX),
+        ..Default::default()
+    }
+}
+
+impl MechanicsRuntime {
+    pub fn start_seek(
+        &mut self,
+        instance_id: i64,
+        scene: i64,
+        generation: u64,
+        seek: &Seek,
+        hiding_points: &[Trigger],
+        now_ms: u64,
+    ) {
+        self.seeks.insert(
+            instance_id,
+            SeekRuntime {
+                instance_id,
+                scene,
+                generation,
+                seek: seek.clone(),
+                hiding_points: hiding_points
+                    .iter()
+                    .map(|trigger| (trigger.id, trigger.radius))
+                    .collect(),
+                phase: if seek.opening.is_empty() {
+                    SeekPhase::Round { round: 1 }
+                } else {
+                    SeekPhase::Opening { next: 0 }
+                },
+                due_at_ms: now_ms,
+                round: 1,
+                searched: HashSet::new(),
+            },
+        );
+    }
+
+    pub fn due_seeks(&self, now_ms: u64) -> Vec<i64> {
+        let mut due = self
+            .seeks
+            .iter()
+            .filter(|(_, runtime)| now_ms >= runtime.due_at_ms)
+            .map(|(instance_id, _)| *instance_id)
+            .collect::<Vec<_>>();
+        due.sort_unstable();
+        due
+    }
+
+    /// Takes one callback exactly once. The caller validates that its instance,
+    /// step and generation are still current before calling. Late ticks process
+    /// one phase; round/look pauses start from the actual callback, as upstream.
+    pub fn take_due_seek(
+        &mut self,
+        instance_id: i64,
+        generation: u64,
+        now_ms: u64,
+        live_actor_uid: u64,
+        members: &[SeekParticipant],
+        resolver: &impl ActorResolver,
+    ) -> Option<Vec<SeekEvent>> {
+        let runtime = self.seeks.get(&instance_id)?;
+        if runtime.generation != generation || now_ms < runtime.due_at_ms {
+            return None;
+        }
+        let round = runtime.round;
+        let mut next = runtime.clone();
+        let mut events = Vec::new();
+        match next.phase {
+            SeekPhase::Opening {
+                next: opening_index,
+            } => {
+                if let Some(chat) = next.seek.opening.get(opening_index) {
+                    events.push(SeekEvent::Say(seek_chat(*chat, live_actor_uid)));
+                    next.phase = if opening_index + 1 == next.seek.opening.len() {
+                        SeekPhase::Round { round: 1 }
+                    } else {
+                        SeekPhase::Opening {
+                            next: opening_index + 1,
+                        }
+                    };
+                    next.due_at_ms = runtime.due_at_ms.saturating_add(SEEK_OPENING_GAP_MS);
+                } else {
+                    next.phase = SeekPhase::Round { round: 1 };
+                    next.due_at_ms = runtime.due_at_ms.saturating_add(SEEK_OPENING_GAP_MS);
+                }
+            }
+            SeekPhase::Round { round } => {
+                events.push(SeekEvent::Say(seek_chat(next.seek.round, live_actor_uid)));
+                let countdown = match resolver.chat_time_ms(next.seek.countdown) {
+                    Some(ms) => ms,
+                    None if resolver.has_chat(next.seek.countdown) => {
+                        self.seeks.remove(&instance_id);
+                        events.push(SeekEvent::InvalidCountdown);
+                        return Some(events);
+                    }
+                    None => SEEK_FALLBACK_COUNTDOWN_MS,
+                };
+                let warn_at = now_ms.saturating_add(SEEK_WARN_MS);
+                next.phase = SeekPhase::Countdown {
+                    lookup_at_ms: warn_at.saturating_add(countdown),
+                };
+                next.due_at_ms = warn_at;
+                next.round = round;
+            }
+            SeekPhase::Countdown { lookup_at_ms } => {
+                events.push(SeekEvent::Say(seek_chat(
+                    next.seek.countdown,
+                    live_actor_uid,
+                )));
+                next.phase = SeekPhase::Look { round };
+                next.due_at_ms = lookup_at_ms;
+            }
+            SeekPhase::Look { round } => {
+                if members.is_empty() {
+                    self.seeks.remove(&instance_id);
+                    return Some(vec![SeekEvent::Look(SeekLook::Empty)]);
+                }
+                let mut places = Vec::new();
+                for member in members {
+                    let place = next.hiding_place(member, resolver);
+                    if place.is_none() {
+                        events.push(SeekEvent::Say(seek_chat(next.seek.found, live_actor_uid)));
+                        next.round = 1;
+                        next.searched.clear();
+                        next.phase = SeekPhase::Round { round: 1 };
+                        next.due_at_ms = now_ms.saturating_add(SEEK_PAUSE_MS);
+                        events.push(SeekEvent::Look(SeekLook::Found));
+                        self.seeks.insert(instance_id, next);
+                        return Some(events);
+                    }
+                    places.push(place.expect("checked above"));
+                }
+                for place in &places {
+                    if let Some(at) = resolver.scene_point(*place) {
+                        for (trigger, _) in &next.hiding_points {
+                            if resolver.scene_point(*trigger).is_some_and(|point| {
+                                horizontal_distance(at.x, at.z, point.x, point.z)
+                                    <= next.seek.searched_radius
+                            }) {
+                                next.searched.insert(*trigger);
+                            }
+                        }
+                    }
+                }
+                if round >= next.seek.rounds {
+                    let first = places[0];
+                    events.push(SeekEvent::Say(seek_chat(next.seek.won, live_actor_uid)));
+                    events.push(SeekEvent::Look(SeekLook::Won {
+                        completion_index: next
+                            .hiding_points
+                            .iter()
+                            .position(|(point, _)| *point == first)
+                            .unwrap_or(0),
+                        point: first,
+                    }));
+                    self.seeks.remove(&instance_id);
+                    return Some(events);
+                }
+                events.push(SeekEvent::Say(seek_chat(next.seek.longer, live_actor_uid)));
+                next.round = round + 1;
+                next.phase = SeekPhase::Round { round: next.round };
+                next.due_at_ms = now_ms.saturating_add(SEEK_PAUSE_MS);
+            }
+        }
+        self.seeks.insert(instance_id, next);
+        Some(events)
+    }
+}
+
+fn horizontal_distance(ax: f32, az: f32, bx: f32, bz: f32) -> f32 {
+    ((ax - bx) * (ax - bx) + (az - bz) * (az - bz)).sqrt()
+}
+
+impl SeekRuntime {
+    fn hiding_place(&self, member: &SeekParticipant, resolver: &impl ActorResolver) -> Option<i64> {
+        self.hiding_points
+            .iter()
+            .find(|(point, radius)| {
+                !self.searched.contains(point)
+                    && resolver.scene_point(*point).is_some_and(|at| {
+                        horizontal_distance(member.pos[0], member.pos[2], at.x, at.z) <= *radius
+                    })
+            })
+            .map(|(point, _)| *point)
+    }
+}
 
 /// One player's mechanics state. Buffs deliberately outlive `SlideRuntime::stop`:
 /// upstream clears the slide buff on scene/death cleanup, not on every slide end.
@@ -3471,6 +3889,12 @@ pub enum MechanicsEffect {
         instance_id: i64,
         notify: SystemBoardCastMsgNtf,
     },
+    /// A seek line carries the first active scene actor's UID, including when
+    /// the actor list is empty (upstream's `FirstOrDefault()?.Uid ?? 0`).
+    SeekSay {
+        instance_id: i64,
+        notify: SystemBoardCastMsgNtf,
+    },
 }
 
 /// Two-phase world boundary. `preflight` must be pure and check every fallible
@@ -3522,6 +3946,7 @@ pub struct MechanicsRuntime {
     pub players: HashMap<i64, PlayerMechanics>,
     pub shuffles: HashMap<i64, ShuffleRuntime>,
     pub shelters: HashMap<i64, ShelterRuntime>,
+    pub seeks: HashMap<i64, SeekRuntime>,
     pub continuations: HashMap<i64, SceneContinuation>,
 }
 
@@ -3698,6 +4123,7 @@ impl MechanicsRuntime {
     pub fn clear_instance(&mut self, instance_id: i64) {
         self.shuffles.remove(&instance_id);
         self.shelters.remove(&instance_id);
+        self.seeks.remove(&instance_id);
         self.continuations.remove(&instance_id);
     }
 
@@ -3997,7 +4423,7 @@ impl MechanicsRuntime {
     }
 }
 
-fn dispatch_atomic(
+pub(crate) fn dispatch_atomic(
     world: &mut impl ScriptedMechanicsWorld,
     scene: i64,
     actors: &mut SceneActors,
@@ -4038,7 +4464,7 @@ pub fn parse_scene_clear_policy(value: &Value) -> Option<SceneClearPolicy> {
     })
 }
 
-fn parse_scene(id: Option<i64>, value: &Value) -> Option<ScriptedScene> {
+pub(crate) fn parse_scene(id: Option<i64>, value: &Value) -> Option<ScriptedScene> {
     let id = id.filter(|id| *id > 0)?;
     if value
         .get("continuesTo")
@@ -4051,16 +4477,9 @@ fn parse_scene(id: Option<i64>, value: &Value) -> Option<ScriptedScene> {
     let clear_policy = parse_scene_clear_policy(value)?;
     let mut steps = Vec::new();
     for value in value["steps"].as_array()? {
-        let unsupported = [
-            "seek",
-            "cannon",
-            "rideAfter",
-            "driveAfter",
-            "companions",
-            "guides",
-        ]
-        .iter()
-        .any(|key| value.get(*key).is_some())
+        let unsupported = ["rideAfter", "driveAfter", "companions"]
+            .iter()
+            .any(|key| value.get(*key).is_some())
             || value
                 .get("after")
                 .and_then(Value::as_object)
@@ -4076,6 +4495,25 @@ fn parse_scene(id: Option<i64>, value: &Value) -> Option<ScriptedScene> {
         let actors = parse_actors(value.get("actors"))?;
         let complete = parse_triggers(value.get("complete"))?;
         let ignore = parse_triggers(value.get("ignore"))?;
+        let seek = mechanics.seek.clone();
+        if seek.is_some()
+            && (seek.as_ref().is_some_and(|seek| {
+                seek.rounds <= 0 || !seek.searched_radius.is_finite() || seek.searched_radius < 0.0
+            }) || actors.is_empty()
+                || complete.is_empty()
+                || complete.iter().any(|trigger| {
+                    trigger.kind != TriggerKind::Point
+                        || !trigger.radius.is_finite()
+                        || trigger.radius <= 0.0
+                })
+                || mechanics.slide.is_some()
+                || mechanics.shuffle.is_some()
+                || mechanics.reaction.is_some()
+                || mechanics.shelter.is_some()
+                || value.get("all").and_then(Value::as_bool).unwrap_or(false))
+        {
+            return None;
+        }
         if !validate_ignore_triggers(&ignore) {
             return None;
         }
@@ -4101,12 +4539,22 @@ fn parse_scene(id: Option<i64>, value: &Value) -> Option<ScriptedScene> {
             .into_iter()
             .flatten()
         {
-            if spawn.get("route").is_some() {
-                return None;
-            }
+            let route = match spawn.get("route") {
+                None => None,
+                Some(route) => {
+                    let route = route.as_i64()?;
+                    (route != 0).then_some(route)
+                }
+            };
+            let point = if route.is_some() {
+                spawn.get("point").and_then(Value::as_i64).unwrap_or(0)
+            } else {
+                spawn.get("point")?.as_i64()?
+            };
             fight.push(FightSpawn {
                 npc: i32::try_from(spawn.get("npc")?.as_i64()?).ok()?,
-                point: spawn.get("point")?.as_i64()?,
+                point,
+                route,
             });
         }
         if complete.is_empty() && fight.is_empty() {
@@ -4379,11 +4827,60 @@ fn validate_shelter_shape(shelter: &Shelter) -> bool {
         && shelter.depth > 0.0
 }
 
+/// Parses a seek block strictly. All fields are required; the explanatory
+/// `why` must be a string, chats are i32 ids, and the radius is a finite f64.
+pub fn parse_seek(value: &Value) -> Option<Seek> {
+    let object = value.as_object()?;
+    if object.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "rounds"
+                | "searchedRadius"
+                | "opening"
+                | "round"
+                | "countdown"
+                | "longer"
+                | "won"
+                | "found"
+                | "why"
+        )
+    }) {
+        return None;
+    }
+    parse_why(value)?;
+    let radius = value.get("searchedRadius")?.as_f64()? as f32;
+    if !radius.is_finite() {
+        return None;
+    }
+    let mut opening = Vec::new();
+    for chat in value.get("opening")?.as_array()? {
+        opening.push(json_i32(chat)?);
+    }
+    Some(Seek {
+        rounds: json_i32(value.get("rounds")?)?,
+        searched_radius: radius,
+        opening,
+        round: json_i32(value.get("round")?)?,
+        countdown: json_i32(value.get("countdown")?)?,
+        longer: json_i32(value.get("longer")?)?,
+        won: json_i32(value.get("won")?)?,
+        found: json_i32(value.get("found")?)?,
+    })
+}
+
 /// Parses the slide/shuffle/reaction/shelter blocks of a step object, if
 /// present. Other step fields are left to [`parse_scene`]; a malformed block
 /// fails closed.
 pub fn parse_step_mechanics(value: &Value) -> Option<StepMechanics> {
     value.as_object()?;
+    let guides = match value.get("guides") {
+        None => None,
+        Some(guides) => Some(parse_guides(guides)?),
+    };
+    let cannon = match value.get("cannon") {
+        None => None,
+        Some(cannon) => Some(parse_cannon(cannon)?),
+    };
     let slide = match value.get("slide") {
         None => None,
         Some(slide) => Some(parse_slide(slide)?),
@@ -4400,13 +4897,59 @@ pub fn parse_step_mechanics(value: &Value) -> Option<StepMechanics> {
         None => None,
         Some(shelter) => Some(parse_shelter(shelter)?),
     };
+    let seek = match value.get("seek") {
+        None => None,
+        Some(seek) => Some(parse_seek(seek)?),
+    };
     Some(StepMechanics {
+        guides,
+        cannon,
         slide,
         shuffle,
         reaction,
         shelter,
+        seek,
         clear_policy: SceneClearPolicy::default(),
     })
+}
+
+fn parse_cannon(value: &Value) -> Option<Cannon> {
+    let object = value.as_object()?;
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "interaction" | "fire" | "why"))
+    {
+        return None;
+    }
+    parse_why(value)?;
+    let interaction = value.get("interaction")?.as_i64()?;
+    let fire = json_i32(value.get("fire")?)?;
+    let interaction = i32::try_from(interaction).ok()?;
+    (interaction > 0 && fire > 0).then_some(Cannon {
+        interaction: i64::from(interaction),
+        fire,
+    })
+}
+
+fn parse_guides(value: &Value) -> Option<Vec<i64>> {
+    let object = value.as_object()?;
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "routes" | "why"))
+    {
+        return None;
+    }
+    parse_why(value)?;
+    let mut routes = Vec::new();
+    let mut seen = HashSet::new();
+    for route in value.get("routes")?.as_array()? {
+        let route = route.as_i64()?;
+        if route <= 0 || !seen.insert(route) {
+            return None;
+        }
+        routes.push(route);
+    }
+    Some(routes)
 }
 
 fn parse_reaction(value: &Value) -> Option<StepReaction> {
@@ -4489,6 +5032,7 @@ fn parse_triggers(value: Option<&Value>) -> Option<Vec<Trigger>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[derive(Debug, Clone)]
     struct TestWorld {
@@ -4499,6 +5043,7 @@ mod tests {
         chats: HashSet<i32>,
         skills: HashSet<i32>,
         speeds: HashMap<i32, i32>,
+        guide_routes: HashSet<i64>,
     }
 
     impl ActorResolver for TestWorld {
@@ -4512,6 +5057,10 @@ mod tests {
 
         fn has_buff(&self, buff: i32) -> bool {
             self.buffs.contains(&buff)
+        }
+
+        fn has_guide_route(&self, route: i64) -> bool {
+            self.guide_routes.contains(&route)
         }
 
         fn has_chat(&self, chat: i32) -> bool {
@@ -4584,6 +5133,7 @@ mod tests {
             chats: HashSet::from([500]),
             skills: HashSet::from([600]),
             speeds: HashMap::from([(10, 140), (400133, 500)]),
+            guide_routes: HashSet::from([25, 33]),
         }
     }
 
@@ -4691,16 +5241,92 @@ mod tests {
     fn embedded_catalog_tracks_remaining_script_gaps() {
         let catalog = ScriptedCatalog::load();
         for scene in [
-            1000201, 1010601, 1022001, 1051001, 3120402, 3120702, 3120703, 1011301,
+            1000201, 1000401, 1000501, 1010601, 1022001, 1051001, 3120402, 3120702, 3120703,
+            1011301, 3120802,
         ] {
             assert!(
                 catalog.get(scene).is_some(),
                 "supported scene {scene} rejected"
             );
         }
-        for scene in [1000301, 1000401, 1000501, 3120802] {
-            assert!(catalog.is_rejected(scene), "blocked scene {scene} admitted");
+        assert!(
+            catalog.is_rejected(1000301),
+            "blocked scene 1000301 admitted"
+        );
+    }
+
+    #[test]
+    fn guides_parse_validate_and_select_only_the_current_step() {
+        let valid = json!({"routes":[25,33],"why":"authored"});
+        assert_eq!(parse_guides(&valid), Some(vec![25, 33]));
+        assert_eq!(parse_guides(&json!({"routes":[]})), Some(Vec::new()));
+        for invalid in [
+            json!({"routes":[25,25]}),
+            json!({"routes":[0]}),
+            json!({"routes":[-1]}),
+            json!({"routes":[25.5]}),
+            json!({"routes":[25],"unknown":true}),
+            json!({}),
+        ] {
+            assert!(parse_guides(&invalid).is_none(), "accepted {invalid}");
         }
+        let mechanics = parse_step_mechanics(&json!({
+            "guides":{"routes":[25]},
+            "complete":[{"point":1}]
+        }))
+        .unwrap();
+        assert!(validate_step_mechanics(&[], &mechanics, &test_world()));
+        let missing = parse_step_mechanics(&json!({
+            "guides":{"routes":[26]},
+            "complete":[{"point":1}]
+        }))
+        .unwrap();
+        assert!(!validate_step_mechanics(&[], &missing, &test_world()));
+
+        let doc: Value = serde_json::from_str(include_str!("scripted_scenes.json")).unwrap();
+        let scene = parse_scene(Some(1000401), &doc["scenes"]["1000401"]).unwrap();
+        assert!(scene.has_step_guides());
+        assert_eq!(scene.guide_routes(0, false), Some(Vec::new()));
+        assert_eq!(scene.guide_routes(1, false), Some(vec![25]));
+        assert_eq!(scene.guide_routes(2, false), Some(vec![25]));
+        assert_eq!(scene.guide_routes(3, false), Some(Vec::new()));
+        assert_eq!(scene.guide_routes(4, false), Some(vec![33]));
+        assert_eq!(scene.guide_routes(5, true), Some(Vec::new()));
+    }
+
+    #[test]
+    fn cannons_and_patrol_spawns_parse_strictly() {
+        assert_eq!(
+            parse_cannon(&json!({"interaction":5300006,"fire":5353001,"why":"authored"})),
+            Some(Cannon {
+                interaction: 5300006,
+                fire: 5353001,
+            })
+        );
+        for invalid in [
+            json!({"interaction":0,"fire":5353001}),
+            json!({"interaction":5300006,"fire":0}),
+            json!({"interaction":5300006,"fire":5353001,"unknown":true}),
+            json!({"interaction":5300006}),
+            json!({"interaction":2147483648i64,"fire":5353001}),
+        ] {
+            assert!(parse_cannon(&invalid).is_none(), "accepted {invalid}");
+        }
+
+        let doc: Value = serde_json::from_str(include_str!("scripted_scenes.json")).unwrap();
+        let scene = parse_scene(Some(1000501), &doc["scenes"]["1000501"]).unwrap();
+        let step = &scene.steps[1];
+        assert_eq!(
+            step.mechanics.cannon,
+            Some(Cannon {
+                interaction: 5300006,
+                fire: 5353001,
+            })
+        );
+        assert_eq!(step.fight[0].route, Some(97));
+        assert_eq!(step.fight[1].route, Some(95));
+        assert_eq!(step.fight[2].route, Some(96));
+        assert_eq!(step.fight[1].point, 0);
     }
 
     #[test]
@@ -4895,6 +5521,7 @@ mod tests {
         assert_eq!(ActorKind::from_npc_type(7), None);
         assert_eq!(ActorKind::from_npc_type(1).unwrap().entity_type(), 1);
         assert_eq!(ActorKind::from_npc_type(2).unwrap().entity_type(), 2);
+        assert_eq!(ActorKind::from_npc_type(10).unwrap().entity_type(), 10);
 
         let world = test_world();
         let unknown_npc_type = actor(30, 1, &[]);
@@ -5648,6 +6275,7 @@ mod tests {
             chats: HashSet::from([500, 5310002]),
             skills: HashSet::from([600]),
             speeds: HashMap::from([(400133, 500)]),
+            guide_routes: HashSet::new(),
         };
         (actors, shuffle, world)
     }
@@ -5674,6 +6302,7 @@ mod tests {
             chats: HashSet::from([5310002, 5310003, 5310004, 5310008, 5310009]),
             skills: HashSet::new(),
             speeds: HashMap::from([(400133, 500)]),
+            guide_routes: HashSet::new(),
         }
     }
 
@@ -5996,6 +6625,8 @@ mod tests {
         assert!(!validate_shuffle(&ring_mismatch, &shuffle, &world));
 
         let mechanics = StepMechanics {
+            guides: None,
+            cannon: None,
             slide: Some(Slide {
                 side_cm: 1,
                 down_cm: 2,
@@ -6006,10 +6637,13 @@ mod tests {
             shuffle: Some(shuffle),
             reaction: None,
             shelter: None,
+            seek: None,
             clear_policy: SceneClearPolicy::default(),
         };
         assert!(validate_step_mechanics(&actors, &mechanics, &world));
         let bad_mechanics = StepMechanics {
+            guides: None,
+            cannon: None,
             slide: Some(Slide {
                 side_cm: 1,
                 down_cm: 2,
@@ -6020,6 +6654,7 @@ mod tests {
             shuffle: mechanics.shuffle.clone(),
             reaction: None,
             shelter: None,
+            seek: None,
             clear_policy: SceneClearPolicy::default(),
         };
         assert!(!validate_step_mechanics(&actors, &bad_mechanics, &world));
@@ -6940,6 +7575,8 @@ mod tests {
         world.chats.extend([5310003, 5310004, 5310008, 5310009]);
         world.buffs.extend([5402101, 5402201]);
         let mechanics = StepMechanics {
+            guides: None,
+            cannon: None,
             slide: None,
             shuffle: Some(shuffle),
             reaction: Some(StepReaction {
@@ -6957,6 +7594,7 @@ mod tests {
                 },
             }),
             shelter: None,
+            seek: None,
             clear_policy: SceneClearPolicy::default(),
         };
         (actors, mechanics, world)

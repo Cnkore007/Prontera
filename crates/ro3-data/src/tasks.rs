@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 use crate::{int, int_value, GameData};
 
+pub const RETIRED_ROOT_PREREQUISITE: i64 = 999999;
+
 #[derive(Debug, Clone)]
 pub struct TaskDef {
     pub id: i64,

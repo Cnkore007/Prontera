@@ -1,0 +1,5784 @@
+use super::*;
+use prost::Message;
+use ro3_net::Outbound;
+use ro3_proto::romsg::{
+    ClientDungeonEvent, DungeonBaseInfoNotify, DungeonCallMemberNtf, DungeonCallMemberReq,
+    DungeonCallMemberRsp, DungeonRes, DungeonResNotify, GuildChallenge,
+    GuildDungeonChallengeOpenReq, GuildDungeonChallengeOpenResp, GuildDungeonChallengeReq,
+    GuildDungeonChallengeResp, GuildDungeonChallengeSync, NullArg, SwitchSceneLineResp,
+};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+struct Fixture {
+    state: LoopState,
+    leader_frames: mpsc::Receiver<Outbound>,
+    member_frames: mpsc::Receiver<Outbound>,
+    cleanup: crate::tests::TestRoot,
+    guild_id: i64,
+}
+
+impl Fixture {
+    fn leader_id(&self) -> i64 {
+        self.state.sessions[&1].role.as_ref().unwrap().row.id
+    }
+}
+
+fn outputs(frames: &mut mpsc::Receiver<Outbound>) -> Vec<(u32, Vec<u8>)> {
+    let mut result = Vec::new();
+    while let Ok(Outbound::Frame { body, .. }) = frames.try_recv() {
+        let message = EntityMessage::decode(body).unwrap();
+        let (id, payload) = message.parameters.split_at(4);
+        result.push((u32::from_le_bytes(id.try_into().unwrap()), payload.to_vec()));
+    }
+    result
+}
+
+fn response<T: prost::Message + Default>(frames: &[(u32, Vec<u8>)], id: u32) -> T {
+    T::decode(
+        frames
+            .iter()
+            .rev()
+            .find(|(message, _)| *message == id)
+            .unwrap()
+            .1
+            .as_slice(),
+    )
+    .unwrap()
+}
+
+async fn fixture() -> Fixture {
+    let (mut state, mut leader_frames, cleanup) = crate::tests::dungeon_progress_state().await;
+    let root = cleanup.0.clone();
+    for (name, value) in [
+        (
+            "DailyActivityConfig.json",
+            serde_json::json!({
+                "125": {"_iID":125,"_iiLv":50,"_iFunction":1324,"_iIsCustome":0,
+                        "_kDay":[1,2,3,4,5,6,7],"_kTime":[0,2400]}
+            }),
+        ),
+        (
+            "GuildChallengeConfig.json",
+            serde_json::json!({
+                "1001":{"_iGuildChallengeId":1001,"_iActivityId":125,"_iLevel":1,"_iLimitNum":120,
+                        "_kCondition":51000000,"_kStageId":[1],"_kDungeonId":[3011130],
+                        "_kMultiverseArray":[101]},
+                "1002":{"_iGuildChallengeId":1002,"_iActivityId":125,"_iLevel":2,"_iLimitNum":120,
+                        "_kCondition":51000001,"_kStageId":[1,2],
+                        "_kDungeonId":[3011120,3011121],"_kMultiverseArray":[101]},
+                "1003":{"_iGuildChallengeId":1003,"_iActivityId":125,"_iLevel":3,"_iLimitNum":120,
+                        "_kCondition":51000002,"_kStageId":[1,2,3],
+                        "_kDungeonId":[3011107,3011108,3011110],"_kMultiverseArray":[101]}
+            }),
+        ),
+        (
+            "LC_ConditionList.json",
+            serde_json::json!({
+                "51000000":{"m_kSubConditionList":[{"m_kData":[3031,1]}]},
+                "51000001":{"m_kSubConditionList":[{"m_kData":[6510,1001]}]},
+                "51000002":{"m_kSubConditionList":[{"m_kData":[6510,1002]}]}
+            }),
+        ),
+        (
+            "PublicParamConfig.json",
+            serde_json::json!({"GuildChallengeSet":[1,3],"GVESummonButtonCd":10}),
+        ),
+    ] {
+        std::fs::write(
+            root.join("data/config").join(name),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.join("data/config/GuildChallengeRewardConfig.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "1":{"_iGuildChallengeId":1001,"_iStage":1,"_kRewardStagePersonal":160111}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut multiverse: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.join("data/config/MultiverseGroupConfig.json")).unwrap(),
+    )
+    .unwrap();
+    multiverse["160111"] =
+        serde_json::json!({"_iID":160111,"_iType":0,"_iValue_default":100160111});
+    std::fs::write(
+        root.join("data/config/MultiverseGroupConfig.json"),
+        serde_json::to_vec(&multiverse).unwrap(),
+    )
+    .unwrap();
+    let mut awards: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("data/config/AwardConfig.json")).unwrap())
+            .unwrap();
+    awards["100160111"] = serde_json::json!([{
+        "_iID":100160111,"_iDropPool":0,"_kAward":[[1,5000,0],[102,1500,0]],
+        "_kEXP":{},"_kCondition":{},"_kServerOpenDay":{}
+    }]);
+    std::fs::write(
+        root.join("data/config/AwardConfig.json"),
+        serde_json::to_vec(&awards).unwrap(),
+    )
+    .unwrap();
+    let mut items: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("data/config/ItemConfig.json")).unwrap())
+            .unwrap();
+    items["1"] = serde_json::json!({"_iID":1,"_iType":1});
+    items["102"] = serde_json::json!({"_iID":102,"_iType":1});
+    std::fs::write(
+        root.join("data/config/ItemConfig.json"),
+        serde_json::to_vec(&items).unwrap(),
+    )
+    .unwrap();
+    let mut maps: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("data/config/MapConfig.json")).unwrap())
+            .unwrap();
+    maps["3011130"] = serde_json::json!({
+        "_iID":3011130,"_kName":[1],"_kResSceneEditorName":"map_gc","_iMapResourceID":501
+    });
+    std::fs::write(
+        root.join("data/config/MapConfig.json"),
+        serde_json::to_vec(&maps).unwrap(),
+    )
+    .unwrap();
+    let mut npcs: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("data/config/NPCConfig.json")).unwrap())
+            .unwrap();
+    npcs["6000041"] = serde_json::json!({
+        "_iID":6000041,"_iNPCType":1,"_iNPCSubType":3,"_iLevel":5,"_iAttribute":9001,
+        "_iAI":20000001,"_iCamp":3,"_iNoSelected":0,"_iElement":3,"_iRace":1,"_iSize":1,"_iDrop":900,
+        "_iAISpecial":"KunBenBoss_GVE_Easy","_kSkills":[600101]
+    });
+    std::fs::write(
+        root.join("data/config/NPCConfig.json"),
+        serde_json::to_vec(&npcs).unwrap(),
+    )
+    .unwrap();
+    let mut attributes: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.join("data/config/AttriMonsterConfig.json")).unwrap(),
+    )
+    .unwrap();
+    attributes["9001"] = serde_json::json!({"_iID":9001,"_kAttri":[[101,100000]]});
+    std::fs::write(
+        root.join("data/config/AttriMonsterConfig.json"),
+        serde_json::to_vec(&attributes).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("data/config/NpcLevelPointRespawnConfig.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "6000019":{"_iId":6000019,"_iLevel":1,"_iMapid":3011130,
+                       "_iNpcid":6000041,"_iRespawnpointid":20}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("data/sceneeditor/map_gc.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "m_kBornPoints":[{"isDefault":true,"position":{"x":156.0,"y":0.0,"z":192.0},"direction":0.0}],
+            "m_kAllPoints":{"20":{"position":{"x":160.0,"y":0.0,"z":192.0},"direction":0.0,"monsterType":0}},
+            "kNpcList":{},"m_kWorldMonsterSpawnPoints":{},"m_kWorldMonsterSpawnGroups":{}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut tasks = serde_json::json!({
+        "706070":{"_iTaskID":706070,"_iTaskType":7,"_kPreTask":{},"_iCondition":0,
+                  "_kAcceptTask":[1],"_kDeliverTask":[0],"_kProgressTarget":[[103014,1]],
+                  "_kEXP":{},"_iAward":0,"_kAcceptAction":[],"_kEXECAction":[],"_kTrack":[]}
+    });
+    for (id, scene, pre, target) in [
+        (9000002, 3011108, 0, serde_json::json!([200003, 100])),
+        (9000013, 3011108, 9000002, serde_json::json!([210005, 1])),
+        (9000014, 3011108, 9000013, serde_json::json!([210005, 1])),
+        (9000015, 3011108, 9000014, serde_json::json!([210005, 1])),
+        (9000016, 3011108, 9000015, serde_json::json!([200003, 100])),
+        (9000017, 3011108, 9000016, serde_json::json!([210005, 1])),
+        (9000018, 3011108, 9000017, serde_json::json!([210005, 1])),
+        (
+            9000019,
+            3011108,
+            9000018,
+            serde_json::json!([210004, 6100000, 1]),
+        ),
+        (9000020, 3011112, 0, serde_json::json!([210005, 1])),
+        (9000021, 3011111, 0, serde_json::json!([210005, 1])),
+    ] {
+        tasks[id.to_string()] = serde_json::json!({
+            "_iTaskID":id,"_iTaskType":if scene == 3011108 {24}else{4},
+            "_iTaskSonType":2,"_iDungeonID":scene,
+            "_kPreTask":if pre == 0 {serde_json::json!({})}else{serde_json::json!([pre])},
+            "_iCondition":0,"_kProgressTarget":[target],"_kEXP":{},"_iAward":0,
+            "_kAcceptAction":[],"_kEXECAction":[],"_kTrack":[]
+        });
+    }
+    std::fs::write(
+        root.join("data/config/TaskConfig.json"),
+        serde_json::to_vec(&tasks).unwrap(),
+    )
+    .unwrap();
+    state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        root.join("data"),
+    ))));
+    state.task_index = ro3_data::tasks::TaskIndex::new(state.world_data.data());
+    assert!(ro3_data::MonsterTemplate::resolve(state.world_data.data(), 6000041).is_some());
+    assert!(state.world_data.map(3011130).monster_points.contains(&20));
+    state.config.server_open_time_secs = 0;
+    state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .row
+        .level = 99;
+    let leader_id = state.sessions[&1].role.as_ref().unwrap().row.id;
+    let guild_id = state
+        .guild_store
+        .create(
+            leader_id,
+            "ChallengeGuild".into(),
+            1000,
+            99,
+            100,
+            String::new(),
+            vec![],
+            1,
+        )
+        .await
+        .unwrap();
+    state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .row
+        .guild_id = guild_id;
+    state.role_owner.insert(leader_id, 1);
+
+    let member = state
+        .roles
+        .create(NewRole {
+            account: "challenge-member",
+            area: 1,
+            name: "ChallengeMember",
+            sex: 1,
+            career: NOVICE_CAREER,
+            hair: 0,
+            spawn: Spawn::default(),
+        })
+        .await
+        .unwrap();
+    state
+        .guild_store
+        .add_member(
+            guild_id,
+            member.id,
+            member.name.clone(),
+            member.career,
+            99,
+            100,
+            1,
+        )
+        .await
+        .unwrap();
+    let mut member_role = state.sessions[&1].role.as_ref().unwrap().clone();
+    member_role.row = member;
+    member_role.row.level = 99;
+    member_role.row.guild_id = guild_id;
+    let member_id = member_role.row.id;
+    let (member_tx, member_frames) = mpsc::channel(128);
+    state.sessions.insert(
+        2,
+        Session {
+            id: 2,
+            account: "challenge-member".into(),
+            channel: ChannelHandle::test_channel(member_tx),
+            self_pending: false,
+            reload_generation: None,
+            deferred: RefCell::new(DeferredGame::default()),
+            stage: Stage::InWorld,
+            role: Some(member_role),
+            settings: None,
+            sync_versions: HashMap::new(),
+            view_limit: crate::aoi::MAX_VIEW,
+            name_board_limit: 1000,
+            name_board_snapshot: RefCell::new(Vec::new()),
+            initial_ready: true,
+            interrupted_casts: Vec::new(),
+            unit_team_id: 0,
+        },
+    );
+    state.role_owner.insert(member_id, 2);
+    state.live_transports.insert(2);
+    outputs(&mut leader_frames);
+    Fixture {
+        state,
+        leader_frames,
+        member_frames,
+        cleanup,
+        guild_id,
+    }
+}
+
+#[test]
+fn personal_state_round_trip_preserves_unknown_fields() {
+    let state =
+        guild_challenge::PersonalState::decode(br#"{"Granted":{"1:2:3":2},"Future":7}"#).unwrap();
+    assert_eq!(state.granted.get("1:2:3"), Some(&2));
+    assert_eq!(state.other.get("Future"), Some(&serde_json::json!(7)));
+    assert_eq!(
+        guild_challenge::PersonalState::decode(&state.encode().unwrap()).unwrap(),
+        state
+    );
+}
+
+#[tokio::test]
+async fn manager_open_call_permissions_cooldown_and_persistence_are_authoritative() {
+    let mut fixture = fixture().await;
+    fixture.state.guild_challenge_login(1).await.unwrap();
+    let login = outputs(&mut fixture.leader_frames);
+    let sync: GuildDungeonChallengeSync = response(&login, guild_challenge::SYNC);
+    assert_eq!(sync.data_info.unwrap().cur_time_max_diffiulty, 1);
+
+    let forged = GuildDungeonChallengeSync {
+        data_info: Some(GuildChallenge {
+            cur_time_max_diffiulty: 3,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    fixture
+        .state
+        .handle(1, guild_challenge::SYNC, Bytes::from(forged))
+        .await
+        .unwrap();
+    assert!(outputs(&mut fixture.leader_frames).is_empty());
+    fixture
+        .state
+        .guild_challenge_info(1, &GuildDungeonChallengeReq {}.encode_to_vec())
+        .await
+        .unwrap();
+    let info = outputs(&mut fixture.leader_frames);
+    let info: GuildDungeonChallengeResp = response(&info, guild_challenge::INFO);
+    assert_eq!(
+        info.data.unwrap().data_info.unwrap().cur_time_max_diffiulty,
+        1
+    );
+
+    fixture
+        .state
+        .guild_challenge_open(
+            2,
+            &GuildDungeonChallengeOpenReq {
+                difficulty: 1,
+                stage: 1,
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    let denied = outputs(&mut fixture.member_frames);
+    assert_eq!(
+        response::<GuildDungeonChallengeOpenResp>(&denied, guild_challenge::OPEN).result,
+        guild_challenge::ERROR_GUILD_PERMISSION
+    );
+
+    for (difficulty, stage, expected) in
+        [(1, 2, ERROR_PARAMETER), (2, 1, ERROR_FEATURE_UNAVAILABLE)]
+    {
+        fixture
+            .state
+            .guild_challenge_open(
+                1,
+                &GuildDungeonChallengeOpenReq { difficulty, stage }.encode_to_vec(),
+            )
+            .await
+            .unwrap();
+        let frames = outputs(&mut fixture.leader_frames);
+        assert_eq!(
+            response::<GuildDungeonChallengeOpenResp>(&frames, guild_challenge::OPEN).result,
+            expected
+        );
+    }
+
+    fixture
+        .state
+        .guild_challenge_open(
+            1,
+            &GuildDungeonChallengeOpenReq {
+                difficulty: 1,
+                stage: 1,
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    let opened = outputs(&mut fixture.leader_frames);
+    assert_eq!(
+        response::<GuildDungeonChallengeOpenResp>(&opened, guild_challenge::OPEN).result,
+        0
+    );
+    assert!(opened.iter().any(|(id, _)| *id == guild_challenge::SYNC));
+    fixture
+        .state
+        .guild_challenge_info(1, &GuildDungeonChallengeReq {}.encode_to_vec())
+        .await
+        .unwrap();
+    let info = outputs(&mut fixture.leader_frames);
+    let info: GuildDungeonChallengeResp = response(&info, guild_challenge::INFO);
+    let selected = info.data.unwrap();
+    assert_eq!((selected.cur_difficulty, selected.cur_stage), (1, 1));
+    let notice = selected.dungeon_ntf.unwrap();
+    assert_eq!(notice.scene_entry_id, 3011130);
+    let ro3_proto::romsg::scene_call_data::Val::GuildChallengeData(call) =
+        notice.call_data.unwrap().val.unwrap();
+    assert_eq!(call.config_id, 1001);
+
+    fixture
+        .state
+        .guild_challenge_call(
+            1,
+            &DungeonCallMemberReq {
+                dungeon_id: 3011120,
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response::<DungeonCallMemberRsp>(
+            &outputs(&mut fixture.leader_frames),
+            guild_challenge::CALL
+        )
+        .result,
+        ERROR_PARAMETER
+    );
+    fixture
+        .state
+        .guild_challenge_call(
+            1,
+            &DungeonCallMemberReq {
+                dungeon_id: 3011130,
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    let called = outputs(&mut fixture.leader_frames);
+    assert_eq!(
+        response::<DungeonCallMemberRsp>(&called, guild_challenge::CALL).result,
+        0
+    );
+    assert_eq!(
+        response::<DungeonCallMemberNtf>(&called, guild_challenge::CALL_NOTIFY).u_id,
+        fixture.leader_id()
+    );
+    let peer = outputs(&mut fixture.member_frames);
+    assert_eq!(
+        response::<DungeonCallMemberNtf>(&peer, guild_challenge::CALL_NOTIFY).scene_entry_id,
+        3011130
+    );
+    fixture
+        .state
+        .guild_challenge_call(
+            1,
+            &DungeonCallMemberReq {
+                dungeon_id: 3011130,
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response::<DungeonCallMemberRsp>(
+            &outputs(&mut fixture.leader_frames),
+            guild_challenge::CALL
+        )
+        .result,
+        ERROR_COOLDOWN
+    );
+
+    let persisted = fixture
+        .state
+        .guild_store
+        .load_challenge(fixture.guild_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = guild_challenge::State::decode(&persisted).unwrap();
+    fixture.state.guild_challenge.states.clear();
+    assert_eq!(
+        fixture
+            .state
+            .ensure_guild_challenge_state(fixture.guild_id)
+            .await
+            .unwrap(),
+        expected
+    );
+    fixture
+        .state
+        .guild_store
+        .disband(fixture.guild_id, fixture.leader_id())
+        .await
+        .unwrap();
+    fixture.state.tick_guild_challenge().await.unwrap();
+    assert!(!fixture
+        .state
+        .guild_challenge
+        .states
+        .contains_key(&fixture.guild_id));
+    assert!(!fixture
+        .state
+        .guild_challenge
+        .next_call
+        .contains_key(&fixture.guild_id));
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn daily_projection_uses_the_open_activity_window() {
+    let mut fixture = fixture().await;
+    fixture.state.send_progression_activity_sync(1);
+    let frames = outputs(&mut fixture.leader_frames);
+    let daily: ro3_proto::romsg::DbDailyActivityInfoIncrement =
+        response(&frames, msg_id::DAILY_ACTIVITY_SYNC);
+    let row = daily.activity_data[&(guild_challenge::ACTIVITY_ID as i32)]
+        .value
+        .as_ref()
+        .unwrap();
+    let ro3_proto::romsg::db_daily_activity_info_increment::activity_data_field_increment::Value::All(row) = row else {
+        panic!("expected full daily activity row");
+    };
+    assert!(row.start_time > 0);
+    assert!(row.end_time > row.start_time);
+    let _ = fixture.cleanup;
+}
+
+async fn enter_shared_preparation(fixture: &mut Fixture, sessions: &[u64]) -> i64 {
+    fixture
+        .state
+        .guild_challenge_open(
+            1,
+            &GuildDungeonChallengeOpenReq {
+                difficulty: 1,
+                stage: 1,
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    outputs(&mut fixture.leader_frames);
+    outputs(&mut fixture.member_frames);
+    let mut run_id = 0;
+    for session_id in sessions {
+        fixture
+            .state
+            .enter_dungeon(
+                *session_id,
+                &EnterDungeonReq {
+                    scene_entry: 3011130,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            )
+            .await
+            .unwrap();
+        let frames = if *session_id == 1 {
+            outputs(&mut fixture.leader_frames)
+        } else {
+            outputs(&mut fixture.member_frames)
+        };
+        assert_eq!(
+            response::<EnterDungeonRsp>(&frames, msg_id::DUNGEON_ENTER).result,
+            0
+        );
+        run_id = fixture.state.guild_challenge_run_id(*session_id).unwrap();
+        fixture
+            .state
+            .sessions
+            .get_mut(session_id)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .scene_loading = false;
+        fixture.state.on_guild_challenge_scene_loaded(*session_id);
+    }
+    outputs(&mut fixture.leader_frames);
+    outputs(&mut fixture.member_frames);
+    run_id
+}
+
+async fn start_encounter(fixture: &mut Fixture, run_id: i64) -> i64 {
+    let start = ClientDungeonEvent {
+        str_cmd: "DungeonStart".into(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    fixture
+        .state
+        .guild_challenge_client_event(1, &start)
+        .await
+        .unwrap();
+    outputs(&mut fixture.leader_frames);
+    assert!(fixture.state.guild_challenge.runs[&run_id]
+        .started_ms
+        .is_some());
+    assert_eq!(fixture.state.monsters.len(), 1);
+    let monster = fixture.state.monsters.values().next().unwrap().uid;
+    fixture.state.monsters.get_mut(&monster).unwrap().life = crate::MonsterLife::Dead {
+        remove_at_ms: crate::now_ms() + 1_000,
+    };
+    monster
+}
+
+async fn accept_participation(fixture: &mut Fixture, sessions: &[u64]) {
+    for session_id in sessions {
+        let role_id = fixture.state.sessions[session_id]
+            .role
+            .as_ref()
+            .unwrap()
+            .row
+            .id;
+        let (mut book, expected) = fixture
+            .state
+            .task_entry(*session_id)
+            .unwrap_or_else(|| (ro3_proto::romsg::DbTaskInfo::default(), None));
+        book.infos.insert(
+            706070,
+            ro3_proto::romsg::TaskInfo {
+                task_id: 706070,
+                status: 2,
+                complete_num: vec![0],
+                ..Default::default()
+            },
+        );
+        book.complete_task_num.entry(706070).or_insert(0);
+        let bytes = book.encode_to_vec();
+        crate::tasks::save_task_book(fixture.state.roles.db(), role_id, expected, bytes.clone())
+            .await
+            .unwrap();
+        fixture.state.store_task(*session_id, book, Some(bytes));
+    }
+}
+
+fn currency(role: &crate::RoleInWorld, entry: i32) -> i64 {
+    role.currency
+        .iter()
+        .find(|(known, _)| *known == entry)
+        .map_or(0, |(_, amount)| *amount)
+}
+
+#[tokio::test]
+async fn manager_starts_shared_encounter_and_clear_advances_guild_state() {
+    let mut fixture = fixture().await;
+    fixture.state.guild_challenge_login(1).await.unwrap();
+    outputs(&mut fixture.leader_frames);
+    fixture
+        .state
+        .guild_challenge_open(
+            1,
+            &GuildDungeonChallengeOpenReq {
+                difficulty: 1,
+                stage: 1,
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    outputs(&mut fixture.leader_frames);
+    outputs(&mut fixture.member_frames);
+
+    fixture
+        .state
+        .enter_dungeon(
+            1,
+            &EnterDungeonReq {
+                scene_entry: 3011120,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response::<EnterDungeonRsp>(&outputs(&mut fixture.leader_frames), msg_id::DUNGEON_ENTER)
+            .result,
+        ERROR_PARAMETER
+    );
+
+    for session_id in [1, 2] {
+        fixture
+            .state
+            .enter_dungeon(
+                session_id,
+                &EnterDungeonReq {
+                    scene_entry: 3011130,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            )
+            .await
+            .unwrap();
+        let frames = if session_id == 1 {
+            outputs(&mut fixture.leader_frames)
+        } else {
+            outputs(&mut fixture.member_frames)
+        };
+        assert_eq!(
+            response::<EnterDungeonRsp>(&frames, msg_id::DUNGEON_ENTER).result,
+            0
+        );
+        let run_id = fixture.state.guild_challenge_run_id(session_id).unwrap();
+        fixture
+            .state
+            .sessions
+            .get_mut(&session_id)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .scene_loading = false;
+        fixture.state.on_guild_challenge_scene_loaded(session_id);
+        assert!(fixture.state.guild_challenge.runs[&run_id]
+            .loaded
+            .contains(&session_id));
+    }
+    let run_id = fixture.state.guild_challenge_run_id(1).unwrap();
+    assert_eq!(fixture.state.guild_challenge_run_id(2), Some(run_id));
+    assert_eq!(fixture.state.guild_challenge.runs[&run_id].members.len(), 2);
+    outputs(&mut fixture.leader_frames);
+    outputs(&mut fixture.member_frames);
+
+    let start = ClientDungeonEvent {
+        str_cmd: "DungeonStart".into(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    fixture
+        .state
+        .guild_challenge_client_event(2, &start)
+        .await
+        .unwrap();
+    let _: NullArg = response::<NullArg>(
+        &outputs(&mut fixture.member_frames),
+        msg_id::DUNGEON_CLIENT_EVENT,
+    );
+    assert!(fixture.state.guild_challenge.runs[&run_id]
+        .started_ms
+        .is_none());
+    assert!(fixture.state.monsters.is_empty());
+
+    fixture
+        .state
+        .guild_challenge_client_event(1, &start)
+        .await
+        .unwrap();
+    outputs(&mut fixture.leader_frames);
+    assert!(fixture.state.guild_challenge.runs[&run_id]
+        .started_ms
+        .is_some());
+    assert_eq!(fixture.state.monsters.len(), 1);
+    let monster = fixture.state.monsters.values().next().unwrap().uid;
+    fixture.state.monsters.get_mut(&monster).unwrap().life = crate::MonsterLife::Dead {
+        remove_at_ms: crate::now_ms() + 1_000,
+    };
+    fixture.state.queue_guild_challenge_kill(run_id);
+    fixture.state.tick_guild_challenge_runs().await.unwrap();
+
+    let leader_settlement = outputs(&mut fixture.leader_frames);
+    let leader_result = response::<DungeonResNotify>(&leader_settlement, msg_id::DUNGEON_RESULT);
+    let member_result =
+        response::<DungeonResNotify>(&outputs(&mut fixture.member_frames), msg_id::DUNGEON_RESULT);
+    assert_eq!(
+        leader_result.res,
+        ro3_proto::romsg::DungeonRes::Success as i32
+    );
+    assert_eq!(
+        member_result.res,
+        ro3_proto::romsg::DungeonRes::Success as i32
+    );
+    assert!(fixture.state.guild_challenge.runs[&run_id].settled);
+    assert_eq!(
+        response::<DungeonBaseInfoNotify>(&leader_settlement, msg_id::DUNGEON_BASE_INFO).stage,
+        2
+    );
+    assert!(
+        response::<GuildDungeonChallengeSync>(&leader_settlement, guild_challenge::SYNC)
+            .dungeon_ntf
+            .is_none()
+    );
+    let state = fixture
+        .state
+        .ensure_guild_challenge_state(fixture.guild_id)
+        .await
+        .unwrap();
+    assert_eq!(state.progress.get(&1), Some(&1));
+    assert!(state.complete);
+    assert_eq!(state.passed_difficulty, 1);
+    assert!(state.best_time_ms.get(&1).is_some());
+    for session_id in [1, 2] {
+        let role = fixture
+            .state
+            .sessions
+            .get(&session_id)
+            .unwrap()
+            .role
+            .as_ref()
+            .unwrap();
+        assert_eq!(role.instance_id, run_id);
+        assert_eq!(role.scene, 3011130);
+    }
+    let leave = ro3_proto::romsg::LeaveDungeonReq::default().encode_to_vec();
+    for session_id in [1, 2] {
+        fixture
+            .state
+            .leave_dungeon(session_id, &leave)
+            .await
+            .unwrap();
+        if session_id == 1 {
+            outputs(&mut fixture.leader_frames);
+        } else {
+            outputs(&mut fixture.member_frames);
+        }
+    }
+    assert!(!fixture.state.guild_challenge.runs.contains_key(&run_id));
+    for session_id in [1, 2] {
+        let role = fixture
+            .state
+            .sessions
+            .get(&session_id)
+            .unwrap()
+            .role
+            .as_ref()
+            .unwrap();
+        assert_eq!(role.instance_id, 0);
+        assert_eq!(role.scene, 10111);
+    }
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn disconnect_restores_public_scene_and_detaches_participation() {
+    let mut fixture = fixture().await;
+    let run_id = enter_shared_preparation(&mut fixture, &[1, 2]).await;
+    start_encounter(&mut fixture, run_id).await;
+
+    fixture.state.guild_challenge_disconnect(1, run_id);
+    assert_eq!(fixture.state.guild_challenge_run_id(1), None);
+    assert_eq!(fixture.state.guild_challenge.runs[&run_id].members, vec![2]);
+    let role = fixture.state.sessions[&1].role.as_ref().unwrap();
+    assert_eq!(role.instance_id, 0);
+    assert_eq!(role.scene, 10111);
+    assert_eq!(role.checkpoint.scene, 10111);
+    assert!(role.scene_loading);
+    assert!(fixture.state.scenes[&10111].contains(&1));
+    fixture.state.reconnect_resync(1);
+    let resync = outputs(&mut fixture.leader_frames);
+    assert_eq!(
+        response::<SwitchSceneLineResp>(&resync, msg_id::SWITCH_SCENE_LINE).scene_id,
+        10111
+    );
+
+    fixture.state.queue_guild_challenge_kill(run_id);
+    fixture.state.tick_guild_challenge_runs().await.unwrap();
+    let result =
+        response::<DungeonResNotify>(&outputs(&mut fixture.member_frames), msg_id::DUNGEON_RESULT);
+    assert_eq!(result.res, DungeonRes::Success as i32);
+    assert!(outputs(&mut fixture.leader_frames)
+        .iter()
+        .all(|(id, _)| *id != msg_id::DUNGEON_RESULT));
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn former_member_does_not_block_manager_start() {
+    let mut fixture = fixture().await;
+    let run_id = enter_shared_preparation(&mut fixture, &[1, 2]).await;
+    fixture
+        .state
+        .sessions
+        .get_mut(&2)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .row
+        .guild_id = 0;
+
+    start_encounter(&mut fixture, run_id).await;
+    assert_eq!(fixture.state.guild_challenge.runs[&run_id].members.len(), 2);
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn clear_grants_personal_currency_and_participation_atomically() {
+    let mut fixture = fixture().await;
+    accept_participation(&mut fixture, &[1, 2]).await;
+    let before = [1, 2].map(|session_id| {
+        let role = fixture.state.sessions[&session_id].role.as_ref().unwrap();
+        (currency(role, 1), currency(role, 102))
+    });
+    let run_id = enter_shared_preparation(&mut fixture, &[1, 2]).await;
+    start_encounter(&mut fixture, run_id).await;
+    fixture.state.queue_guild_challenge_kill(run_id);
+    fixture.state.tick_guild_challenge_runs().await.unwrap();
+    assert!(fixture.state.guild_challenge.runs[&run_id].settled);
+    let cycle = fixture.state.guild_challenge.states[&fixture.guild_id]
+        .state
+        .cycle;
+    let claim = format!("1:{cycle}:1");
+    for (index, session_id) in [1, 2].into_iter().enumerate() {
+        let role = fixture.state.sessions[&session_id].role.as_ref().unwrap();
+        assert_eq!(currency(role, 1), before[index].0 + 5_000);
+        assert_eq!(currency(role, 102), before[index].1 + 1_500);
+        let task = fixture.state.task_entry(session_id).unwrap().0;
+        assert_eq!(task.infos[&706070].complete_num, vec![1]);
+        let raw = fixture
+            .state
+            .roles
+            .load_guild_challenge_personal(role.row.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let personal = guild_challenge::PersonalState::decode(&raw).unwrap();
+        assert_eq!(personal.granted.get(&claim), Some(&1));
+    }
+    let attempt_id = format!(
+        "{}:1:{}:1:1:{}:{:x}",
+        fixture.guild_id, cycle, run_id, fixture.state.guild_challenge.runs[&run_id].nonce
+    );
+    let attempt = fixture
+        .state
+        .roles
+        .load_guild_challenge_attempt(attempt_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(attempt.won);
+    assert_eq!(attempt.personal.len(), 2);
+    let journal = fixture
+        .state
+        .roles
+        .guild_challenge_attempts(fixture.guild_id)
+        .await
+        .unwrap();
+    assert_eq!(journal.len(), 1);
+    assert!(journal[0].stage_time_ms > 0);
+    assert!(journal[0].pass_time_ms >= journal[0].stage_time_ms);
+    fixture.state.guild_challenge_login(1).await.unwrap();
+    let sync: GuildDungeonChallengeSync =
+        response(&outputs(&mut fixture.leader_frames), guild_challenge::SYNC);
+    assert!(sync.data_info.unwrap().difficulty_info[&1].stage_reward[&1]);
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn personal_stage_reward_is_claimed_once_across_attempts() {
+    let mut fixture = fixture().await;
+    accept_participation(&mut fixture, &[1]).await;
+    let before = {
+        let role = fixture.state.sessions[&1].role.as_ref().unwrap();
+        (currency(role, 1), currency(role, 102))
+    };
+    let run_id = enter_shared_preparation(&mut fixture, &[1]).await;
+    let cycle = fixture.state.guild_challenge.states[&fixture.guild_id]
+        .state
+        .cycle;
+    let claim = format!("1:{cycle}:1");
+    let role_id = fixture.leader_id();
+    let personal = format!(r#"{{"Granted":{{"{}":1}}}}"#, claim).into_bytes();
+    fixture
+        .state
+        .roles
+        .db()
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO role_guild_challenge(role_id, payload) VALUES(?1, ?2)",
+                rusqlite::params![role_id, personal],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    start_encounter(&mut fixture, run_id).await;
+    fixture.state.queue_guild_challenge_kill(run_id);
+    fixture.state.tick_guild_challenge_runs().await.unwrap();
+    let role = fixture.state.sessions[&1].role.as_ref().unwrap();
+    assert_eq!((currency(role, 1), currency(role, 102)), before);
+    assert_eq!(
+        fixture.state.task_entry(1).unwrap().0.infos[&706070].complete_num,
+        vec![1]
+    );
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn failed_attempt_credits_participation_without_personal_currency() {
+    let mut fixture = fixture().await;
+    accept_participation(&mut fixture, &[1]).await;
+    let before = {
+        let role = fixture.state.sessions[&1].role.as_ref().unwrap();
+        (currency(role, 1), currency(role, 102))
+    };
+    let run_id = enter_shared_preparation(&mut fixture, &[1]).await;
+    start_encounter(&mut fixture, run_id).await;
+    let give_up = ClientDungeonEvent {
+        str_cmd: "DungeonGiveUp".into(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    fixture
+        .state
+        .guild_challenge_client_event(1, &give_up)
+        .await
+        .unwrap();
+    fixture.state.tick_guild_challenge_runs().await.unwrap();
+    let role = fixture.state.sessions[&1].role.as_ref().unwrap();
+    assert_eq!((currency(role, 1), currency(role, 102)), before);
+    let task = fixture.state.task_entry(1).unwrap().0;
+    assert_eq!(task.infos[&706070].complete_num, vec![1]);
+    assert!(fixture
+        .state
+        .roles
+        .load_guild_challenge_personal(role.row.id)
+        .await
+        .unwrap()
+        .is_none());
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn invalid_reward_data_settles_failure_and_still_credits_participation() {
+    let mut fixture = fixture().await;
+    accept_participation(&mut fixture, &[1]).await;
+    let run_id = enter_shared_preparation(&mut fixture, &[1]).await;
+    start_encounter(&mut fixture, run_id).await;
+    let root = fixture.cleanup.0.clone();
+    std::fs::remove_file(root.join("data/config/GuildChallengeRewardConfig.json")).unwrap();
+    fixture.state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        root.join("data"),
+    ))));
+    fixture.state.task_index = ro3_data::tasks::TaskIndex::new(fixture.state.world_data.data());
+
+    fixture.state.queue_guild_challenge_kill(run_id);
+    fixture.state.tick_guild_challenge_runs().await.unwrap();
+    assert!(fixture.state.guild_challenge.runs[&run_id].settled);
+    assert!(fixture.state.guild_challenge.pending_settlements.is_empty());
+    assert_eq!(
+        fixture.state.task_entry(1).unwrap().0.infos[&706070].complete_num,
+        vec![1]
+    );
+    let result =
+        response::<DungeonResNotify>(&outputs(&mut fixture.leader_frames), msg_id::DUNGEON_RESULT);
+    assert_eq!(result.res, DungeonRes::Fail as i32);
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn preparation_survives_departure_while_another_member_is_loading() {
+    let mut fixture = fixture().await;
+    let run_id = enter_shared_preparation(&mut fixture, &[1, 2]).await;
+    fixture
+        .state
+        .guild_challenge
+        .runs
+        .get_mut(&run_id)
+        .unwrap()
+        .loaded
+        .remove(&2);
+    fixture
+        .state
+        .sessions
+        .get_mut(&2)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .scene_loading = true;
+
+    fixture.state.guild_challenge_leave(1, run_id);
+    assert!(!fixture.state.guild_challenge.runs[&run_id].settled);
+    assert!(fixture.state.guild_challenge.pending_settlements.is_empty());
+    assert_eq!(fixture.state.guild_challenge.runs[&run_id].members, vec![2]);
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn last_current_member_leaving_a_former_occupant_fails_the_run() {
+    let mut fixture = fixture().await;
+    let run_id = enter_shared_preparation(&mut fixture, &[1, 2]).await;
+    start_encounter(&mut fixture, run_id).await;
+    fixture
+        .state
+        .sessions
+        .get_mut(&2)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .row
+        .guild_id = 0;
+
+    fixture.state.guild_challenge_leave(1, run_id);
+    fixture.state.tick_guild_challenge_runs().await.unwrap();
+    assert!(fixture.state.guild_challenge.runs[&run_id].settled);
+    assert!(fixture.state.guild_challenge.pending_settlements.is_empty());
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn former_member_cannot_clear_for_their_previous_guild() {
+    let mut fixture = fixture().await;
+    let run_id = enter_shared_preparation(&mut fixture, &[1]).await;
+    start_encounter(&mut fixture, run_id).await;
+    fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .row
+        .guild_id = 0;
+
+    fixture.state.queue_guild_challenge_kill(run_id);
+    fixture.state.tick_guild_challenge_runs().await.unwrap();
+    assert!(fixture.state.guild_challenge.runs[&run_id].settled);
+    let frozen = fixture.state.guild_challenge.runs[&run_id]
+        .result
+        .as_deref()
+        .unwrap();
+    assert_eq!(
+        DungeonResNotify::decode(frozen).unwrap().res,
+        DungeonRes::Fail as i32
+    );
+    let result =
+        response::<DungeonResNotify>(&outputs(&mut fixture.leader_frames), msg_id::DUNGEON_RESULT);
+    assert_eq!(result.res, DungeonRes::Fail as i32);
+    let state = fixture
+        .state
+        .ensure_guild_challenge_state(fixture.guild_id)
+        .await
+        .unwrap();
+    assert!(state.progress.is_empty());
+    assert!(!state.complete);
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn disbanded_guild_settles_failure_once_without_retrying() {
+    let mut fixture = fixture().await;
+    let run_id = enter_shared_preparation(&mut fixture, &[1, 2]).await;
+    start_encounter(&mut fixture, run_id).await;
+    fixture
+        .state
+        .guild_challenge
+        .next_call
+        .insert(fixture.guild_id, crate::now_secs() as i64 + 10);
+    fixture
+        .state
+        .guild_store
+        .disband(fixture.guild_id, fixture.leader_id())
+        .await
+        .unwrap();
+    fixture.state.send_guild_sync(1).await;
+    fixture.state.send_guild_sync(2).await;
+    assert_eq!(
+        fixture.state.sessions[&1]
+            .role
+            .as_ref()
+            .unwrap()
+            .row
+            .guild_id,
+        0
+    );
+    assert_eq!(
+        fixture.state.sessions[&2]
+            .role
+            .as_ref()
+            .unwrap()
+            .row
+            .guild_id,
+        0
+    );
+    assert!(fixture
+        .state
+        .guild_store
+        .get(fixture.guild_id)
+        .await
+        .unwrap()
+        .is_none());
+
+    fixture.state.queue_guild_challenge_kill(run_id);
+    fixture.state.tick_guild_challenge_runs().await.unwrap();
+    assert!(fixture.state.guild_challenge.runs[&run_id].settled);
+    assert!(fixture.state.guild_challenge.pending_settlements.is_empty());
+    assert!(!fixture
+        .state
+        .guild_challenge
+        .next_call
+        .contains_key(&fixture.guild_id));
+    for frames in [&mut fixture.leader_frames, &mut fixture.member_frames] {
+        let result = response::<DungeonResNotify>(&outputs(frames), msg_id::DUNGEON_RESULT);
+        assert_eq!(result.res, DungeonRes::Fail as i32);
+    }
+    fixture.state.tick_guild_challenge_runs().await.unwrap();
+    assert!(fixture.state.guild_challenge.pending_settlements.is_empty());
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn return_point_failure_does_not_leave_an_empty_run() {
+    let mut fixture = fixture().await;
+    let role_id = fixture.leader_id();
+    let raw = fixture
+        .state
+        .roles
+        .load_dungeon_state(role_id)
+        .await
+        .unwrap();
+    fixture
+        .state
+        .roles
+        .save_dungeon_states(vec![(role_id, raw, b"corrupt".to_vec())])
+        .await
+        .unwrap();
+    fixture.state.guild_challenge_login(1).await.unwrap();
+    outputs(&mut fixture.leader_frames);
+    fixture
+        .state
+        .guild_challenge_open(
+            1,
+            &GuildDungeonChallengeOpenReq {
+                difficulty: 1,
+                stage: 1,
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    outputs(&mut fixture.leader_frames);
+
+    fixture
+        .state
+        .enter_dungeon(
+            1,
+            &EnterDungeonReq {
+                scene_entry: 3011130,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response::<EnterDungeonRsp>(&outputs(&mut fixture.leader_frames), msg_id::DUNGEON_ENTER)
+            .result,
+        ERROR_PARAMETER
+    );
+    assert!(fixture.state.guild_challenge.runs.is_empty());
+    assert_eq!(
+        fixture.state.active_guild_challenge_run(fixture.guild_id),
+        None
+    );
+    fixture
+        .state
+        .roles
+        .save_dungeon_states(vec![(
+            role_id,
+            Some(b"corrupt".to_vec()),
+            serde_json::to_vec(&crate::dungeons::DungeonState::default()).unwrap(),
+        )])
+        .await
+        .unwrap();
+    fixture
+        .state
+        .enter_dungeon(
+            1,
+            &EnterDungeonReq {
+                scene_entry: 3011130,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response::<EnterDungeonRsp>(&outputs(&mut fixture.leader_frames), msg_id::DUNGEON_ENTER)
+            .result,
+        0
+    );
+    assert_eq!(fixture.state.guild_challenge.runs.len(), 1);
+    let _ = fixture.cleanup;
+}
+
+async fn whale_fixture() -> Fixture {
+    let mut fixture = fixture().await;
+    let root = fixture.cleanup.0.clone();
+    let mut dungeons: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.join("data/config/DungeonConfig.json")).unwrap_or_default(),
+    )
+    .unwrap_or_else(|_| serde_json::json!({}));
+    for (scene, editor, group) in [
+        (3011108, "sc_pm_monsterwhale_02_dg02_sceneeditor", 3011108),
+        (3011112, "sc_pm_monsterwhale_02_c_sceneeditor", 3011108),
+        (3011111, "sc_pm_monsterwhale_02_b_sceneeditor", 3011108),
+    ] {
+        dungeons[scene.to_string()] = serde_json::json!({
+            "_iID":scene,"_iGamePlayType":19,"_iGamePlayGroup":group,
+            "_iBornGroup":0,"_iLimitTime":36000000,"_kResSceneEditorName":editor
+        });
+    }
+    std::fs::write(
+        root.join("data/config/DungeonConfig.json"),
+        serde_json::to_vec(&dungeons).unwrap(),
+    )
+    .unwrap();
+    for (name, rows) in [
+        (
+            "BuffConfig.json",
+            serde_json::json!({
+                "6003001":{"_iID":6003001,"_iBuffID":60030,"_iTime":600000,"_iSceneClear":1},
+                "6000001":{"_iID":6000001,"_iBuffID":60000,"_iTime":600000,"_iSceneClear":1},
+                "6000501":{"_iID":6000501,"_iBuffID":60005,"_iTime":1000,"_iSceneClear":1},
+                "6101301":{"_iID":6101301,"_iBuffID":61013,"_iTime":600000,"_iSceneClear":1},
+                "6101501":{"_iID":6101501,"_iBuffID":61015,"_iTime":600000,"_iSceneClear":1}
+            }),
+        ),
+        (
+            "SkillConfig.json",
+            serde_json::json!({
+                "4122201":{"_iID":4122201,"_iBasicType":1,"_iIsNormalAtk":0,"_iSkillID":41222,
+                           "_iMode":0,"_iDmgType":1,"_iRangeType":2,"_iRelease":2,"_kDamageParam1":[200000]},
+                "4122202":{"_iID":4122202,"_iBasicType":1,"_iIsNormalAtk":0,"_iSkillID":41222,
+                           "_iMode":1,"_iDmgType":1,"_iRangeType":2,"_iRelease":2,"_kDamageParam1":[200000]},
+                "6109101":{"_iID":6109101,"_iBasicType":1,"_iIsNormalAtk":0,"_iCD":0,"_iActionTime":500},
+                "6109201":{"_iID":6109201,"_iBasicType":1,"_iIsNormalAtk":0,"_iCD":0,"_iActionTime":500},
+                "6109301":{"_iID":6109301,"_iBasicType":1,"_iIsNormalAtk":0,"_iCD":0,"_iActionTime":16,
+                           "_iDmgType":1,"_iRangeType":2,"_iDistanceMax":99000,"_kDamageParam1":[80000]},
+                "6090101":{"_iID":6090101,"_iCD":10000,"_iActionTime":2266,"_iDistanceMax":2000,
+                           "_iDmgType":1,"_kDamageParam1":[200000]},
+                "6104500":{"_iID":6104500,"_iCD":35000},
+                "6106400":{"_iID":6106400,"_iCD":35000},
+                "6103400":{"_iID":6103400,"_iCD":45000,
+                           "_kLogicData":[6090010,6100028,6100029,6100030]},
+                "6105500":{"_iID":6105500,"_iCD":45000,
+                           "_kLogicData":[6090025,6100031,6100032,6100033]},
+                "6106200":{"_iID":6106200,"_iCD":5000,"_iActionTime":1000,"_iDmgType":1,
+                           "_iDistanceMax":99900,"_kDamageParam1":[230000]},
+                "6106300":{"_iID":6106300,"_iCD":5000,"_iActionTime":1000,"_iDmgType":1,
+                           "_iDistanceMax":99900,"_kDamageParam1":[230000]},
+                "6100700":{"_iID":6100700,"_iCD":45000,"_iActionTime":5000,"_iDmgType":1,
+                           "_iDistanceMax":10000,"_kDamageParam1":[40000]},
+                "6103300":{"_iID":6103300,"_iCD":45000,"_iActionTime":5001,"_iDmgType":1,
+                           "_iDistanceMax":10000,"_kDamageParam1":[40000,120000]}
+            }),
+        ),
+        (
+            "TransformConfig.json",
+            serde_json::json!({"12":{"_iID":12,"_kTransformBaseSkill":[[1,4122201]]}}),
+        ),
+        (
+            "NPCInteractConfig.json",
+            serde_json::json!({
+                "6000014":{"_iInterID":6000014,"_iStatusID":14},
+                "6000015":{"_iInterID":6000015,"_iStatusID":15},
+                "6000016":{"_iInterID":6000016,"_iStatusID":16},
+                "6000017":{"_iInterID":6000017,"_iStatusID":0}
+            }),
+        ),
+        (
+            "GameplayStatusConfig.json",
+            serde_json::json!({
+                "14":{"_iID":14,"_iStatusType":10},
+                "15":{"_iID":15,"_iStatusType":10},
+                "16":{"_iID":16,"_iStatusType":10}
+            }),
+        ),
+        (
+            "NPCConfig.json",
+            serde_json::json!({
+                "6100000":{"_iID":6100000,"_iNPCType":1,"_iNPCSubType":3,"_iLevel":5,"_iAttribute":9001,
+                           "_iAI":20000001,"_iCamp":3,"_iNoSelected":0,"_iElement":3,"_iRace":1,
+                           "_iSize":1,"_iDrop":900,"_iAISpecial":"kunBenSecStat"},
+                "6100011":{"_iID":6100011,"_iNPCType":2,"_iInteractID":[6000014]},
+                "6100012":{"_iID":6100012,"_iNPCType":2,"_iInteractID":[6000015]},
+                "6100013":{"_iID":6100013,"_iNPCType":2,"_iInteractID":[6000016]},
+                "6100016":{"_iID":6100016,"_iNPCType":1,"_iInteractID":[6000017],
+                           "_iLevel":1,"_iAttribute":9001,"_iCamp":1,"_iNoSelected":1},
+                "6090001":{"_iID":6090001,"_iNPCType":1,"_iLevel":5,"_iAttribute":9001,
+                           "_iAI":20000001,"_iCamp":3,"_iNoSelected":0,"_kSkills":[6090101]},
+                "6090006":{"_iID":6090006,"_iNPCType":1,"_iLevel":5,"_iAttribute":9001,
+                           "_iAI":20000001,"_iCamp":3,"_iNoSelected":0,"_kSkills":[6090101]},
+                "6090002":{"_iID":6090002,"_iNPCType":1,"_iLevel":5,"_iAttribute":9001,
+                           "_iAI":20000001,"_iCamp":3,"_iNoSelected":0},
+                "6090003":{"_iID":6090003,"_iNPCType":1,"_iLevel":5,"_iAttribute":9001,
+                           "_iAI":20000001,"_iCamp":3,"_iNoSelected":0},
+                "6100034":{"_iID":6100034,"_iNPCType":1,"_iLevel":5,"_iAttribute":9001,
+                           "_iAI":20000001,"_iCamp":3,"_iNoSelected":1,"_kSkills":[6106200]},
+                "6100035":{"_iID":6100035,"_iNPCType":1,"_iLevel":5,"_iAttribute":9001,
+                           "_iAI":20000001,"_iCamp":3,"_iNoSelected":1,"_kSkills":[6106300]},
+                "6090010":{"_iID":6090010,"_iNPCType":1,"_iLevel":5,"_iAttribute":9001,
+                           "_iAI":20000001,"_iCamp":3,"_iNoSelected":0},
+                "6100028":{"_iID":6100028,"_iNPCType":1,"_iLevel":5,"_iAttribute":9001,
+                           "_iAI":20000001,"_iCamp":3,"_iNoSelected":0},
+                "6100029":{"_iID":6100029,"_iNPCType":1,"_iLevel":5,"_iAttribute":9001,
+                           "_iAI":20000001,"_iCamp":3,"_iNoSelected":0},
+                "6100030":{"_iID":6100030,"_iNPCType":1,"_iLevel":5,"_iAttribute":9001,
+                           "_iAI":20000001,"_iCamp":3,"_iNoSelected":0},
+                "6100008":{"_iID":6100008,"_iNPCType":10,"_iLevel":5,"_iCamp":2,
+                           "_iName":[1],"_iModelRatio":1},
+                "6100018":{"_iID":6100018,"_iNPCType":10,"_iLevel":5,"_iCamp":2,
+                           "_iName":[1],"_iModelRatio":1},
+                "6100019":{"_iID":6100019,"_iNPCType":10,"_iLevel":5,"_iCamp":2,
+                           "_iName":[1],"_iModelRatio":1},
+                "6100020":{"_iID":6100020,"_iNPCType":10,"_iLevel":5,"_iCamp":2,
+                           "_iName":[1],"_iModelRatio":1}
+            }),
+        ),
+    ] {
+        let path = root.join("data/config").join(name);
+        let mut value: serde_json::Value = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        for (key, row) in rows.as_object().unwrap() {
+            value[key] = row.clone();
+        }
+        std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+    }
+    let mut maps: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("data/config/MapConfig.json")).unwrap())
+            .unwrap();
+    let respawns = serde_json::json!({
+        "7000001":{"_iId":7000001,"_iLevel":3,"_iMapid":3011108,
+                   "_iNpcid":6100000,"_iRespawnpointid":20},
+        "7000002":{"_iId":7000002,"_iLevel":-1,"_iMapid":3011112,
+                   "_iNpcid":6100000,"_iRespawnpointid":20},
+        "7000003":{"_iId":7000003,"_iLevel":-1,"_iMapid":3011111,
+                   "_iNpcid":6100000,"_iRespawnpointid":20},
+        "7000004":{"_iId":7000004,"_iLevel":-1,"_iMapid":3011102,
+                   "_iNpcid":6100011,"_iRespawnpointid":56},
+        "7000005":{"_iId":7000005,"_iLevel":-1,"_iMapid":3011102,
+                   "_iNpcid":6100012,"_iRespawnpointid":59},
+        "7000006":{"_iId":7000006,"_iLevel":-1,"_iMapid":3011108,
+                   "_iNpcid":6090001,"_iRespawnpointid":28},
+        "7000007":{"_iId":7000007,"_iLevel":-1,"_iMapid":3011108,
+                   "_iNpcid":6090006,"_iRespawnpointid":29},
+        "7000008":{"_iId":7000008,"_iLevel":-1,"_iMapid":3011108,
+                   "_iNpcid":6100034,"_iRespawnpointid":135},
+        "7000009":{"_iId":7000009,"_iLevel":-1,"_iMapid":3011108,
+                   "_iNpcid":6090002,"_iRespawnpointid":99},
+        "7000010":{"_iId":7000010,"_iLevel":-1,"_iMapid":3011108,
+                   "_iNpcid":6090003,"_iRespawnpointid":122}
+    });
+    for (scene, editor, regions) in [
+        (
+            3011108,
+            "sc_pm_monsterwhale_02_dg02_sceneeditor",
+            serde_json::json!({
+                "54":{"center":{"x":150.0,"y":0.0,"z":100.0},"width":10.0,"length":5.0,"shapeType":1}
+            }),
+        ),
+        (
+            3011112,
+            "sc_pm_monsterwhale_02_c_sceneeditor",
+            serde_json::json!({
+                "28":{"center":{"x":500.0,"y":0.0,"z":500.0},"width":10.0,"length":10.0,"shapeType":1}
+            }),
+        ),
+        (
+            3011111,
+            "sc_pm_monsterwhale_02_b_sceneeditor",
+            serde_json::json!({
+                "19":{"center":{"x":500.0,"y":0.0,"z":500.0},"width":10.0,"length":10.0,"shapeType":1}
+            }),
+        ),
+    ] {
+        maps[scene.to_string()] = serde_json::json!({
+            "_iID":scene,"_kName":[1],"_kResSceneEditorName":editor,"_iMapResourceID":501
+        });
+        let mut points = serde_json::json!({
+            "20":{"position":{"x":110.0,"y":0.0,"z":100.0},"direction":0.0,"monsterType":0}
+        });
+        if scene == 3011108 {
+            for (id, x) in [(56, 120.0), (57, 130.0), (59, 140.0), (39, 150.0)] {
+                points[id.to_string()] = serde_json::json!({
+                    "position":{"x":x,"y":0.0,"z":100.0},"direction":0.0,"monsterType":0
+                });
+            }
+            for id in 72..=76 {
+                points[id.to_string()] = serde_json::json!({
+                    "position":{"x":160.0,"y":0.0,"z":100.0},"direction":0.0,"monsterType":0
+                });
+            }
+            for (id, x) in [
+                (28, 155.0),
+                (29, 156.0),
+                (99, 250.0),
+                (122, 260.0),
+                (135, 300.0),
+            ] {
+                points[id.to_string()] = serde_json::json!({
+                    "position":{"x":x,"y":0.0,"z":100.0},"direction":0.0,"monsterType":0
+                });
+            }
+        }
+        let groups = if scene == 3011108 {
+            serde_json::json!({
+                "71":{"Id":71,"itemIdList":[72,73,74,75,76]},
+                "98":{"Id":98,"itemIdList":[99]},
+                "110":{"Id":110,"itemIdList":[122]}
+            })
+        } else {
+            serde_json::json!({})
+        };
+        std::fs::write(
+            root.join("data/sceneeditor").join(format!("{editor}.json")),
+            serde_json::to_vec(&serde_json::json!({
+                "m_kBornPoints":[{"isDefault":true,"position":{"x":100.0,"y":0.0,"z":100.0},"direction":0.0}],
+                "m_kAllPoints":points,"m_kGroups":groups,
+                "kNpcList":{},"m_kWorldMonsterSpawnPoints":{},"m_kWorldMonsterSpawnGroups":{},
+                "m_kRegins":regions
+            })).unwrap(),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.join("data/config/MapConfig.json"),
+        serde_json::to_vec(&maps).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("data/config/NpcLevelPointRespawnConfig.json"),
+        serde_json::to_vec(&respawns).unwrap(),
+    )
+    .unwrap();
+    fixture.state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        root.join("data"),
+    ))));
+    fixture
+}
+
+fn install_whale_rotation_skill(fixture: &mut Fixture) {
+    let root = fixture.cleanup.0.clone();
+    let path = root.join("data/config/SkillConfig.json");
+    let mut rows: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    rows["6100001"] = serde_json::json!({
+        "_iID":6100001,"_iCD":10000,"_iActionTime":5000,"_iScriptShow":900001,
+        "_iDmgType":1,"_iRangeType":2,"_iRelease":2,"_iDistanceMax":1500,
+        "_iTargetMax":1,"_kRange":[500],"_kDamageParam1":[200000],
+        "_kScriptLogic":"S01_gve01_Stat2_rotation1"
+    });
+    std::fs::write(path, serde_json::to_vec(&rows).unwrap()).unwrap();
+    std::fs::create_dir_all(root.join("data/skills")).unwrap();
+    std::fs::write(
+        root.join("data/skills/skill_900001.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "900001":{"m_kAtkPoints":[0.7,1.4],"m_kState":{"Time":[0.0,0.0,5.0]},"m_fAtkRange":5.0}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fixture.state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        root.join("data"),
+    ))));
+}
+
+fn install_whale_shape_skills(fixture: &mut Fixture) {
+    install_whale_rotation_skill(fixture);
+    let root = fixture.cleanup.0.clone();
+    let path = root.join("data/config/SkillConfig.json");
+    let mut rows: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for (skill, release, range_type, range, logic) in [
+        (
+            6100010,
+            1,
+            1,
+            serde_json::json!([500]),
+            "S01_gve01_Stat2_shape_target",
+        ),
+        (
+            6100011,
+            4,
+            2,
+            serde_json::json!([500, 90]),
+            "S01_gve01_Stat2_shape_fan",
+        ),
+        (
+            6100012,
+            1,
+            2,
+            serde_json::json!([500]),
+            "S01_gve01_Stat2_shape_circle",
+        ),
+        (
+            6100013,
+            3,
+            2,
+            serde_json::json!([500, 300]),
+            "S01_gve01_Stat2_shape_rect",
+        ),
+    ] {
+        rows[skill.to_string()] = serde_json::json!({
+            "_iID":skill,"_iCD":10000,"_iActionTime":1000,"_iScriptShow":900001,
+            "_iDmgType":1,"_iRangeType":range_type,"_iRelease":release,"_iDistanceMax":1500,
+            "_iTargetMax":10,"_kRange":range,"_kDamageParam1":[200000],
+            "_kScriptLogic":logic
+        });
+    }
+    std::fs::write(path, serde_json::to_vec(&rows).unwrap()).unwrap();
+    fixture.state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        root.join("data"),
+    ))));
+}
+
+fn install_whale_summon_skill(fixture: &mut Fixture) {
+    install_whale_rotation_skill(fixture);
+    let root = fixture.cleanup.0.clone();
+    let skill_path = root.join("data/config/SkillConfig.json");
+    let mut skills: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&skill_path).unwrap()).unwrap();
+    skills["6100040"] = serde_json::json!({
+        "_iID":6100040,"_iCD":10000,"_iActionTime":1000,"_iScriptShow":900001,
+        "_iDmgType":1,"_iRangeType":1,"_iRelease":1,"_iDistanceMax":1500,
+        "_iTargetMax":1,"_kRange":[500],"_kDamageParam1":[],"_kLogicData":[6100041],
+        "_kDescData":["","3"],"_kScriptLogic":"S01_gve01_Stat2_summon"
+    });
+    skills["6100042"] = serde_json::json!({
+        "_iID":6100042,"_iCD":0,"_iActionTime":1000,"_iScriptShow":900001,
+        "_iDmgType":1,"_iRangeType":2,"_iRelease":2,"_iTargetMax":10,
+        "_kRange":[500],"_kDamageParam1":[10000],
+        "_kBuff2":[[6100202,10000,5000]]
+    });
+    std::fs::write(skill_path, serde_json::to_vec(&skills).unwrap()).unwrap();
+    let npc_path = root.join("data/config/NPCConfig.json");
+    let mut npcs: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&npc_path).unwrap()).unwrap();
+    npcs["6100041"] = serde_json::json!({
+        "_iID":6100041,"_iNPCType":1,"_iLevel":5,"_iAttribute":9001,
+        "_iAI":20000001,"_iCamp":3,"_iNoSelected":0,"_iElement":3,"_iRace":1,
+        "_iSize":1,"_iDrop":900,"_kRespawnSkill":6100042,
+        "_kBornEventBuff":[[5002801,5000,1,10000]]
+    });
+    std::fs::write(npc_path, serde_json::to_vec(&npcs).unwrap()).unwrap();
+    let buff_path = root.join("data/config/BuffConfig.json");
+    let mut buffs: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&buff_path).unwrap()).unwrap();
+    buffs["6100202"] = serde_json::json!({
+        "_iID":6100202,"_iBuffID":6100202,"_iType":2,"_iTime":5000
+    });
+    std::fs::write(buff_path, serde_json::to_vec(&buffs).unwrap()).unwrap();
+    fixture.state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        root.join("data"),
+    ))));
+}
+
+fn install_whale_ground_skill(fixture: &mut Fixture) {
+    install_whale_rotation_skill(fixture);
+    let root = fixture.cleanup.0.clone();
+    let skill_path = root.join("data/config/SkillConfig.json");
+    let mut skills: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&skill_path).unwrap()).unwrap();
+    skills["6100050"] = serde_json::json!({
+        "_iID":6100050,"_iCD":10000,"_iActionTime":5000,"_iScriptShow":900001,
+        "_iDmgType":1,"_iRangeType":1,"_iRelease":1,"_iDistanceMax":1500,
+        "_iTargetMax":1,"_kRange":[500],"_kDamageParam1":[10000],"_kLogicData":[6100051],
+        "_kScriptLogic":"S01_gve01_Stat2_ground"
+    });
+    skills["6100052"] = serde_json::json!({
+        "_iID":6100052,"_iCD":0,"_iActionTime":1000,"_iScriptShow":900001,
+        "_iDmgType":1,"_iRangeType":2,"_iRelease":2,"_iTargetMax":10,
+        "_kRange":[500],"_kDamageParam1":[10000],
+        "_kBuff2":[[6100202,10000,5000]]
+    });
+    std::fs::write(skill_path, serde_json::to_vec(&skills).unwrap()).unwrap();
+    let npc_path = root.join("data/config/NPCConfig.json");
+    let mut npcs: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&npc_path).unwrap()).unwrap();
+    npcs["6100051"] = serde_json::json!({
+        "_iID":6100051,"_iNPCType":4,"_iCamp":3,"_kRespawnSkill":6100052
+    });
+    std::fs::write(npc_path, serde_json::to_vec(&npcs).unwrap()).unwrap();
+    let buff_path = root.join("data/config/BuffConfig.json");
+    let mut buffs: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&buff_path).unwrap()).unwrap();
+    buffs["6100202"] = serde_json::json!({
+        "_iID":6100202,"_iBuffID":6100202,"_iType":2,"_iTime":5000
+    });
+    std::fs::write(buff_path, serde_json::to_vec(&buffs).unwrap()).unwrap();
+    fixture.state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        root.join("data"),
+    ))));
+}
+
+fn install_whale_buff_skills(fixture: &mut Fixture) {
+    install_whale_rotation_skill(fixture);
+    let root = fixture.cleanup.0.clone();
+    let skill_path = root.join("data/config/SkillConfig.json");
+    let mut skills: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&skill_path).unwrap()).unwrap();
+    for (skill, buff_field, buff) in [
+        (
+            6100020,
+            "_kBuff1",
+            serde_json::json!([[6100200, 10_000, 5_000]]),
+        ),
+        (
+            6100021,
+            "_kBuff2",
+            serde_json::json!([[6100201, 10_000, 5_000]]),
+        ),
+    ] {
+        let mut row = serde_json::json!({
+            "_iID":skill,"_iCD":10000,"_iActionTime":1000,"_iScriptShow":900001,
+            "_iDmgType":1,"_iRangeType":1,"_iRelease":1,"_iDistanceMax":1500,
+            "_iTargetMax":1,"_kRange":[500],"_kDamageParam1":[],
+            "_kScriptLogic":format!("S01_gve01_Stat2_buff_{skill}")
+        });
+        row[buff_field] = buff;
+        skills[skill.to_string()] = row;
+    }
+    std::fs::write(skill_path, serde_json::to_vec(&skills).unwrap()).unwrap();
+    let buff_path = root.join("data/config/BuffConfig.json");
+    let mut buffs: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&buff_path).unwrap()).unwrap();
+    buffs["6100200"] = serde_json::json!({
+        "_iID":6100200,"_iBuffID":6100200,"_iType":1,"_iTime":5000,
+        "_kChangeAttri":[[113,100]]
+    });
+    buffs["6100201"] = serde_json::json!({
+        "_iID":6100201,"_iBuffID":6100201,"_iType":2,"_iTime":5000
+    });
+    std::fs::write(buff_path, serde_json::to_vec(&buffs).unwrap()).unwrap();
+    fixture.state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        root.join("data"),
+    ))));
+}
+
+fn install_whale_opener_skills(fixture: &mut Fixture) {
+    install_whale_rotation_skill(fixture);
+    let root = fixture.cleanup.0.clone();
+    let path = root.join("data/config/SkillConfig.json");
+    let mut rows: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut skill = rows["6100001"].clone();
+    skill["_iID"] = serde_json::json!(6100002);
+    skill["_kScriptLogic"] = serde_json::json!("S01_gve01_Stat2_rotation2");
+    rows["6100002"] = skill;
+    std::fs::write(path, serde_json::to_vec(&rows).unwrap()).unwrap();
+    fixture.state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        root.join("data"),
+    ))));
+}
+
+fn install_whale_escape_skills(fixture: &mut Fixture) {
+    let root = fixture.cleanup.0.clone();
+    let path = root.join("data/config/SkillConfig.json");
+    let mut rows: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for (skill, action_ms) in [
+        (6100900, 9666),
+        (6106100, 9666),
+        (6100800, 5533),
+        (6106000, 5533),
+    ] {
+        rows[skill.to_string()] = serde_json::json!({
+            "_iID": skill,
+            "_iCD": 45000,
+            "_iActionTime": action_ms,
+        });
+    }
+    std::fs::write(path, serde_json::to_vec(&rows).unwrap()).unwrap();
+    fixture.state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        root.join("data"),
+    ))));
+}
+
+async fn enter_whale_cannons(fixture: &mut Fixture) -> i64 {
+    let mut state = guild_challenge::State::default();
+    state.season = guild_challenge::SEASON_ID;
+    state.cycle = guild_challenge::window(
+        fixture.state.world_data.data(),
+        crate::now_secs() as i64,
+        fixture.state.config.utc_offset_seconds,
+        0,
+    )
+    .unwrap()
+    .start;
+    state.activated = true;
+    state.unlocked = 3;
+    state.passed_difficulty = 3;
+    state.selected = true;
+    state.difficulty = 3;
+    state.stage = 2;
+    fixture.state.guild_challenge.states.insert(
+        fixture.guild_id,
+        guild_challenge::Cached {
+            state,
+            persisted: None,
+        },
+    );
+    let role = fixture.state.sessions[&1].role.as_ref().unwrap();
+    assert!(
+        fixture.state.guild_challenge_available(role),
+        "activity/function unavailable"
+    );
+    assert!(
+        guild_challenge::window(
+            fixture.state.world_data.data(),
+            crate::now_secs() as i64,
+            fixture.state.config.utc_offset_seconds,
+            0
+        )
+        .is_some(),
+        "window closed"
+    );
+    fixture
+        .state
+        .enter_dungeon(
+            1,
+            &EnterDungeonReq {
+                scene_entry: 3011108,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response::<EnterDungeonRsp>(&outputs(&mut fixture.leader_frames), msg_id::DUNGEON_ENTER)
+            .result,
+        0
+    );
+    let run_id = fixture.state.guild_challenge_run_id(1).unwrap();
+    fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .scene_loading = false;
+    fixture.state.on_guild_challenge_scene_loaded(1);
+    let start = ClientDungeonEvent {
+        str_cmd: "DungeonStart".into(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    fixture
+        .state
+        .guild_challenge_client_event(1, &start)
+        .await
+        .unwrap();
+    outputs(&mut fixture.leader_frames);
+    run_id
+}
+
+fn interact_whale_actor(
+    fixture: &mut Fixture,
+    run_id: i64,
+    npc: i32,
+    interaction: i32,
+) -> ro3_proto::romsg::NpcInteractionRsp {
+    interact_whale_actor_as(fixture, run_id, 1, npc, interaction)
+}
+
+fn interact_whale_actor_as(
+    fixture: &mut Fixture,
+    run_id: i64,
+    session_id: u64,
+    npc: i32,
+    interaction: i32,
+) -> ro3_proto::romsg::NpcInteractionRsp {
+    let actor = fixture.state.guild_challenge_actors[&run_id]
+        .active()
+        .iter()
+        .find(|actor| actor.npc() == npc)
+        .cloned()
+        .unwrap();
+    let pos = fixture.state.guild_challenge_actors[&run_id]
+        .placement(actor.uid)
+        .unwrap()
+        .pos;
+    fixture
+        .state
+        .sessions
+        .get_mut(&session_id)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .pos = pos;
+    let request = ro3_proto::romsg::NpcInteractionReq {
+        npc_uid: actor.uid as i64,
+        interaction_id: interaction,
+        ..Default::default()
+    };
+    fixture
+        .state
+        .guild_challenge_actor_interaction(session_id, &request)
+        .unwrap()
+}
+
+async fn board_whale(fixture: &mut Fixture, run_id: i64) {
+    assert_eq!(
+        interact_whale_actor(fixture, run_id, 6100012, 6000015).result,
+        0
+    );
+    for _ in 0..10 {
+        fixture
+            .state
+            .guild_challenge
+            .cannon_cooldowns
+            .remove(&(1, 6109201));
+        assert!(fixture.state.guild_challenge_cannon_fire(1, 6109201, 0));
+    }
+    assert_eq!(
+        fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .weak,
+        100
+    );
+    assert!(fixture.state.guild_challenge_cannon_action(1));
+    assert_eq!(
+        interact_whale_actor(fixture, run_id, 6100011, 6000014).result,
+        0
+    );
+    assert!(fixture.state.guild_challenge_cannon_fire(1, 6109101, 0));
+    assert!(
+        fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .hooked
+    );
+    assert!(fixture.state.guild_challenge_cannon_action(1));
+    let expected = if fixture.state.guild_challenge.runs[&run_id]
+        .whale
+        .unwrap()
+        .phase
+        == 1
+    {
+        2
+    } else {
+        7
+    };
+    assert_eq!(
+        interact_whale_actor(fixture, run_id, 6100016, 6000017).result,
+        0
+    );
+    assert_eq!(
+        fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .phase,
+        expected
+    );
+    assert!(fixture
+        .state
+        .monsters
+        .values()
+        .any(|unit| unit.instance_id == run_id && unit.scene == 3011108));
+    let _ = outputs(&mut fixture.leader_frames);
+}
+
+async fn enter_whale(fixture: &mut Fixture) -> i64 {
+    let run_id = enter_whale_cannons(fixture).await;
+    board_whale(fixture, run_id).await;
+    run_id
+}
+
+fn arrive(fixture: &mut Fixture, scene: i64) -> Vec<(u32, Vec<u8>)> {
+    let role = fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap();
+    role.scene_loading = false;
+    role.scene = scene;
+    fixture.state.on_guild_challenge_scene_loaded(1);
+    outputs(&mut fixture.leader_frames)
+}
+
+fn whale_boss_uid(fixture: &Fixture, run_id: i64) -> i64 {
+    fixture
+        .state
+        .monsters
+        .values()
+        .find(|unit| {
+            unit.instance_id == run_id
+                && unit.scene == 3011108
+                && unit.template.npc_id == 6100000
+                && unit.life == crate::MonsterLife::Alive
+        })
+        .unwrap()
+        .uid
+}
+
+#[tokio::test]
+async fn whale_normal_rotation_plays_the_show_and_hits_at_the_attack_point() {
+    let mut fixture = whale_fixture().await;
+    install_whale_rotation_skill(&mut fixture);
+    let run_id = enter_whale(&mut fixture).await;
+    let boss = whale_boss_uid(&fixture, run_id);
+    let leader = fixture.leader_id();
+    let member = fixture.state.sessions[&2].role.as_ref().unwrap().row.id;
+    let observer_id = member + 1_000_000;
+    let (observer_tx, _observer_frames) = mpsc::channel(128);
+    let mut observer = fixture.state.sessions[&2].clone();
+    observer.id = 3;
+    observer.account = "challenge-observer".into();
+    observer.channel = ChannelHandle::test_channel(observer_tx);
+    observer.role.as_mut().unwrap().row.id = observer_id;
+    fixture.state.sessions.insert(3, observer);
+    fixture.state.role_owner.insert(observer_id, 3);
+    let boss_pos = fixture.state.monsters[&boss].pos;
+    let now = crate::now_ms();
+    {
+        let unit = fixture.state.monsters.get_mut(&boss).unwrap();
+        unit.target = Some(leader);
+        unit.scripted_idle = true;
+        unit.face = 270.0;
+        unit.busy_until_ms = 0;
+        unit.next_swing_ms = u64::MAX;
+        unit.boss_skills = None;
+        let rotation = unit.boss_rotation.as_mut().unwrap();
+        assert_eq!(rotation.runtime.book.skills.len(), 1);
+        assert_eq!(
+            boss_skills::attack_points_ms(
+                fixture.state.world_data.data(),
+                &rotation.runtime.book.skills[0],
+                rotation.runtime.options.max_hits_per_cast,
+            ),
+            vec![700, 1_400]
+        );
+        assert_eq!(
+            boss_skills::attack_points_ms(
+                fixture.state.world_data.data(),
+                &rotation.runtime.book.skills[0],
+                1,
+            ),
+            vec![700]
+        );
+        rotation.runtime.engaged = true;
+        rotation.runtime.ready_ms.fill(now as i64);
+    }
+    for (session_id, forward) in [(1, 4.0), (2, 5.0), (3, 6.0)] {
+        let role = fixture
+            .state
+            .sessions
+            .get_mut(&session_id)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap();
+        role.scene = 3011108;
+        role.instance_id = run_id;
+        role.scene_loading = false;
+        role.dead = false;
+        role.hp = 100_000;
+        set_property(&mut role.properties, attr::HP, 100_000);
+        role.pos = [boss_pos[0], boss_pos[1], boss_pos[2] + forward];
+    }
+    let viewers = fixture.state.scenes.entry(3011108).or_default();
+    viewers.insert(1);
+    viewers.insert(2);
+    viewers.insert(3);
+    fixture.state.sync_aoi(1, false);
+    fixture.state.sync_aoi(2, false);
+    fixture.state.sync_aoi(3, false);
+    assert!(fixture.state.scenes[&3011108].contains(&1));
+    assert!(fixture.state.aoi[&1]
+        .iter()
+        .any(|entity| *entity == aoi::Entity::Monster(boss)));
+    let leader_hp = fixture.state.sessions[&1].role.as_ref().unwrap().hp;
+    let member_hp = fixture.state.sessions[&2].role.as_ref().unwrap().hp;
+    let observer_hp = fixture.state.sessions[&3].role.as_ref().unwrap().hp;
+    let _ = outputs(&mut fixture.leader_frames);
+    let _ = outputs(&mut fixture.member_frames);
+
+    fixture.state.tick_monsters().await;
+    assert_eq!(fixture.state.monsters[&boss].pending_boss_hits.len(), 2);
+    let frames = outputs(&mut fixture.leader_frames);
+    let show: ro3_proto::romsg::UseInSkillInfo = response(&frames, msg_id::USE_IN_SKILL);
+    assert_eq!(show.src_id, boss);
+    assert_eq!(show.skill_id, 6100001);
+    assert_eq!(show.target_id, 0);
+    assert_eq!(show.face, 0.0);
+    assert_eq!(fixture.state.monsters[&boss].face, 0.0);
+    assert_eq!(show.skill_ms, 5_000);
+    assert_eq!(
+        fixture.state.sessions[&1].role.as_ref().unwrap().hp,
+        leader_hp
+    );
+    assert_eq!(
+        fixture.state.sessions[&2].role.as_ref().unwrap().hp,
+        member_hp
+    );
+    assert_eq!(
+        fixture.state.sessions[&3].role.as_ref().unwrap().hp,
+        observer_hp
+    );
+    let hit = fixture.state.monsters[&boss].pending_boss_hits[0];
+    assert!(hit.at_ms > crate::now_ms());
+    assert!((hit.at_ms - now).abs_diff(700) <= 1);
+    assert_eq!(hit.area, ro3_data::boss_skills::BossSkillArea::AroundSelf);
+    assert_eq!(hit.face, 0.0);
+
+    // Upstream captures the area origin when the cast starts. Moving the boss during
+    // the show must not move the circle: the old footprint still hits, the new one does not.
+    fixture.state.monsters.get_mut(&boss).unwrap().pos[0] += 10.0;
+    let moved = fixture.state.monsters[&boss].pos;
+    for (session_id, pos) in [
+        (1, [boss_pos[0], boss_pos[1], boss_pos[2] + 4.0]),
+        (2, [boss_pos[0], boss_pos[1], boss_pos[2] + 5.0]),
+        (3, [moved[0], moved[1], moved[2] + 4.0]),
+    ] {
+        fixture
+            .state
+            .sessions
+            .get_mut(&session_id)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .pos = pos;
+    }
+    fixture.state.sync_aoi(1, false);
+    fixture.state.sync_aoi(2, false);
+    fixture.state.sync_aoi(3, false);
+    let _ = outputs(&mut fixture.leader_frames);
+    let _ = outputs(&mut fixture.member_frames);
+
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .pending_boss_hits[0]
+        .at_ms = 0;
+    fixture.state.tick_monsters().await;
+    let frames = outputs(&mut fixture.leader_frames);
+    let landed: ro3_proto::romsg::SkillHitInfo = response(&frames, msg_id::SKILL_HIT);
+    assert!(fixture.state.sessions[&1].role.as_ref().unwrap().hp < leader_hp);
+    assert_eq!(
+        fixture.state.sessions[&2].role.as_ref().unwrap().hp,
+        member_hp
+    );
+    assert_eq!(
+        fixture.state.sessions[&3].role.as_ref().unwrap().hp,
+        observer_hp
+    );
+    assert_eq!(landed.skill_id, 6100001);
+    assert_eq!(landed.session_id, show.session_id);
+    assert_eq!(landed.dsts.len(), 1);
+    assert_eq!(landed.dsts[0].dst_id, leader);
+    assert!(landed.dsts[0].damage > 0);
+    assert_eq!(landed.show_point, 1000002);
+    assert_eq!(fixture.state.monsters[&boss].pending_boss_hits.len(), 1);
+    let hp_after_first = fixture.state.sessions[&1].role.as_ref().unwrap().hp;
+    assert!((fixture.state.monsters[&boss].pending_boss_hits[0].at_ms - now).abs_diff(1_400) <= 1);
+
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .pending_boss_hits[0]
+        .at_ms = 0;
+    fixture.state.tick_monsters().await;
+    assert!(fixture.state.sessions[&1].role.as_ref().unwrap().hp < hp_after_first);
+    assert!(fixture.state.monsters[&boss].pending_boss_hits.is_empty());
+    let frames = outputs(&mut fixture.leader_frames);
+    let second: ro3_proto::romsg::SkillHitInfo = response(&frames, msg_id::SKILL_HIT);
+    assert_eq!(second.session_id, show.session_id);
+    assert_eq!(second.show_point, 1000002);
+
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .pending_boss_hits
+        .push(crate::PendingBossHit {
+            skill: 6100001,
+            session_id: 1,
+            cast_serial: 0,
+            at_ms: 0,
+            first_hit: true,
+            area: ro3_data::boss_skills::BossSkillArea::AroundSelf,
+            target: 0,
+            center: [0.0; 3],
+            radius: 5.0,
+            reach: 15.0,
+            width: 3.0,
+            angle: 120.0,
+            face: 0.0,
+            ring: None,
+        });
+    fixture.state.kill_monster(boss, crate::now_ms());
+    assert!(fixture
+        .state
+        .monsters
+        .get(&boss)
+        .is_none_or(|unit| unit.pending_boss_hits.is_empty()));
+}
+
+#[tokio::test]
+async fn whale_supported_phase_opener_also_lands_its_area_hit() {
+    let mut fixture = whale_fixture().await;
+    install_whale_opener_skills(&mut fixture);
+    let run_id = enter_whale(&mut fixture).await;
+    let boss = whale_boss_uid(&fixture, run_id);
+    let leader = fixture.leader_id();
+    let boss_pos = fixture.state.monsters[&boss].pos;
+    {
+        let unit = fixture.state.monsters.get_mut(&boss).unwrap();
+        unit.target = Some(leader);
+        unit.scripted_idle = true;
+        unit.face = 270.0;
+        unit.busy_until_ms = 0;
+        unit.next_swing_ms = u64::MAX;
+        unit.hp = unit.template.max_hp / 2;
+    }
+    let role = fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap();
+    role.scene = 3011108;
+    role.instance_id = run_id;
+    role.scene_loading = false;
+    role.dead = false;
+    role.hp = 100_000;
+    set_property(&mut role.properties, attr::HP, 100_000);
+    role.pos = [boss_pos[0], boss_pos[1], boss_pos[2] + 4.0];
+    fixture.state.scenes.entry(3011108).or_default().insert(1);
+    fixture.state.sync_aoi(1, false);
+    let _ = outputs(&mut fixture.leader_frames);
+
+    fixture.state.tick_monsters().await;
+    assert_eq!(fixture.state.monsters[&boss].pending_boss_hits.len(), 2);
+    let pending = fixture.state.monsters[&boss].pending_boss_hits[0];
+    assert_eq!(pending.skill, 6100002);
+    assert_eq!(
+        fixture.state.sessions[&1].role.as_ref().unwrap().hp,
+        100_000
+    );
+    let frames = outputs(&mut fixture.leader_frames);
+    let show: ro3_proto::romsg::UseInSkillInfo = response(&frames, msg_id::USE_IN_SKILL);
+    assert_eq!(show.skill_id, 6100002);
+    assert_eq!(show.target_id, 0);
+    assert_eq!(show.face, 0.0);
+    assert_eq!(fixture.state.monsters[&boss].face, 0.0);
+
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .pending_boss_hits[0]
+        .at_ms = 0;
+    fixture.state.tick_monsters().await;
+    assert!(fixture.state.sessions[&1].role.as_ref().unwrap().hp < 100_000);
+    let frames = outputs(&mut fixture.leader_frames);
+    let landed: ro3_proto::romsg::SkillHitInfo = response(&frames, msg_id::SKILL_HIT);
+    assert_eq!(landed.skill_id, 6100002);
+    assert_eq!(landed.show_point, 1000002);
+    assert_eq!(landed.session_id, show.session_id);
+    assert_eq!(landed.dsts[0].dst_id, leader);
+}
+
+#[tokio::test]
+async fn whale_boss_damage_shapes_match_upstream_geometry() {
+    let mut fixture = whale_fixture().await;
+    let run_id = enter_whale(&mut fixture).await;
+    let boss = whale_boss_uid(&fixture, run_id);
+    install_whale_shape_skills(&mut fixture);
+    let book = ro3_data::boss_skills::BossSkillSets::new(
+        fixture.state.world_data.data(),
+        Default::default(),
+    )
+    .for_npc(6100000, 600101)
+    .unwrap();
+    let rotation =
+        boss_skills::BossRotation::new(book, Default::default(), fixture.state.world_data.data())
+            .unwrap();
+    for area in [
+        ro3_data::boss_skills::BossSkillArea::Target,
+        ro3_data::boss_skills::BossSkillArea::AroundSelf,
+        ro3_data::boss_skills::BossSkillArea::AroundTarget,
+        ro3_data::boss_skills::BossSkillArea::Fan,
+        ro3_data::boss_skills::BossSkillArea::Rect,
+    ] {
+        assert!(rotation
+            .runtime
+            .book
+            .skills
+            .iter()
+            .any(|skill| skill.area == area));
+    }
+    let skills = rotation.runtime.book.skills.clone();
+    fixture.state.monsters.get_mut(&boss).unwrap().boss_rotation = Some(rotation);
+    let template = fixture.state.monsters[&boss].template.clone();
+    let center = fixture.state.monsters[&boss].pos;
+    let north = [center[0], center[1], center[2] + 4.0];
+    assert_eq!(boss_skills::cast_face(center, north), 0.0);
+    let leader = fixture.leader_id();
+    let member = fixture.state.sessions[&2].role.as_ref().unwrap().row.id;
+    for (session_id, pos) in [
+        (1, [center[0], center[1], center[2] + 4.0]),
+        (2, [center[0] + 4.0, center[1], center[2]]),
+    ] {
+        let role = fixture
+            .state
+            .sessions
+            .get_mut(&session_id)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap();
+        role.scene = 3011108;
+        role.instance_id = run_id;
+        role.scene_loading = false;
+        role.dead = false;
+        role.hp = 100_000;
+        set_property(&mut role.properties, attr::HP, 100_000);
+        role.pos = pos;
+    }
+    let reset_hp = |fixture: &mut Fixture| {
+        for session_id in [1, 2] {
+            let role = fixture
+                .state
+                .sessions
+                .get_mut(&session_id)
+                .unwrap()
+                .role
+                .as_mut()
+                .unwrap();
+            role.hp = 100_000;
+            role.dead = false;
+            set_property(&mut role.properties, attr::HP, 100_000);
+        }
+    };
+
+    let skill = skills.iter().find(|skill| skill.id == 6100010).unwrap();
+    let hit = pending_boss_hit(
+        fixture.state.world_data.data(),
+        skill,
+        1,
+        0,
+        member,
+        center,
+        0.0,
+    );
+    fixture.state.resolve_boss_area_hit(boss, &template, hit);
+    assert_eq!(
+        fixture.state.sessions[&1].role.as_ref().unwrap().hp,
+        100_000
+    );
+    assert!(fixture.state.sessions[&2].role.as_ref().unwrap().hp < 100_000);
+
+    reset_hp(&mut fixture);
+    fixture
+        .state
+        .sessions
+        .get_mut(&2)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .pos = [center[0] + 100.0, center[1], center[2]];
+    let hit = pending_boss_hit(
+        fixture.state.world_data.data(),
+        skill,
+        4,
+        0,
+        member,
+        center,
+        0.0,
+    );
+    fixture.state.resolve_boss_area_hit(boss, &template, hit);
+    assert_eq!(
+        fixture.state.sessions[&2].role.as_ref().unwrap().hp,
+        100_000
+    );
+    fixture
+        .state
+        .sessions
+        .get_mut(&2)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .pos = [center[0] + 4.0, center[1], center[2]];
+
+    reset_hp(&mut fixture);
+    let skill = skills.iter().find(|skill| skill.id == 6100011).unwrap();
+    let hit = pending_boss_hit(
+        fixture.state.world_data.data(),
+        skill,
+        2,
+        0,
+        leader,
+        center,
+        0.0,
+    );
+    fixture.state.resolve_boss_area_hit(boss, &template, hit);
+    assert!(fixture.state.sessions[&1].role.as_ref().unwrap().hp < 100_000);
+    assert_eq!(
+        fixture.state.sessions[&2].role.as_ref().unwrap().hp,
+        100_000
+    );
+
+    reset_hp(&mut fixture);
+    fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .pos = [center[0], center[1], center[2] + 11.0];
+    let aimed = [center[0], center[1], center[2] + 10.0];
+    let skill = skills.iter().find(|skill| skill.id == 6100012).unwrap();
+    let hit = pending_boss_hit(
+        fixture.state.world_data.data(),
+        skill,
+        3,
+        0,
+        leader,
+        aimed,
+        0.0,
+    );
+    fixture.state.resolve_boss_area_hit(boss, &template, hit);
+    assert!(fixture.state.sessions[&1].role.as_ref().unwrap().hp < 100_000);
+    assert_eq!(
+        fixture.state.sessions[&2].role.as_ref().unwrap().hp,
+        100_000
+    );
+
+    reset_hp(&mut fixture);
+    fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .pos = [center[0], center[1], center[2] + 4.0];
+    let skill = skills.iter().find(|skill| skill.id == 6100013).unwrap();
+    let hit = pending_boss_hit(
+        fixture.state.world_data.data(),
+        skill,
+        4,
+        0,
+        leader,
+        center,
+        0.0,
+    );
+    assert_eq!(hit.width, 3.0);
+    fixture.state.resolve_boss_area_hit(boss, &template, hit);
+    assert!(fixture.state.sessions[&1].role.as_ref().unwrap().hp < 100_000);
+    assert_eq!(
+        fixture.state.sessions[&2].role.as_ref().unwrap().hp,
+        100_000
+    );
+
+    reset_hp(&mut fixture);
+    fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .pos = [center[0], center[1], center[2] + 6.0];
+    let hit = pending_boss_hit(
+        fixture.state.world_data.data(),
+        skill,
+        5,
+        0,
+        leader,
+        center,
+        0.0,
+    );
+    fixture.state.resolve_boss_area_hit(boss, &template, hit);
+    assert_eq!(
+        fixture.state.sessions[&1].role.as_ref().unwrap().hp,
+        100_000
+    );
+    assert_eq!(
+        fixture.state.sessions[&2].role.as_ref().unwrap().hp,
+        100_000
+    );
+
+    reset_hp(&mut fixture);
+    let skill = skills.iter().find(|skill| skill.id == 6100010).unwrap();
+    let hit = pending_boss_hit(
+        fixture.state.world_data.data(),
+        skill,
+        6,
+        0,
+        member,
+        center,
+        0.0,
+    );
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .boss_rotation
+        .as_mut()
+        .unwrap()
+        .reset();
+    fixture.state.resolve_boss_area_hit(boss, &template, hit);
+    assert_eq!(
+        fixture.state.sessions[&2].role.as_ref().unwrap().hp,
+        100_000
+    );
+}
+
+#[tokio::test]
+async fn whale_boss_summons_spawn_blast_expire_and_clean_up_with_the_boss() {
+    let mut fixture = whale_fixture().await;
+    install_whale_summon_skill(&mut fixture);
+    let run_id = enter_whale(&mut fixture).await;
+    let boss = whale_boss_uid(&fixture, run_id);
+    let leader = fixture.leader_id();
+    let boss_pos = fixture.state.monsters[&boss].pos;
+    {
+        let unit = fixture.state.monsters.get_mut(&boss).unwrap();
+        unit.target = Some(leader);
+        unit.scripted_idle = true;
+        unit.busy_until_ms = 0;
+        unit.next_swing_ms = u64::MAX;
+        unit.boss_skills = None;
+        let rotation = unit.boss_rotation.as_mut().unwrap();
+        let summon = rotation
+            .runtime
+            .book
+            .skills
+            .iter()
+            .find(|skill| skill.summon_npc == 6100041)
+            .unwrap();
+        assert_eq!(summon.summon_count, 3);
+        let summon_index = rotation
+            .runtime
+            .book
+            .skills
+            .iter()
+            .position(|skill| skill.id == summon.id)
+            .unwrap();
+        rotation.runtime.engaged = true;
+        rotation.runtime.ready_ms.fill(i64::MAX);
+        rotation.runtime.ready_ms[summon_index] = crate::now_ms() as i64;
+    }
+    let role = fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap();
+    role.scene = 3011108;
+    role.instance_id = run_id;
+    role.scene_loading = false;
+    role.dead = false;
+    role.hp = 100_000;
+    set_property(&mut role.properties, attr::HP, 100_000);
+    role.pos = boss_pos;
+    let _ = outputs(&mut fixture.leader_frames);
+
+    fixture.state.tick_monsters().await;
+    assert_eq!(fixture.state.monsters[&boss].pending_boss_hits.len(), 2);
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .pending_boss_hits[0]
+        .at_ms = 0;
+    fixture.state.tick_monsters().await;
+    let minions = fixture
+        .state
+        .monsters
+        .values()
+        .filter(|unit| {
+            unit.instance_id == run_id
+                && unit.scene == 3011108
+                && unit.template.npc_id == 6100041
+                && unit.life == MonsterLife::Alive
+        })
+        .map(|unit| unit.uid)
+        .collect::<Vec<_>>();
+    assert_eq!(minions.len(), 3);
+    assert_eq!(
+        fixture.state.monsters[&boss]
+            .boss_rotation
+            .as_ref()
+            .unwrap()
+            .summons
+            .len(),
+        3
+    );
+    assert!(minions
+        .iter()
+        .all(|uid| fixture.state.monsters[uid].scripted_idle));
+    assert_eq!(
+        fixture.state.sessions[&1].role.as_ref().unwrap().hp,
+        100_000
+    );
+
+    for summon in &mut fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .boss_rotation
+        .as_mut()
+        .unwrap()
+        .summons
+    {
+        summon.expires_ms = 0;
+    }
+    fixture.state.tick_monsters().await;
+    assert!(fixture.state.sessions[&1].role.as_ref().unwrap().hp < 100_000);
+    assert!(fixture.state.sessions[&1]
+        .role
+        .as_ref()
+        .unwrap()
+        .buffs
+        .iter()
+        .any(|buff| buff.config_id == 6100202));
+    assert!(fixture
+        .state
+        .monsters
+        .values()
+        .all(|unit| unit.template.npc_id != 6100041 || unit.life != MonsterLife::Alive));
+    assert!(fixture.state.monsters[&boss]
+        .boss_rotation
+        .as_ref()
+        .unwrap()
+        .summons
+        .is_empty());
+
+    let template =
+        ro3_data::MonsterTemplate::resolve(fixture.state.world_data.data(), 6100041).unwrap();
+    let lingering = fixture.state.spawn_monster(
+        3011108,
+        run_id,
+        template,
+        SpawnPoint {
+            id: 0,
+            x: boss_pos[0],
+            y: boss_pos[1],
+            z: boss_pos[2],
+            face: 0.0,
+            config_id: 6100041,
+        },
+        -1,
+        0,
+    );
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .boss_rotation
+        .as_mut()
+        .unwrap()
+        .summons
+        .push(boss_skills::BossSummon {
+            uid: lingering.uid,
+            expires_ms: u64::MAX,
+            blast: 0,
+        });
+    fixture.state.kill_monster(boss, crate::now_ms());
+    assert!(!fixture.state.monsters.contains_key(&lingering.uid));
+}
+
+async fn whale_ground_fixture() -> (Fixture, i64, i64, i64) {
+    let mut fixture = whale_fixture().await;
+    install_whale_ground_skill(&mut fixture);
+    let run_id = enter_whale(&mut fixture).await;
+    let boss = whale_boss_uid(&fixture, run_id);
+    let leader = fixture.leader_id();
+    let boss_pos = fixture.state.monsters[&boss].pos;
+    let role = fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap();
+    role.scene = 3011108;
+    role.instance_id = run_id;
+    role.scene_loading = false;
+    role.dead = false;
+    role.hp = 100_000;
+    set_property(&mut role.properties, attr::HP, 100_000);
+    role.pos = [boss_pos[0], boss_pos[1], boss_pos[2] + 1.0];
+    fixture.state.scenes.entry(3011108).or_default().insert(1);
+    (fixture, run_id, boss, leader)
+}
+
+fn place_whale_test_ground(fixture: &mut Fixture, boss: i64, leader: i64) {
+    let template = fixture.state.monsters[&boss].template.clone();
+    let center = fixture.state.monsters[&boss].pos;
+    let (skill, serial) = {
+        let rotation = fixture.state.monsters[&boss]
+            .boss_rotation
+            .as_ref()
+            .unwrap();
+        (
+            rotation
+                .runtime
+                .book
+                .skills
+                .iter()
+                .find(|skill| skill.id == 6100050)
+                .unwrap()
+                .clone(),
+            rotation.runtime.cast_serial,
+        )
+    };
+    let hit = pending_boss_hit_at(
+        fixture.state.world_data.data(),
+        &skill,
+        serial,
+        serial,
+        0,
+        0,
+        true,
+        leader,
+        center,
+        0.0,
+    );
+    fixture.state.resolve_boss_area_hit(boss, &template, hit);
+}
+
+#[tokio::test]
+async fn whale_boss_ground_objects_place_blast_and_clean_up_with_the_boss() {
+    let mut fixture = whale_fixture().await;
+    install_whale_ground_skill(&mut fixture);
+    let run_id = enter_whale(&mut fixture).await;
+    let boss = whale_boss_uid(&fixture, run_id);
+    let leader = fixture.leader_id();
+    let boss_pos = fixture.state.monsters[&boss].pos;
+    {
+        let unit = fixture.state.monsters.get_mut(&boss).unwrap();
+        unit.target = Some(leader);
+        unit.scripted_idle = true;
+        unit.busy_until_ms = 0;
+        unit.next_swing_ms = u64::MAX;
+        unit.boss_skills = None;
+        let rotation = unit.boss_rotation.as_mut().unwrap();
+        let ground = rotation
+            .runtime
+            .book
+            .skills
+            .iter()
+            .find(|skill| skill.ground_npc == 6100051)
+            .unwrap();
+        assert_eq!(ground.ground_life_ms, 5_000);
+        assert_eq!(ground.ground_blast, 6100052);
+        assert!(ground.hits_players);
+        let ground_index = rotation
+            .runtime
+            .book
+            .skills
+            .iter()
+            .position(|skill| skill.id == ground.id)
+            .unwrap();
+        rotation.runtime.engaged = true;
+        rotation.runtime.ready_ms.fill(i64::MAX);
+        rotation.runtime.ready_ms[ground_index] = crate::now_ms() as i64;
+    }
+    let leader_pos = [boss_pos[0], boss_pos[1], boss_pos[2] + 4.0];
+    let role = fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap();
+    role.scene = 3011108;
+    role.instance_id = run_id;
+    role.scene_loading = false;
+    role.dead = false;
+    role.hp = 100_000;
+    set_property(&mut role.properties, attr::HP, 100_000);
+    role.pos = leader_pos;
+    fixture.state.scenes.entry(3011108).or_default().insert(1);
+    let _ = outputs(&mut fixture.leader_frames);
+
+    fixture.state.tick_monsters().await;
+    assert_eq!(fixture.state.monsters[&boss].pending_boss_hits.len(), 2);
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .pending_boss_hits[0]
+        .at_ms = 0;
+    fixture.state.tick_monsters().await;
+    assert_eq!(fixture.state.boss_grounds.len(), 1);
+    let ground_uid = *fixture.state.boss_grounds.keys().next().unwrap();
+    let ground = fixture.state.boss_grounds[&ground_uid];
+    assert_eq!(ground.npc, 6100051);
+    assert_eq!(ground.boss, boss);
+    assert_eq!(ground.pos, leader_pos);
+    assert_eq!(ground.expires_ms - ground.born_ms, 5_000);
+    assert!(fixture.state.sessions[&1].role.as_ref().unwrap().hp < 100_000);
+    let frames = outputs(&mut fixture.leader_frames);
+    let view = ro3_proto::romsg::AoIViewChangeData::decode(
+        frames
+            .iter()
+            .rev()
+            .find(|(message, _)| *message == msg_id::SYNC_AOI_VIEW)
+            .unwrap()
+            .1
+            .as_slice(),
+    )
+    .unwrap();
+    let base = view
+        .bases
+        .iter()
+        .find(|base| base.uuid == ground_uid)
+        .unwrap();
+    assert_eq!(base.entity_type, 4);
+    assert_eq!(base.entity_template_id, 6100051);
+    assert_eq!(base.owner, boss);
+    assert_eq!(base.ai_master_entity_id, boss as u64);
+
+    // The blast is routed to the victim's viewers and names the ground object,
+    // even when the damaging boss has moved outside the victim's AOI.
+    fixture.state.monsters.get_mut(&boss).unwrap().pos =
+        [boss_pos[0] + 100.0, boss_pos[1], boss_pos[2]];
+    let role = fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap();
+    role.hp = 100_000;
+    set_property(&mut role.properties, attr::HP, 100_000);
+    fixture
+        .state
+        .boss_grounds
+        .get_mut(&ground_uid)
+        .unwrap()
+        .expires_ms = 0;
+    fixture.state.tick_monsters().await;
+    assert!(fixture.state.sessions[&1].role.as_ref().unwrap().hp < 100_000);
+    assert!(fixture.state.sessions[&1]
+        .role
+        .as_ref()
+        .unwrap()
+        .buffs
+        .iter()
+        .any(|buff| buff.config_id == 6100202));
+    assert!(fixture.state.boss_grounds.is_empty());
+    let frames = outputs(&mut fixture.leader_frames);
+    let hit_frame = frames
+        .iter()
+        .rev()
+        .find(|(message, _)| *message == msg_id::SKILL_HIT)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing skill hit; frames: {:?}",
+                frames.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+            )
+        });
+    let hit = ro3_proto::romsg::SkillHitInfo::decode(hit_frame.1.as_slice()).unwrap();
+    assert_eq!(hit.src_id, ground_uid as i64);
+    assert!(hit.session_id > 0);
+    let view = ro3_proto::romsg::AoIViewChangeData::decode(
+        frames
+            .iter()
+            .rev()
+            .find(|(message, _)| *message == msg_id::SYNC_AOI_VIEW)
+            .unwrap()
+            .1
+            .as_slice(),
+    )
+    .unwrap();
+    assert!(view.leave_aoi.contains(&ground_uid));
+
+    let template = fixture.state.monsters[&boss].template.clone();
+    let (skill, serial) = {
+        let rotation = fixture.state.monsters[&boss]
+            .boss_rotation
+            .as_ref()
+            .unwrap();
+        (
+            rotation
+                .runtime
+                .book
+                .skills
+                .iter()
+                .find(|skill| skill.id == 6100050)
+                .unwrap()
+                .clone(),
+            rotation.runtime.cast_serial,
+        )
+    };
+    let hit = pending_boss_hit_at(
+        fixture.state.world_data.data(),
+        &skill,
+        serial,
+        serial,
+        0,
+        0,
+        true,
+        leader,
+        boss_pos,
+        0.0,
+    );
+    fixture.state.resolve_boss_area_hit(boss, &template, hit);
+    assert_eq!(fixture.state.boss_grounds.len(), 1);
+    fixture.state.kill_monster(boss, crate::now_ms());
+    assert!(fixture.state.boss_grounds.is_empty());
+}
+
+#[tokio::test]
+async fn whale_boss_grounds_disengage_and_silence_without_a_blast() {
+    let (mut fixture, _run_id, boss, leader) = whale_ground_fixture().await;
+    place_whale_test_ground(&mut fixture, boss, leader);
+    assert_eq!(fixture.state.boss_grounds.len(), 1);
+    let hp_before = fixture.state.sessions[&1].role.as_ref().unwrap().hp;
+    let ground_uid = *fixture.state.boss_grounds.keys().next().unwrap();
+    {
+        let unit = fixture.state.monsters.get_mut(&boss).unwrap();
+        unit.target = None;
+        unit.busy_until_ms = crate::now_ms() + 10_000;
+    }
+    fixture
+        .state
+        .boss_grounds
+        .get_mut(&ground_uid)
+        .unwrap()
+        .expires_ms = 0;
+    fixture.state.tick_monsters().await;
+    assert!(fixture.state.boss_grounds.is_empty());
+    assert_eq!(
+        fixture.state.sessions[&1].role.as_ref().unwrap().hp,
+        hp_before
+    );
+
+    fixture.state.monsters.get_mut(&boss).unwrap().target = Some(leader);
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .control
+        .forbidden |= forbidden_mask(4);
+    place_whale_test_ground(&mut fixture, boss, leader);
+    assert!(fixture.state.boss_grounds.is_empty());
+
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .control
+        .forbidden &= !forbidden_mask(4);
+    place_whale_test_ground(&mut fixture, boss, leader);
+    assert_eq!(fixture.state.boss_grounds.len(), 1);
+    let hp_before = fixture.state.sessions[&1].role.as_ref().unwrap().hp;
+    let ground_uid = *fixture.state.boss_grounds.keys().next().unwrap();
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .control
+        .forbidden |= forbidden_mask(4);
+    fixture.state.monsters.get_mut(&boss).unwrap().busy_until_ms = crate::now_ms() + 10_000;
+    fixture
+        .state
+        .boss_grounds
+        .get_mut(&ground_uid)
+        .unwrap()
+        .expires_ms = 0;
+    fixture.state.tick_monsters().await;
+    assert!(fixture.state.boss_grounds.is_empty());
+    assert_eq!(
+        fixture.state.sessions[&1].role.as_ref().unwrap().hp,
+        hp_before
+    );
+}
+
+#[tokio::test]
+async fn whale_boss_ground_expiry_yields_to_an_earlier_lethal_swing() {
+    let (mut fixture, _run_id, boss, leader) = whale_ground_fixture().await;
+    place_whale_test_ground(&mut fixture, boss, leader);
+    assert_eq!(fixture.state.boss_grounds.len(), 1);
+    let hp_before = fixture.state.sessions[&1].role.as_ref().unwrap().hp;
+    let ground_uid = *fixture.state.boss_grounds.keys().next().unwrap();
+    let now = crate::now_ms();
+    {
+        let unit = fixture.state.monsters.get_mut(&boss).unwrap();
+        unit.hp = 1;
+        unit.busy_until_ms = now + 10_000;
+    }
+    fixture
+        .state
+        .boss_grounds
+        .get_mut(&ground_uid)
+        .unwrap()
+        .expires_ms = now - 1;
+    fixture.state.pending_swings.push(PendingSwing {
+        role: leader,
+        target: boss,
+        skill: 600101,
+        session_id: 1,
+        at_ms: now - 2,
+        heal: false,
+        buff: false,
+        area: false,
+        center: fixture.state.monsters[&boss].pos,
+        face: 0.0,
+        started_ms: now.saturating_sub(100),
+        chant_ms: 0,
+    });
+    fixture.state.tick_monsters().await;
+    assert!(fixture
+        .state
+        .monsters
+        .get(&boss)
+        .is_none_or(|unit| unit.life != MonsterLife::Alive));
+    assert!(fixture.state.boss_grounds.is_empty());
+    assert_eq!(
+        fixture.state.sessions[&1].role.as_ref().unwrap().hp,
+        hp_before
+    );
+}
+
+fn install_whale_warning_skill(fixture: &mut Fixture) {
+    install_whale_rotation_skill(fixture);
+    let root = fixture.cleanup.0.clone();
+    let skill_path = root.join("data/config/SkillConfig.json");
+    let mut skills: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&skill_path).unwrap()).unwrap();
+    skills["6100001"]["_iRelease"] = serde_json::json!(2);
+    skills["6100001"]["_iRangeType"] = serde_json::json!(2);
+    skills["6100001"]["_iTargetMax"] = serde_json::json!(10);
+    skills["6100001"]["_kRange"] = serde_json::json!([2400]);
+    skills["6100001"]["_kDamageParam1"] = serde_json::json!([10000]);
+    std::fs::write(skill_path, serde_json::to_vec(&skills).unwrap()).unwrap();
+    std::fs::write(
+        root.join("data/skills/skill_900001.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "900001":{
+                "m_kAtkPoints":[1.5,3.5],"m_kState":{"Time":[0.0,0.0,5.0]},
+                "m_kShows":{"9000010":[[9000100,1],[9000101,1]]},
+                "m_kPoints":{"9000010":[1.5,3.5]}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("data/skills/Lua_Config_EffectData.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "9000100":{"m_kPoint":{"m_kGfxList":[{"m_kGfxName":"eruption","m_kBindRotate":[0.0,0.0,0.0]}]}},
+            "9000101":{"m_kPoint":{"m_kGfxList":[{"m_kGfxName":"eruption","m_kBindRotate":[0.0,-120.0,0.0]}]}},
+            "90000100":{"m_kPoint":{"m_kWarningRange":{"m_fDuration":0.5,"m_eShapeType":1,"m_eTargetType":0,"m_fRadius":24.0}}},
+            "90000101":{"m_kPoint":{"m_kWarningRange":{"m_fDuration":0.5,"m_eShapeType":1,"m_eTargetType":0,"m_fRadius":24.0}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fixture.state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        root.join("data"),
+    ))));
+}
+
+fn install_whale_ring_skill(fixture: &mut Fixture) {
+    install_whale_rotation_skill(fixture);
+    let root = fixture.cleanup.0.clone();
+    let skill_path = root.join("data/config/SkillConfig.json");
+    let mut skills: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&skill_path).unwrap()).unwrap();
+    skills["6100001"]["_iRelease"] = serde_json::json!(2);
+    skills["6100001"]["_iRangeType"] = serde_json::json!(2);
+    skills["6100001"]["_iTargetMax"] = serde_json::json!(10);
+    skills["6100001"]["_kRange"] = serde_json::json!([2400]);
+    skills["6100001"]["_kDamageParam1"] = serde_json::json!([10000]);
+    std::fs::write(skill_path, serde_json::to_vec(&skills).unwrap()).unwrap();
+    std::fs::write(
+        root.join("data/skills/skill_900001.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "900001":{
+                "m_kAtkPoints":[1.5,2.5,3.5],"m_kState":{"Time":[0.0,0.0,5.0]},
+                "m_kShows":{"9000010":[[90000100,1],[90000101,1],[90000102,1]]},
+                "m_kPoints":{"9000010":[0.5,1.5,2.5]}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("data/skills/Lua_Config_EffectData.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "90000100":{"m_kPoint":{"m_kWarningRange":{"m_fDuration":1.0,"m_eShapeType":1,"m_eTargetType":0,"m_fRadius":8.0}}},
+            "90000101":{"m_kPoint":{"m_kWarningRange":{"m_fDuration":1.0,"m_eShapeType":5,"m_eTargetType":0,"m_fInnerRadius":8.0,"m_fOuterRadius":16.0}}},
+            "90000102":{"m_kPoint":{"m_kWarningRange":{"m_fDuration":1.0,"m_eShapeType":5,"m_eTargetType":0,"m_fInnerRadius":16.0,"m_fOuterRadius":24.0}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fixture.state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        root.join("data"),
+    ))));
+}
+
+fn install_whale_chant_skill(fixture: &mut Fixture) {
+    install_whale_warning_skill(fixture);
+    let root = fixture.cleanup.0.clone();
+    let skill_path = root.join("data/config/SkillConfig.json");
+    let mut skills: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&skill_path).unwrap()).unwrap();
+    skills["6100001"]["_iChantFix"] = serde_json::json!(1_000);
+    std::fs::write(skill_path, serde_json::to_vec(&skills).unwrap()).unwrap();
+    let buff_path = root.join("data/config/BuffConfig.json");
+    let mut buffs: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&buff_path).unwrap()).unwrap();
+    buffs["6100300"] = serde_json::json!({
+        "_iID":6100300,"_iBuffID":6100300,"_iType":2,"_iTime":60000,
+        "_kChangeAttri":[[attr::FIX_CHANT,-500]]
+    });
+    std::fs::write(buff_path, serde_json::to_vec(&buffs).unwrap()).unwrap();
+    fixture.state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        root.join("data"),
+    ))));
+}
+
+fn install_whale_charge_skill(fixture: &mut Fixture) {
+    install_whale_rotation_skill(fixture);
+    let root = fixture.cleanup.0.clone();
+    let skill_path = root.join("data/config/SkillConfig.json");
+    let mut skills: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&skill_path).unwrap()).unwrap();
+    skills["6100001"]["_iRelease"] = serde_json::json!(1);
+    skills["6100001"]["_iRangeType"] = serde_json::json!(1);
+    skills["6100001"]["_iTargetMax"] = serde_json::json!(1);
+    skills["6100001"]["_kDamageParam1"] = serde_json::json!([10000]);
+    std::fs::write(skill_path, serde_json::to_vec(&skills).unwrap()).unwrap();
+    std::fs::write(
+        root.join("data/skills/Lua_Config_EffectData.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "90000100":{"m_kPoint":{"m_bMovement":true,"m_iMovementTime":450,"m_kMoveCurveName":"charge"}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fixture.state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        root.join("data"),
+    ))));
+}
+
+fn install_whale_push_skill(fixture: &mut Fixture, curve: &str) {
+    install_whale_rotation_skill(fixture);
+    let root = fixture.cleanup.0.clone();
+    let skill_path = root.join("data/config/SkillConfig.json");
+    let mut skills: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&skill_path).unwrap()).unwrap();
+    skills["6100001"]["_iRelease"] = serde_json::json!(2);
+    skills["6100001"]["_iRangeType"] = serde_json::json!(2);
+    skills["6100001"]["_iTargetMax"] = serde_json::json!(10);
+    skills["6100001"]["_kRange"] = serde_json::json!([2400]);
+    skills["6100001"]["_kDamageParam1"] = serde_json::json!([10000]);
+    std::fs::write(skill_path, serde_json::to_vec(&skills).unwrap()).unwrap();
+    std::fs::write(
+        root.join("data/skills/Lua_Config_EffectData.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "90000100":{"m_kPoint":{"m_bMovement":true,"m_iMovementTime":600,"m_kMoveCurveName":curve}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let buff_path = root.join("data/config/BuffConfig.json");
+    let mut buffs: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&buff_path).unwrap()).unwrap();
+    buffs["6100301"] = serde_json::json!({
+        "_iID":6100301,"_iBuffID":6100301,"_iType":1,"_iTime":60000,"_kBuffCategory":[19]
+    });
+    std::fs::write(buff_path, serde_json::to_vec(&buffs).unwrap()).unwrap();
+    fixture.state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        root.join("data"),
+    ))));
+}
+
+fn install_whale_knockback_skill(fixture: &mut Fixture) {
+    install_whale_push_skill(fixture, "击退");
+}
+
+fn install_whale_pull_skill(fixture: &mut Fixture) {
+    install_whale_push_skill(fixture, "勾");
+}
+
+fn whale_open_forward_line(
+    nav: &ro3_data::nav::NavGrid,
+    near: [f32; 3],
+    distance: f32,
+) -> [f32; 3] {
+    for radius in 0..=40 {
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                let x = near[0] + dx as f32;
+                let z = near[2] + dz as f32;
+                if let Some(y) = nav.walk_height(x, z, near[1]) {
+                    if nav.can_walk(x, y, z, x, z + distance) {
+                        return [x, y, z];
+                    }
+                }
+            }
+        }
+    }
+    panic!("no open forward nav line near {near:?}");
+}
+
+async fn whale_effect_fixture(install: fn(&mut Fixture)) -> (Fixture, i64, i64, i64, [f32; 3]) {
+    let mut fixture = whale_fixture().await;
+    install(&mut fixture);
+    let run_id = enter_whale(&mut fixture).await;
+    let boss = whale_boss_uid(&fixture, run_id);
+    let leader = fixture.leader_id();
+    let boss_pos = fixture.state.monsters[&boss].pos;
+    let now = crate::now_ms() as i64;
+    {
+        let unit = fixture.state.monsters.get_mut(&boss).unwrap();
+        unit.target = Some(leader);
+        unit.scripted_idle = true;
+        unit.busy_until_ms = 0;
+        unit.next_swing_ms = u64::MAX;
+        unit.boss_skills = None;
+        let rotation = unit.boss_rotation.as_mut().unwrap();
+        assert_eq!(rotation.runtime.book.skills.len(), 1);
+        rotation.runtime.engaged = true;
+        rotation.runtime.ready_ms.fill(now);
+    }
+    {
+        let role = fixture
+            .state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap();
+        role.scene = 3011108;
+        role.instance_id = run_id;
+        role.scene_loading = false;
+        role.dead = false;
+        role.hp = 100_000;
+        set_property(&mut role.properties, attr::HP, 100_000);
+        role.pos = [boss_pos[0], boss_pos[1], boss_pos[2] + 4.0];
+    }
+    fixture.state.scenes.entry(3011108).or_default().insert(1);
+    fixture.state.sync_aoi(1, false);
+    let _ = outputs(&mut fixture.leader_frames);
+    (fixture, run_id, boss, leader, boss_pos)
+}
+
+#[tokio::test]
+async fn whale_boss_server_warnings_follow_eruptions_and_stop_with_the_cast() {
+    let (mut fixture, _run_id, boss, leader, boss_pos) =
+        whale_effect_fixture(install_whale_warning_skill).await;
+    let now = crate::now_ms();
+    fixture.state.tick_monsters().await;
+    let pending = fixture.state.monsters[&boss].pending_boss_warnings.clone();
+    assert_eq!(pending.len(), 2);
+    assert!((pending[0].at_ms as i64 - now as i64 - 1_000).abs() <= 1);
+    assert!((pending[1].at_ms as i64 - now as i64 - 3_000).abs() <= 1);
+    assert_eq!(pending[0].effect, 90000100);
+    assert_eq!(pending[1].effect, 90000101);
+    assert_eq!(pending[0].target, leader);
+    assert_eq!(pending[0].pos, boss_pos);
+    assert_eq!(pending[0].angle, 0.0);
+    assert_eq!(pending[1].angle, 240.0);
+
+    for hit in &mut fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .pending_boss_hits
+    {
+        hit.at_ms = u64::MAX;
+    }
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .pending_boss_warnings[0]
+        .at_ms = 0;
+    fixture.state.tick_monsters().await;
+    let warning: ro3_proto::romsg::SkillEffectDisplayNotify = response(
+        &outputs(&mut fixture.leader_frames),
+        msg_id::SKILL_EFFECT_DISPLAY_NOTIFY,
+    );
+    assert_eq!(warning.source_id, boss);
+    assert_eq!(warning.master_id, boss);
+    assert_eq!(warning.target_id, leader);
+    assert_eq!(warning.effect_id, 90000100);
+    assert_eq!(warning.effect_type, 6);
+    assert_eq!(warning.skill_id, 6100001);
+    assert_eq!(warning.target_pos.unwrap().z, boss_pos[2]);
+    assert_eq!(warning.angle, 0.0);
+
+    let unit = fixture.state.monsters.get_mut(&boss).unwrap();
+    unit.pending_boss_warnings[0].at_ms = 0;
+    unit.control.forbidden |= forbidden_mask(4);
+    fixture.state.tick_monsters().await;
+    assert!(fixture.state.monsters[&boss]
+        .pending_boss_warnings
+        .is_empty());
+    assert!(outputs(&mut fixture.leader_frames)
+        .iter()
+        .all(|(id, _)| *id != msg_id::SKILL_EFFECT_DISPLAY_NOTIFY));
+
+    let unit = fixture.state.monsters.get_mut(&boss).unwrap();
+    unit.control.forbidden &= !forbidden_mask(4);
+    unit.pending_boss_warnings.push(pending[1]);
+    unit.target = None;
+    fixture.state.tick_monsters().await;
+    assert!(fixture.state.monsters[&boss]
+        .pending_boss_warnings
+        .is_empty());
+    assert!(outputs(&mut fixture.leader_frames)
+        .iter()
+        .all(|(id, _)| *id != msg_id::SKILL_EFFECT_DISPLAY_NOTIFY));
+
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .pending_boss_warnings
+        .push(pending[0]);
+    fixture.state.kill_monster(boss, crate::now_ms());
+    assert!(fixture
+        .state
+        .monsters
+        .get(&boss)
+        .is_none_or(|unit| unit.pending_boss_warnings.is_empty()));
+}
+
+#[tokio::test]
+async fn whale_boss_silence_prevents_invisible_casts_and_cooldown_consumption() {
+    let (mut fixture, _run_id, boss, _leader, _center) =
+        whale_effect_fixture(install_whale_warning_skill).await;
+    let ready = fixture.state.monsters[&boss]
+        .boss_rotation
+        .as_ref()
+        .unwrap()
+        .runtime
+        .ready_ms
+        .clone();
+    let serial = fixture.state.monsters[&boss]
+        .boss_rotation
+        .as_ref()
+        .unwrap()
+        .runtime
+        .cast_serial;
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .control
+        .forbidden |= forbidden_mask(4);
+    fixture.state.tick_monsters().await;
+    let unit = &fixture.state.monsters[&boss];
+    assert_eq!(unit.busy_until_ms, 0);
+    assert!(unit.pending_boss_hits.is_empty());
+    assert!(unit.pending_boss_warnings.is_empty());
+    assert_eq!(unit.boss_rotation.as_ref().unwrap().runtime.ready_ms, ready);
+    assert_eq!(
+        unit.boss_rotation.as_ref().unwrap().runtime.cast_serial,
+        serial
+    );
+    assert!(outputs(&mut fixture.leader_frames)
+        .iter()
+        .all(|(id, _)| *id != msg_id::USE_IN_SKILL));
+
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .control
+        .forbidden &= !forbidden_mask(4);
+    fixture.state.tick_monsters().await;
+    assert_eq!(fixture.state.monsters[&boss].pending_boss_hits.len(), 2);
+    assert_eq!(fixture.state.monsters[&boss].pending_boss_warnings.len(), 2);
+    let show: ro3_proto::romsg::UseInSkillInfo =
+        response(&outputs(&mut fixture.leader_frames), msg_id::USE_IN_SKILL);
+    assert_eq!(show.skill_id, 6100001);
+}
+
+#[tokio::test]
+async fn whale_boss_effective_chant_shifts_warnings_hits_and_busy_time() {
+    let (mut fixture, _run_id, boss, _leader, _center) =
+        whale_effect_fixture(install_whale_chant_skill).await;
+    let now = crate::now_ms();
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .buffs
+        .push(ActiveBuff {
+            guid: 1,
+            config_id: 6100300,
+            expire_ms: now + 60_000,
+            duration_ms: 60_000,
+            pile: 1,
+            source_id: boss,
+            shield: 0,
+            state: 0,
+            periodic_source: None,
+            cooked_food_attribute: None,
+            next_periodic_ms: 0,
+        });
+    let skill = fixture.state.monsters[&boss]
+        .boss_rotation
+        .as_ref()
+        .unwrap()
+        .runtime
+        .book
+        .skills[0]
+        .clone();
+    assert_eq!(skill.chant_ms, 1_000);
+    fixture.state.tick_monsters().await;
+    let show: ro3_proto::romsg::UseInSkillInfo =
+        response(&outputs(&mut fixture.leader_frames), msg_id::USE_IN_SKILL);
+    assert_eq!(show.chant_ms, 500);
+    let unit = &fixture.state.monsters[&boss];
+    assert!((unit.busy_until_ms as i64 - now as i64 - 5_500).abs() <= 1);
+    assert!(
+        (unit.boss_rotation.as_ref().unwrap().runtime.busy_until_ms - now as i64 - 5_500).abs()
+            <= 1
+    );
+    assert!(
+        (unit.pending_boss_warnings[0].at_ms as i64 - now as i64 - 1_500).abs() <= 1,
+        "warning at {}, now {now}, base {:?}",
+        unit.pending_boss_warnings[0].at_ms,
+        skill.ground_warnings
+    );
+    assert!((unit.pending_boss_hits[0].at_ms as i64 - now as i64 - 2_000).abs() <= 1);
+}
+
+#[tokio::test]
+async fn whale_boss_charge_moves_before_the_show_and_captures_the_new_origin() {
+    let (mut fixture, _run_id, boss, leader, _start) =
+        whale_effect_fixture(install_whale_charge_skill).await;
+    let nav = fixture.state.world_data.map(3011108).nav.clone().unwrap();
+    let near = nav.nearest_walkable(110.0, 100.0, 0.0, 100).unwrap();
+    let walk_from = whale_open_forward_line(&nav, near, 2.5);
+    let segment_from = [walk_from[0] - 5.0, walk_from[1], walk_from[2]];
+    fixture.state.monsters.get_mut(&boss).unwrap().pos = segment_from;
+    let now = crate::now_ms();
+    fixture.state.monsters.get_mut(&boss).unwrap().moving = Some(WalkSegment {
+        from: segment_from,
+        to: [walk_from[0] + 5.0, walk_from[1], walk_from[2]],
+        start_ms: now - 5_000,
+        end_ms: now + 5_000,
+        speed: 1.0,
+    });
+    let start = walk_from;
+    assert_eq!(fixture.state.monsters[&boss].target, Some(leader));
+    fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .pos = [start[0], start[1], start[2] + 4.0];
+    fixture.state.tick_monsters().await;
+    let frames = outputs(&mut fixture.leader_frames);
+    let moved: ro3_proto::romsg::SkillStartMoveNotify = response(&frames, msg_id::SKILL_START_MOVE);
+    assert_eq!(fixture.state.monsters[&boss].pending_boss_hits.len(), 2);
+    let end = fixture.state.monsters[&boss].pos;
+    assert!(
+        (start[2] + 2.5 - end[2]).abs() <= 0.001,
+        "start {start:?}, packet {:?}, end {end:?}, target {:?}",
+        moved.start_pos,
+        fixture.state.sessions[&1].role.as_ref().unwrap().pos
+    );
+    assert_eq!(end[0], start[0]);
+    assert_eq!(fixture.state.monsters[&boss].face, 0.0);
+    assert!((fixture.state.monsters[&boss].busy_until_ms as i64 - now as i64 - 5_450).abs() <= 1);
+    assert_eq!(
+        fixture.state.monsters[&boss].pending_boss_hits[0].center,
+        end
+    );
+    assert_eq!(moved.entity_id, boss as u64);
+    assert_eq!(moved.start_pos.unwrap().z, start[2]);
+    assert!((moved.end_pos.unwrap().z - end[2]).abs() <= 0.001);
+    assert_eq!(moved.effect_id, 90000100);
+    assert_eq!(moved.skill_config_id, 6100001);
+    assert_eq!(moved.move_type, 1);
+    assert_eq!(moved.move_time_ms, 450);
+    let show: ro3_proto::romsg::UseInSkillInfo = response(&frames, msg_id::USE_IN_SKILL);
+    assert_eq!(show.target_id, leader);
+    assert_eq!(show.target_pos.unwrap().z, start[2] + 4.0);
+    let move_index = frames
+        .iter()
+        .position(|(id, _)| *id == msg_id::SKILL_START_MOVE)
+        .unwrap();
+    let show_index = frames
+        .iter()
+        .position(|(id, _)| *id == msg_id::USE_IN_SKILL)
+        .unwrap();
+    let stop_index = frames
+        .iter()
+        .position(|(id, _)| *id == msg_id::MOVEMENT_CHANGE)
+        .unwrap();
+    let stop: ro3_proto::romsg::MovementChangeNtf =
+        ro3_proto::romsg::MovementChangeNtf::decode(frames[stop_index].1.as_slice()).unwrap();
+    assert_eq!(stop.movement_info.unwrap().pos.unwrap().z, start[2]);
+    assert!(stop_index < move_index && move_index < show_index);
+}
+
+#[tokio::test]
+async fn whale_boss_knockback_moves_victims_and_respects_displacement_immunity() {
+    let (mut fixture, run_id, boss, leader, _center) =
+        whale_effect_fixture(install_whale_knockback_skill).await;
+    let nav = fixture.state.world_data.map(3011108).nav.clone().unwrap();
+    let near = nav.nearest_walkable(110.0, 100.0, 0.0, 100).unwrap();
+    let center = whale_open_forward_line(&nav, near, 11.0);
+    fixture.state.monsters.get_mut(&boss).unwrap().pos = center;
+    let member = fixture.state.sessions[&2].role.as_ref().unwrap().row.id;
+    for (session_id, distance) in [(1, 4.0), (2, 8.0)] {
+        let role = fixture
+            .state
+            .sessions
+            .get_mut(&session_id)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap();
+        role.scene = 3011108;
+        role.instance_id = run_id;
+        role.scene_loading = false;
+        role.dead = false;
+        role.hp = 100_000;
+        set_property(&mut role.properties, attr::HP, 100_000);
+        role.pos = [center[0], center[1], center[2] + distance];
+        fixture
+            .state
+            .scenes
+            .entry(3011108)
+            .or_default()
+            .insert(session_id);
+        fixture.state.sync_aoi(session_id, false);
+    }
+    fixture
+        .state
+        .sessions
+        .get_mut(&2)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .buffs
+        .push(ActiveBuff {
+            guid: 2,
+            config_id: 6100301,
+            expire_ms: crate::now_ms() + 60_000,
+            duration_ms: 60_000,
+            pile: 1,
+            source_id: member,
+            shield: 0,
+            state: 0,
+            periodic_source: None,
+            cooked_food_attribute: None,
+            next_periodic_ms: 0,
+        });
+    fixture.state.tick_monsters().await;
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .pending_boss_hits[0]
+        .at_ms = 0;
+    fixture.state.tick_monsters().await;
+    assert!(
+        (fixture.state.sessions[&1].role.as_ref().unwrap().pos[2] - center[2] - 7.0).abs() <= 0.001
+    );
+    assert!(
+        (fixture.state.sessions[&2].role.as_ref().unwrap().pos[2] - center[2] - 8.0).abs() <= 0.001
+    );
+    assert!(fixture.state.sessions[&1].role.as_ref().unwrap().hp < 100_000);
+    assert!(fixture.state.sessions[&2].role.as_ref().unwrap().hp < 100_000);
+    let leader_frames = outputs(&mut fixture.leader_frames);
+    let leader_move: ro3_proto::romsg::SkillStartMoveNotify =
+        response(&leader_frames, msg_id::SKILL_START_MOVE);
+    assert_eq!(leader_move.entity_id, leader as u64);
+    assert_eq!(leader_move.move_type, 2);
+    assert_eq!(leader_move.effect_id, 90000100);
+    assert_eq!(leader_move.move_time_ms, 600);
+    assert!((leader_move.start_pos.unwrap().z - center[2] - 4.0).abs() <= 0.001);
+    assert!((leader_move.end_pos.unwrap().z - center[2] - 7.0).abs() <= 0.001);
+    let late_walk = ro3_proto::romsg::WalkReq {
+        pos: Some(ro3_proto::romsg::Vec3 {
+            x: center[0],
+            y: center[1],
+            z: center[2] + 4.0,
+        }),
+        dir: 0.0,
+        b_stop: true,
+        face: 0.0,
+        speed_rate: 0.0,
+    };
+    fixture.state.walk(1, &late_walk.encode_to_vec());
+    assert!(
+        (fixture.state.sessions[&1].role.as_ref().unwrap().pos[2] - center[2] - 7.0).abs() <= 0.001
+    );
+    let member_frames = outputs(&mut fixture.member_frames);
+    assert!(member_frames.iter().any(|(id, body)| {
+        if *id != msg_id::SKILL_START_MOVE {
+            return false;
+        }
+        ro3_proto::romsg::SkillStartMoveNotify::decode(body.as_slice())
+            .is_ok_and(|moved| moved.entity_id == leader as u64)
+    }));
+    assert!(!member_frames.iter().any(|(id, body)| {
+        if *id != msg_id::SKILL_START_MOVE {
+            return false;
+        }
+        ro3_proto::romsg::SkillStartMoveNotify::decode(body.as_slice())
+            .is_ok_and(|moved| moved.entity_id == member as u64)
+    }));
+}
+
+#[tokio::test]
+async fn whale_boss_pull_stops_one_metre_in_front_of_the_boss() {
+    let (mut fixture, _run_id, boss, _leader, _center) =
+        whale_effect_fixture(install_whale_pull_skill).await;
+    let nav = fixture.state.world_data.map(3011108).nav.clone().unwrap();
+    let near = nav.nearest_walkable(110.0, 100.0, 0.0, 100).unwrap();
+    let center = whale_open_forward_line(&nav, near, 4.0);
+    fixture.state.monsters.get_mut(&boss).unwrap().pos = center;
+    fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .pos = [center[0], center[1], center[2] + 4.0];
+    fixture.state.tick_monsters().await;
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .pending_boss_hits[0]
+        .at_ms = 0;
+    fixture.state.tick_monsters().await;
+    assert!(
+        (fixture.state.sessions[&1].role.as_ref().unwrap().pos[2] - center[2] - 1.0).abs() <= 0.001
+    );
+    let moved: ro3_proto::romsg::SkillStartMoveNotify = response(
+        &outputs(&mut fixture.leader_frames),
+        msg_id::SKILL_START_MOVE,
+    );
+    assert_eq!(moved.move_type, 2);
+    assert!((moved.start_pos.unwrap().z - center[2] - 4.0).abs() <= 0.001);
+    assert!((moved.end_pos.unwrap().z - center[2] - 1.0).abs() <= 0.001);
+}
+
+#[tokio::test]
+async fn whale_boss_ringed_waves_hit_only_their_marked_annulus() {
+    let (mut fixture, run_id, boss, _leader, center) =
+        whale_effect_fixture(install_whale_ring_skill).await;
+    let member = fixture.state.sessions[&2].role.as_ref().unwrap().row.id;
+    let observer_id = member + 1_000_000;
+    let (observer_tx, _observer_frames) = mpsc::channel(128);
+    let mut observer = fixture.state.sessions[&2].clone();
+    observer.id = 3;
+    observer.account = "challenge-ring-observer".into();
+    observer.channel = ChannelHandle::test_channel(observer_tx);
+    observer.role.as_mut().unwrap().row.id = observer_id;
+    fixture.state.sessions.insert(3, observer);
+    fixture.state.role_owner.insert(observer_id, 3);
+    for (session_id, distance) in [(1, 4.0), (2, 12.0), (3, 20.0)] {
+        let role = fixture
+            .state
+            .sessions
+            .get_mut(&session_id)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap();
+        role.scene = 3011108;
+        role.instance_id = run_id;
+        role.scene_loading = false;
+        role.dead = false;
+        role.hp = 100_000;
+        set_property(&mut role.properties, attr::HP, 100_000);
+        role.pos = [center[0], center[1], center[2] + distance];
+        fixture
+            .state
+            .scenes
+            .entry(3011108)
+            .or_default()
+            .insert(session_id);
+        fixture.state.sync_aoi(session_id, false);
+    }
+
+    fixture.state.tick_monsters().await;
+    let unit = fixture.state.monsters[&boss].clone();
+    assert!(unit.pending_boss_warnings.is_empty());
+    assert_eq!(unit.pending_boss_hits.len(), 3);
+    assert_eq!(
+        unit.pending_boss_hits
+            .iter()
+            .map(|hit| hit.ring.unwrap())
+            .collect::<Vec<_>>(),
+        vec![
+            ro3_data::boss_skill_effects::BossHitRing {
+                inner: 0.0,
+                outer: 8.0
+            },
+            ro3_data::boss_skill_effects::BossHitRing {
+                inner: 8.0,
+                outer: 16.0
+            },
+            ro3_data::boss_skill_effects::BossHitRing {
+                inner: 16.0,
+                outer: 24.0
+            },
+        ]
+    );
+    for (index, damaged) in [(0, 1), (1, 2), (2, 3)] {
+        for session_id in [1, 2, 3] {
+            let role = fixture
+                .state
+                .sessions
+                .get_mut(&session_id)
+                .unwrap()
+                .role
+                .as_mut()
+                .unwrap();
+            role.hp = 100_000;
+            role.dead = false;
+            set_property(&mut role.properties, attr::HP, 100_000);
+        }
+        fixture
+            .state
+            .monsters
+            .get_mut(&boss)
+            .unwrap()
+            .pending_boss_hits[0]
+            .at_ms = 0;
+        fixture.state.tick_monsters().await;
+        for session_id in [1, 2, 3] {
+            let hp = fixture.state.sessions[&session_id]
+                .role
+                .as_ref()
+                .unwrap()
+                .hp;
+            if session_id == damaged {
+                assert!(hp < 100_000, "wave {index} missed session {session_id}");
+            } else {
+                assert_eq!(hp, 100_000, "wave {index} hit session {session_id}");
+            }
+        }
+    }
+    assert!(fixture.state.monsters[&boss].pending_boss_hits.is_empty());
+}
+
+fn install_melody_harp_data(fixture: &mut Fixture) {
+    let root = fixture.cleanup.0.clone();
+    let skill_path = root.join("data/config/SkillConfig.json");
+    let mut skills: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&skill_path).unwrap()).unwrap();
+    for (id, mode) in [(4122201, 0), (4122202, 1)] {
+        skills[id.to_string()] = serde_json::json!({
+            "_iID":id,"_iBasicType":1,"_iIsNormalAtk":0,"_iSkillID":41222,
+            "_iMode":mode,"_iDmgType":1,"_iRangeType":2,"_iRelease":2,
+            "_iDistanceMax":1000,"_kDamageParam1":[200000]
+        });
+    }
+    skills["6001001"] = serde_json::json!({
+        "_iID":6001001,"_iCD":35000,"_iActionTime":1000,"_iScriptShow":60081,
+        "_iDmgType":1,"_iRangeType":2,"_iRelease":2,"_iTargetMax":10,
+        "_kDamageParam1":[140800],"_kScriptLogic":"S01_gve01_skill01"
+    });
+    skills["6008001"] = serde_json::json!({
+        "_iID":6008001,"_iCD":1000,"_iActionTime":30266,"_iScriptShow":60080,
+        "_iDmgType":1,"_iRangeType":2,"_iRelease":1,"_iTargetMax":10,
+        "_kRange":[0],"_kDamageParam1":[140800],
+        "_kScriptLogic":"S01_gve01_skill08_1_2"
+    });
+    std::fs::write(skill_path, serde_json::to_vec(&skills).unwrap()).unwrap();
+    std::fs::create_dir_all(root.join("data/skills")).unwrap();
+    std::fs::write(
+        root.join("data/skills/skill_60080.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "60080":{"m_kAtkPoints":[0.25,0.75],"m_kState":{"Time":[0.0,0.0,30.0]}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    for (name, value) in [
+        (
+            "BuffConfig.json",
+            serde_json::json!({
+                "6000001":{"_iID":6000001,"_iBuffID":60000,"_iTime":600000,"_iSceneClear":1},
+                "6000501":{"_iID":6000501,"_iBuffID":60005,"_iTime":1000,"_iSceneClear":1}
+            }),
+        ),
+        (
+            "TransformConfig.json",
+            serde_json::json!({"12":{"_iID":12,"_kTransformBaseSkill":[[1,4122201]]}}),
+        ),
+    ] {
+        std::fs::write(
+            root.join("data/config").join(name),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+    }
+    fixture.state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        root.join("data"),
+    ))));
+}
+
+async fn melody_fixture() -> (Fixture, i64, i64) {
+    let mut fixture = fixture().await;
+    install_melody_harp_data(&mut fixture);
+    let run_id = enter_shared_preparation(&mut fixture, &[1, 2]).await;
+    let start = ClientDungeonEvent {
+        str_cmd: "DungeonStart".into(),
+        ..Default::default()
+    };
+    fixture
+        .state
+        .guild_challenge_client_event(1, &start.encode_to_vec())
+        .await
+        .unwrap();
+    outputs(&mut fixture.leader_frames);
+    outputs(&mut fixture.member_frames);
+    let boss = fixture
+        .state
+        .monsters
+        .values()
+        .find(|unit| unit.instance_id == run_id && unit.template.npc_id == 6000041)
+        .unwrap()
+        .uid;
+    let leader = fixture.leader_id();
+    fixture.state.monsters.get_mut(&boss).unwrap().target = Some(leader);
+    let viewers = fixture.state.scenes.entry(3011130).or_default();
+    viewers.insert(1);
+    viewers.insert(2);
+    fixture.state.sync_aoi(1, false);
+    fixture.state.sync_aoi(2, false);
+    outputs(&mut fixture.leader_frames);
+    outputs(&mut fixture.member_frames);
+    (fixture, run_id, boss)
+}
+
+#[tokio::test]
+async fn melody_health_holds_clamp_damage_announce_and_restart() {
+    let (mut fixture, run_id, boss) = melody_fixture().await;
+    let max_hp = fixture.state.monsters[&boss].template.max_hp;
+    assert!(fixture.state.aoi[&1]
+        .iter()
+        .any(|entity| *entity == aoi::Entity::Monster(boss)));
+    assert!(!fixture.state.sessions[&1].self_pending);
+    assert_eq!(
+        fixture.state.melody_runs[&run_id].guard_hp,
+        super::guild_challenge_melody::hp_at(max_hp, 9_000)
+    );
+    let first_damage = fixture.state.guild_challenge_damage(run_id, boss, max_hp);
+    assert_eq!(first_damage, max_hp / 10);
+    fixture.state.monsters.get_mut(&boss).unwrap().hp -= first_damage;
+    fixture.state.tick_guild_challenge_melody(run_id);
+    assert!(fixture.state.melody_runs[&run_id].holding(crate::now_ms()));
+    assert_eq!(fixture.state.guild_challenge_damage(run_id, boss, 10), 0);
+    assert!(fixture.state.guild_challenge_blocks_death(run_id, boss));
+    let frames = outputs(&mut fixture.leader_frames);
+    assert!(fixture.state.melody_runs[&run_id].shown_lock);
+    assert_eq!(fixture.state.monsters[&boss].custom_data.len(), 2);
+    let chat: ro3_proto::romsg::SystemBoardCastMsgNtf =
+        response(&frames, scripted::SYSTEM_BOARD_CAST_MSG);
+    assert_eq!(
+        chat.chat_id,
+        super::guild_challenge_melody::CHAT_LOPE_RIPPLES
+    );
+    let lock = frames
+        .iter()
+        .filter(|(id, _)| *id == scripted::CUSTOM_DATA_CHANGE)
+        .filter_map(|(_, body)| ro3_proto::romsg::CustomDataChange::decode(body.as_slice()).ok())
+        .find_map(|change| {
+            change
+                .custom_datas
+                .into_iter()
+                .find(|data| data.id == super::guild_challenge_melody::LOCK_HP_DATA)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "missing lock packet; ids {:?}",
+                frames.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(lock.custom_param.as_ref().unwrap().long_param, 1);
+    assert_eq!(fixture.state.monsters[&boss].custom_data.len(), 2);
+    let entity = crate::monster_entity(&fixture.state.monsters[&boss], crate::now_ms());
+    assert_eq!(entity.custom_datas.len(), 2);
+    assert!(fixture.state.monsters[&boss]
+        .custom_data
+        .iter()
+        .any(|data| data.id == super::guild_challenge_melody::BOSS_WILD_DATA));
+    fixture
+        .state
+        .melody_runs
+        .get_mut(&run_id)
+        .unwrap()
+        .berserk_at_ms = crate::now_ms().saturating_sub(1);
+    fixture.state.tick_guild_challenge_melody(run_id);
+    let wild = outputs(&mut fixture.leader_frames)
+        .iter()
+        .filter(|(id, _)| *id == scripted::CUSTOM_DATA_CHANGE)
+        .filter_map(|(_, body)| ro3_proto::romsg::CustomDataChange::decode(body.as_slice()).ok())
+        .find_map(|change| {
+            change
+                .custom_datas
+                .into_iter()
+                .find(|data| data.id == super::guild_challenge_melody::BOSS_WILD_DATA)
+        })
+        .unwrap();
+    assert_eq!(wild.custom_param.unwrap().list_long_param[0], 2);
+
+    fixture
+        .state
+        .melody_runs
+        .get_mut(&run_id)
+        .unwrap()
+        .hold_until_ms = crate::now_ms().saturating_sub(1);
+    fixture.state.tick_guild_challenge_melody(run_id);
+    assert_eq!(
+        fixture.state.melody_runs[&run_id].guard_hp,
+        super::guild_challenge_melody::hp_at(max_hp, 4_830)
+    );
+    let hp_before = fixture.state.monsters[&boss].hp;
+    let damage = fixture.state.guild_challenge_damage(run_id, boss, max_hp);
+    assert_eq!(
+        damage,
+        hp_before - super::guild_challenge_melody::hp_at(max_hp, 4_830)
+    );
+    fixture.state.monsters.get_mut(&boss).unwrap().hp -= damage;
+    fixture.state.tick_guild_challenge_melody(run_id);
+    let melody = &fixture.state.melody_runs[&run_id];
+    assert_eq!(melody.next, 3);
+    assert_eq!(
+        melody.guard_hp,
+        super::guild_challenge_melody::hp_at(max_hp, 4_830)
+    );
+    assert_eq!(fixture.state.monsters[&boss].hp, melody.guard_hp);
+    let chat: ro3_proto::romsg::SystemBoardCastMsgNtf = response(
+        &outputs(&mut fixture.leader_frames),
+        scripted::SYSTEM_BOARD_CAST_MSG,
+    );
+    assert_eq!(chat.chat_id, super::guild_challenge_melody::CHAT_SPIRITS);
+
+    fixture
+        .state
+        .melody_runs
+        .get_mut(&run_id)
+        .unwrap()
+        .hold_until_ms = crate::now_ms().saturating_sub(1);
+    fixture.state.tick_guild_challenge_melody(run_id);
+    let damage = fixture.state.guild_challenge_damage(run_id, boss, max_hp);
+    fixture.state.monsters.get_mut(&boss).unwrap().hp -= damage;
+    fixture.state.tick_guild_challenge_melody(run_id);
+    assert_eq!(fixture.state.melody_runs[&run_id].next, 5);
+    assert_eq!(
+        fixture.state.monsters[&boss].hp,
+        super::guild_challenge_melody::hp_at(max_hp, 3_000)
+    );
+
+    fixture.state.monsters.get_mut(&boss).unwrap().target = None;
+    fixture.state.monsters.get_mut(&boss).unwrap().hp = max_hp - 123;
+    fixture.state.tick_guild_challenge_melody(run_id);
+    assert_eq!(fixture.state.monsters[&boss].hp, max_hp);
+    assert_eq!(fixture.state.melody_runs[&run_id].next, 0);
+    assert_eq!(
+        fixture.state.melody_runs[&run_id].guard_hp,
+        super::guild_challenge_melody::hp_at(max_hp, 9_000)
+    );
+    assert!(fixture.state.monsters[&boss].custom_data.is_empty());
+
+    fixture.state.kill_monster(boss, crate::now_ms());
+    fixture.state.tick_guild_challenge_melody(run_id);
+    assert!(!fixture.state.melody_runs.contains_key(&run_id));
+}
+
+#[tokio::test]
+async fn melody_harp_opens_lope_and_airborne_victims_evade() {
+    let (mut fixture, run_id, boss) = melody_fixture().await;
+    let max_hp = fixture.state.monsters[&boss].template.max_hp;
+    let center = fixture.state.monsters[&boss].pos;
+    for (session_id, offset) in [(1, 2.0), (2, 4.0)] {
+        let role = fixture
+            .state
+            .sessions
+            .get_mut(&session_id)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap();
+        role.pos = [center[0], center[1], center[2] + offset];
+        role.hp = 100_000;
+        set_property(&mut role.properties, attr::HP, 100_000);
+    }
+    fixture
+        .state
+        .sessions
+        .get_mut(&2)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .scene_loading = true;
+    let leader = fixture.leader_id();
+    let damage = fixture.state.guild_challenge_damage(run_id, boss, max_hp);
+    fixture.state.monsters.get_mut(&boss).unwrap().hp -= damage;
+    let now = crate::now_ms();
+    fixture.state.tick_guild_challenge_melody(run_id);
+    let opened_at = crate::now_ms();
+    let melody = &fixture.state.melody_runs[&run_id];
+    assert!(melody.lope_until_ms > opened_at);
+    assert!(melody.lope_until_ms <= opened_at + 35_000);
+    assert!(melody.harp_started);
+    assert_eq!(melody.harp_skill_id, 6008001);
+    assert!(fixture.state.melody_lope_form.contains(&1));
+    assert!(!fixture.state.melody_lope_form.contains(&2));
+    assert!(fixture.state.sessions[&1]
+        .role
+        .as_ref()
+        .unwrap()
+        .buffs
+        .iter()
+        .any(|buff| buff.config_id == 6000001));
+    assert!(!fixture.state.sessions[&1]
+        .role
+        .as_ref()
+        .unwrap()
+        .buffs
+        .iter()
+        .any(|buff| buff.config_id == 6000501));
+    assert_eq!(
+        fixture.state.guild_challenge_cast_skill(1, 600101),
+        Some(4122201)
+    );
+
+    let frames = outputs(&mut fixture.leader_frames);
+    assert!(
+        frames.iter().any(|(id, _)| *id == msg_id::USE_IN_SKILL),
+        "missing Harp show; ids {:?}",
+        frames.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+    );
+    let show: ro3_proto::romsg::UseInSkillInfo = response(&frames, msg_id::USE_IN_SKILL);
+    assert_eq!(show.skill_id, 6008001);
+    assert_eq!(show.src_id, boss);
+    assert_eq!(show.target_id, leader);
+    assert!(frames.iter().any(|(id, body)| {
+        *id == msg_id::AOI_ATTR_CHANGE
+            && ro3_proto::romsg::AoiAttrChange::decode(body.as_slice()).is_ok_and(|change| {
+                change.property.iter().any(|property| {
+                    property.idx == super::guild_challenge_whale::TRANSFORM_MARK as i64
+                        && property.data == super::guild_challenge_whale::LOPE_TRANSFORM
+                })
+            })
+    }));
+    assert_eq!(fixture.state.monsters[&boss].pending_boss_hits.len(), 2);
+    for hit in &fixture.state.monsters[&boss].pending_boss_hits {
+        assert_eq!(hit.skill, 6008001);
+        assert_eq!(hit.area, ro3_data::boss_skills::BossSkillArea::AroundTarget);
+        assert!(hit.at_ms > now);
+    }
+
+    fixture
+        .state
+        .sessions
+        .get_mut(&2)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .scene_loading = false;
+    fixture.state.on_guild_challenge_scene_loaded(2);
+    assert!(fixture.state.melody_lope_form.contains(&2));
+    assert_eq!(
+        fixture.state.guild_challenge_cast_skill(2, 600101),
+        Some(4122201)
+    );
+    let member_lope = fixture.state.sessions[&2]
+        .role
+        .as_ref()
+        .unwrap()
+        .buffs
+        .iter()
+        .find(|buff| buff.config_id == 6000001)
+        .unwrap()
+        .guid;
+    fixture
+        .state
+        .sessions
+        .get_mut(&2)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .buffs
+        .retain(|buff| buff.guid != member_lope);
+    fixture.state.publish_buff_removed(2, &[member_lope]);
+    fixture.state.tick_guild_challenge_melody(run_id);
+    assert!(!fixture.state.melody_lope_form.contains(&2));
+    assert_eq!(fixture.state.guild_challenge_cast_skill(2, 600101), None);
+
+    let boss_hp = fixture.state.monsters[&boss].hp;
+    fixture.state.pending_swings.push(crate::PendingSwing {
+        role: leader,
+        target: boss,
+        skill: 4122201,
+        session_id: 1,
+        at_ms: 0,
+        heal: false,
+        buff: false,
+        area: false,
+        center,
+        face: 0.0,
+        started_ms: 0,
+        chant_ms: 0,
+    });
+    let swing = fixture.state.pending_swings.pop().unwrap();
+    let jump_at = crate::now_ms();
+    fixture.state.resolve_player_swing(swing, jump_at).await;
+    assert_eq!(fixture.state.monsters[&boss].hp, boss_hp);
+    assert_eq!(fixture.state.melody_lope_air[&1], jump_at + 900);
+    assert!(fixture.state.sessions[&1]
+        .role
+        .as_ref()
+        .unwrap()
+        .buffs
+        .iter()
+        .any(|buff| buff.config_id == 6000501));
+    assert_eq!(
+        fixture.state.guild_challenge_cast_skill(1, 600101),
+        Some(4122202)
+    );
+
+    let template = fixture.state.monsters[&boss].template.clone();
+    let member_hp = fixture.state.sessions[&2].role.as_ref().unwrap().hp;
+    let hit = fixture.state.monsters[&boss].pending_boss_hits[0];
+    fixture.state.resolve_boss_area_hit(boss, &template, hit);
+    assert_eq!(
+        fixture.state.sessions[&1].role.as_ref().unwrap().hp,
+        100_000
+    );
+    assert!(fixture.state.sessions[&2].role.as_ref().unwrap().hp < member_hp);
+
+    fixture.state.melody_lope_air.insert(1, 0);
+    let hit = fixture.state.monsters[&boss].pending_boss_hits[1];
+    fixture.state.resolve_boss_area_hit(boss, &template, hit);
+    assert!(fixture.state.sessions[&1].role.as_ref().unwrap().hp < 100_000);
+    assert!(!fixture
+        .state
+        .guild_challenge_melody_evades(boss, 1, 6008000, crate::now_ms()));
+
+    fixture
+        .state
+        .melody_lope_air
+        .insert(1, crate::now_ms() + 900);
+    assert!(fixture
+        .state
+        .guild_challenge_melody_evades(boss, 1, 6008001, crate::now_ms()));
+    let harp_serial = fixture.state.melody_runs[&run_id].harp_cast_serial;
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .boss_rotation
+        .as_mut()
+        .unwrap()
+        .runtime
+        .cast_serial += 1;
+    assert!(!fixture
+        .state
+        .guild_challenge_melody_evades(boss, 1, 6008001, crate::now_ms()));
+    fixture
+        .state
+        .monsters
+        .get_mut(&boss)
+        .unwrap()
+        .boss_rotation
+        .as_mut()
+        .unwrap()
+        .runtime
+        .cast_serial = harp_serial;
+
+    let lope = fixture.state.melody_runs[&run_id].lope_until_ms;
+    let harp = fixture.state.melody_runs[&run_id].harp_until_ms;
+    fixture.state.monsters.get_mut(&boss).unwrap().target = None;
+    fixture.state.monsters.get_mut(&boss).unwrap().hp -= 1;
+    fixture.state.tick_guild_challenge_melody(run_id);
+    let melody = &fixture.state.melody_runs[&run_id];
+    assert_eq!(melody.next, 0);
+    assert!(!melody.harp_started);
+    assert_eq!(melody.lope_until_ms, lope);
+    assert_eq!(melody.harp_until_ms, harp);
+    assert_eq!(fixture.state.monsters[&boss].hp, max_hp);
+    assert!(fixture.state.melody_lope_form.contains(&1));
+
+    fixture.state.cleanup_guild_challenge_melody(run_id);
+    assert!(!fixture.state.melody_runs.contains_key(&run_id));
+    assert!(fixture.state.melody_lope_form.is_empty());
+    assert!(fixture.state.melody_lope_air.is_empty());
+    for session_id in [1, 2] {
+        assert!(!fixture.state.sessions[&session_id]
+            .role
+            .as_ref()
+            .unwrap()
+            .buffs
+            .iter()
+            .any(|buff| matches!(buff.config_id, 6000001 | 6000501)));
+    }
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn melody_late_harp_extends_the_hold_and_lope_window() {
+    let (mut fixture, run_id, boss) = melody_fixture().await;
+    let max_hp = fixture.state.monsters[&boss].template.max_hp;
+    fixture.state.monsters.get_mut(&boss).unwrap().busy_until_ms = crate::now_ms() + 10_000;
+    let damage = fixture.state.guild_challenge_damage(run_id, boss, max_hp);
+    fixture.state.monsters.get_mut(&boss).unwrap().hp -= damage;
+    let now = crate::now_ms();
+    fixture.state.tick_guild_challenge_melody(run_id);
+    assert!(fixture.state.melody_runs[&run_id].holding(now));
+    assert!(!fixture.state.melody_runs[&run_id].harp_started);
+    let hold = fixture.state.melody_runs[&run_id].hold_until_ms;
+    let lope = fixture.state.melody_runs[&run_id].lope_until_ms;
+    fixture
+        .state
+        .melody_runs
+        .get_mut(&run_id)
+        .unwrap()
+        .hold_from_ms = now.saturating_sub(600);
+    fixture.state.monsters.get_mut(&boss).unwrap().busy_until_ms = 0;
+    fixture.state.tick_guild_challenge_melody(run_id);
+    let melody = &fixture.state.melody_runs[&run_id];
+    assert!(melody.harp_started);
+    assert!(melody.hold_until_ms >= hold + 600);
+    assert_eq!(melody.lope_until_ms, melody.hold_until_ms);
+    assert!(melody.lope_until_ms >= lope + 600);
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn whale_boss_self_and_hostile_buffs_use_upstream_targeting() {
+    let mut fixture = whale_fixture().await;
+    install_whale_buff_skills(&mut fixture);
+    let run_id = enter_whale(&mut fixture).await;
+    let boss = whale_boss_uid(&fixture, run_id);
+    let book = ro3_data::boss_skills::BossSkillSets::new(
+        fixture.state.world_data.data(),
+        Default::default(),
+    )
+    .for_npc(6100000, 600101)
+    .unwrap();
+    let rotation =
+        boss_skills::BossRotation::new(book, Default::default(), fixture.state.world_data.data())
+            .unwrap();
+    let skills = rotation.runtime.book.skills.clone();
+    fixture.state.monsters.get_mut(&boss).unwrap().boss_rotation = Some(rotation);
+    let template = fixture.state.monsters[&boss].template.clone();
+    let center = fixture.state.monsters[&boss].pos;
+    let leader = fixture.leader_id();
+    let role = fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap();
+    role.scene = 3011108;
+    role.instance_id = run_id;
+    role.scene_loading = false;
+    role.dead = false;
+    role.hp = 100;
+    set_property(&mut role.properties, attr::HP, 100);
+    role.pos = [center[0], center[1], center[2] + 4.0];
+
+    let self_skill = skills.iter().find(|skill| skill.id == 6100020).unwrap();
+    assert!(!self_skill.damages);
+    assert!(!self_skill.hits_players);
+    assert_eq!(self_skill.self_buffs.len(), 1);
+    let mut hit = pending_boss_hit(
+        fixture.state.world_data.data(),
+        self_skill,
+        1,
+        0,
+        leader,
+        center,
+        0.0,
+    );
+    fixture.state.resolve_boss_area_hit(boss, &template, hit);
+    let first = fixture.state.monsters[&boss]
+        .buffs
+        .iter()
+        .find(|buff| buff.config_id == 6100200)
+        .unwrap()
+        .clone();
+    assert_eq!(fixture.state.sessions[&1].role.as_ref().unwrap().hp, 100);
+    hit.first_hit = false;
+    fixture.state.resolve_boss_area_hit(boss, &template, hit);
+    let second = fixture.state.monsters[&boss]
+        .buffs
+        .iter()
+        .find(|buff| buff.config_id == 6100200)
+        .unwrap();
+    assert_eq!(second.guid, first.guid);
+    assert_eq!(second.expire_ms, first.expire_ms);
+    assert_eq!(second.pile, first.pile);
+
+    let hostile_skill = skills.iter().find(|skill| skill.id == 6100021).unwrap();
+    assert!(!hostile_skill.damages);
+    assert!(hostile_skill.hits_players);
+    assert_eq!(hostile_skill.hostile_buffs.len(), 1);
+    let hit = pending_boss_hit(
+        fixture.state.world_data.data(),
+        hostile_skill,
+        2,
+        0,
+        leader,
+        center,
+        0.0,
+    );
+    fixture.state.resolve_boss_area_hit(boss, &template, hit);
+    assert_eq!(fixture.state.sessions[&1].role.as_ref().unwrap().hp, 100);
+    assert!(fixture.state.sessions[&1]
+        .role
+        .as_ref()
+        .unwrap()
+        .buffs
+        .iter()
+        .any(|buff| buff.config_id == 6100201 && buff.source_id == boss));
+}
+
+#[tokio::test]
+async fn whale_cannons_open_the_grapple_and_board_the_boss_fight() {
+    let mut fixture = whale_fixture().await;
+    let run_id = enter_whale_cannons(&mut fixture).await;
+    assert_eq!(
+        fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .phase,
+        1
+    );
+    assert!(fixture
+        .state
+        .monsters
+        .values()
+        .all(|unit| unit.instance_id != run_id || unit.scene != 3011108));
+    let actors = &fixture.state.guild_challenge_actors[&run_id];
+    assert!(actors.active().iter().any(|actor| actor.npc() == 6100012));
+    assert!(!actors.active().iter().any(|actor| actor.npc() == 6100016));
+    assert_eq!(
+        interact_whale_actor(&mut fixture, run_id, 6100011, 6000014).result,
+        war_machines::ERROR_NPC_PARAMETER
+    );
+    assert_eq!(
+        interact_whale_actor(&mut fixture, run_id, 6100012, 6000015).result,
+        0
+    );
+    assert!(fixture.state.guild_challenge.cannons.contains_key(&1));
+    let frames = outputs(&mut fixture.leader_frames);
+    let seat = response::<ro3_proto::romsg::InteractChangeNtf>(
+        &frames,
+        war_projectiles::MSG_INTERACT_CHANGE_NTF,
+    );
+    assert_eq!(
+        seat.data_info.unwrap().e_type,
+        ro3_proto::romsg::interact_info::EState::UpperCannon as i32
+    );
+    let fired_at = crate::now_ms();
+    assert!(fixture.state.guild_challenge_cannon_fire(1, 6109201, 0));
+    assert!(fixture.state.guild_challenge.cannon_cooldowns[&(1, 6109201)] >= fired_at + 500);
+    assert_eq!(
+        fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .weak,
+        10
+    );
+    assert!(fixture.state.guild_challenge_cannon_action(1));
+    assert_eq!(
+        interact_whale_actor(&mut fixture, run_id, 6100012, 6000015).result,
+        0
+    );
+    assert!(fixture.state.guild_challenge_cannon_fire(1, 6109201, 0));
+    assert_eq!(
+        fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .weak,
+        10
+    );
+    fixture
+        .state
+        .guild_challenge
+        .cannon_cooldowns
+        .insert((1, 6109201), crate::now_ms() + 10_000);
+    assert!(fixture.state.guild_challenge_cannon_fire(1, 6109201, 0));
+    assert_eq!(
+        fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .weak,
+        10
+    );
+    fixture
+        .state
+        .guild_challenge
+        .cannon_cooldowns
+        .remove(&(1, 6109201));
+    assert!(fixture.state.guild_challenge_cannon_action(1));
+    board_whale(&mut fixture, run_id).await;
+    assert_eq!(
+        fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .passed,
+        3
+    );
+    assert!(fixture.state.guild_challenge_actors[&run_id]
+        .active()
+        .iter()
+        .any(|actor| actor.npc() == 6100016));
+    let bosses = fixture
+        .state
+        .monsters
+        .values()
+        .filter(|unit| unit.template.npc_id == 6100000)
+        .count();
+    fixture
+        .state
+        .guild_challenge
+        .runs
+        .get_mut(&run_id)
+        .unwrap()
+        .members
+        .push(2);
+    fixture
+        .state
+        .guild_challenge
+        .runs_by_session
+        .insert(2, run_id);
+    let member = fixture
+        .state
+        .sessions
+        .get_mut(&2)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap();
+    member.instance_id = run_id;
+    member.scene = 3011108;
+    member.scene_loading = false;
+    assert_eq!(
+        interact_whale_actor_as(&mut fixture, run_id, 2, 6100016, 6000017).result,
+        0
+    );
+    assert_eq!(
+        fixture
+            .state
+            .monsters
+            .values()
+            .filter(|unit| unit.template.npc_id == 6100000)
+            .count(),
+        bosses
+    );
+    assert_eq!(
+        fixture.state.sessions[&2].role.as_ref().unwrap().pos[0],
+        150.0
+    );
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn whale_rapid_fire_cannons_seat_fire_and_clean_up_with_the_back_fight() {
+    let mut fixture = whale_fixture().await;
+    let run_id = enter_whale(&mut fixture).await;
+    assert_eq!(
+        fixture.state.world_data.map(3011108).scene_groups.get(&71),
+        Some(&vec![72, 73, 74, 75, 76])
+    );
+    assert_eq!(
+        fixture.state.guild_challenge_actors[&run_id]
+            .active()
+            .iter()
+            .filter(|actor| actor.npc() == 6100013)
+            .count(),
+        5
+    );
+    assert!(fixture.state.guild_challenge_actors[&run_id]
+        .active()
+        .iter()
+        .any(|actor| actor.npc() == 6100016));
+    let boss = whale_boss_uid(&fixture, run_id);
+    assert!(!fixture.state.guild_challenge_cannon_fire(1, 6109301, boss));
+    assert_eq!(
+        interact_whale_actor(&mut fixture, run_id, 6100013, 6000016).result,
+        0
+    );
+    assert_eq!(fixture.state.guild_challenge.cannons[&1].status, 16);
+    {
+        let role = fixture
+            .state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap();
+        role.control.forbidden |= crate::forbidden_mask(4);
+    }
+    assert!(fixture.state.guild_challenge_cannon_fire(1, 6109301, boss));
+    assert!(fixture.state.pending_swings.is_empty());
+    {
+        let role = fixture
+            .state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap();
+        role.control.forbidden &= !crate::forbidden_mask(4);
+    }
+    assert!(!fixture.state.guild_challenge_cannon_fire(1, 6109201, boss));
+    assert!(!fixture
+        .state
+        .guild_challenge_cannon_fire(1, 6109301, 999999));
+    let hp = fixture.state.monsters[&boss].hp;
+    {
+        let role = fixture
+            .state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap();
+        crate::set_or_add_property(&mut role.properties, ro3_data::stats::attr::ATK, 1_000);
+        crate::set_or_add_property(&mut role.properties, ro3_data::stats::attr::HIT, 1_000_000);
+    }
+    fixture.state.monsters.get_mut(&boss).unwrap().combat.flee = 0;
+    assert!(fixture.state.guild_challenge_cannon_fire(1, 6109301, boss));
+    assert_eq!(fixture.state.pending_swings.len(), 1);
+    let swing = fixture.state.pending_swings.pop().unwrap();
+    assert_eq!(swing.skill, 6109301);
+    assert_eq!(swing.target, boss);
+    fixture
+        .state
+        .resolve_player_swing(swing, crate::now_ms())
+        .await;
+    assert!(fixture.state.monsters[&boss].hp < hp);
+    fixture
+        .state
+        .guild_challenge
+        .cannon_cooldowns
+        .insert((1, 6109301), crate::now_ms() + 10_000);
+    assert!(fixture.state.guild_challenge_cannon_fire(1, 6109301, boss));
+    assert!(fixture.state.pending_swings.is_empty());
+    assert!(fixture.state.guild_challenge_cannon_action(1));
+    fixture.state.clear_guild_challenge_whale_actors(run_id);
+    assert!(fixture.state.guild_challenge_actors[&run_id]
+        .active()
+        .is_empty());
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn whaleback_sky_script_hits_each_front_and_mouths_are_invulnerable() {
+    let mut fixture = whale_fixture().await;
+    let run_id = enter_whale(&mut fixture).await;
+    assert!(fixture.state.world_data.map(3011108).scene_groups[&98].contains(&99));
+    assert!(ro3_data::MonsterTemplate::resolve(fixture.state.world_data.data(), 6090002).is_some());
+    {
+        let runtime = &fixture.state.whale_back[&run_id];
+        assert_eq!(runtime.jellies.len(), 2);
+        assert_eq!(runtime.mouths.len(), 1);
+        for uid in runtime.jellies.keys().chain(runtime.mouths.keys()) {
+            assert!(fixture.state.monsters[uid].scripted_idle);
+        }
+    }
+    let jelly = *fixture.state.whale_back[&run_id]
+        .jellies
+        .keys()
+        .next()
+        .unwrap();
+    let mouth = *fixture.state.whale_back[&run_id]
+        .mouths
+        .keys()
+        .next()
+        .unwrap();
+    fixture.state.monsters.get_mut(&jelly).unwrap().combat.hit = 1_000_000;
+    fixture.state.monsters.get_mut(&mouth).unwrap().combat.hit = 1_000_000;
+    assert_eq!(
+        fixture.state.guild_challenge_damage(run_id, mouth, 1_000),
+        0
+    );
+    assert!(fixture.state.guild_challenge_blocks_death(run_id, mouth));
+    {
+        let role = fixture
+            .state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap();
+        role.pos = [150.0, 0.0, 100.0];
+        role.hp = 1_000;
+        crate::set_or_add_property(&mut role.properties, ro3_data::stats::attr::HP, 1_000);
+        crate::set_or_add_property(&mut role.properties, ro3_data::stats::attr::FLEE, 0);
+    }
+    {
+        let runtime = fixture.state.whale_back.get_mut(&run_id).unwrap();
+        runtime.next_tick_ms = 0;
+        for at in runtime.mouths.values_mut() {
+            *at = crate::now_ms() + 60_000;
+        }
+        runtime.jellies.insert(jelly, 0);
+    }
+    fixture.state.tick_guild_challenge_whale_back(run_id);
+    assert!(fixture.state.sessions[&1].role.as_ref().unwrap().hp < 1_000);
+    {
+        let role = fixture
+            .state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap();
+        role.pos = [300.0, 0.0, 100.0];
+        role.hp = 1_000;
+        crate::set_or_add_property(&mut role.properties, ro3_data::stats::attr::HP, 1_000);
+        crate::set_or_add_property(&mut role.properties, ro3_data::stats::attr::FLEE, 0);
+    }
+    {
+        let runtime = fixture.state.whale_back.get_mut(&run_id).unwrap();
+        runtime.next_tick_ms = 0;
+        runtime.jellies.insert(jelly, 0);
+    }
+    fixture.state.tick_guild_challenge_whale_back(run_id);
+    assert_eq!(fixture.state.sessions[&1].role.as_ref().unwrap().hp, 1_000);
+    {
+        let runtime = fixture.state.whale_back.get_mut(&run_id).unwrap();
+        runtime.next_tick_ms = 0;
+        runtime.mouths.insert(mouth, 0);
+    }
+    fixture.state.tick_guild_challenge_whale_back(run_id);
+    assert!(fixture.state.sessions[&1].role.as_ref().unwrap().hp < 1_000);
+    let old_jellies = fixture.state.whale_back[&run_id]
+        .jellies
+        .keys()
+        .copied()
+        .collect::<Vec<_>>();
+    for uid in old_jellies {
+        fixture.state.remove_corpse(uid, crate::now_ms());
+    }
+    {
+        let runtime = fixture.state.whale_back.get_mut(&run_id).unwrap();
+        runtime.jellies.clear();
+        runtime.next_tick_ms = 0;
+    }
+    fixture.state.tick_guild_challenge_whale_back(run_id);
+    {
+        let runtime = fixture.state.whale_back.get_mut(&run_id).unwrap();
+        runtime.refill_ms = 1;
+        runtime.next_tick_ms = 0;
+    }
+    let _ = outputs(&mut fixture.leader_frames);
+    fixture.state.tick_guild_challenge_whale_back(run_id);
+    {
+        let runtime = &fixture.state.whale_back[&run_id];
+        assert_eq!(runtime.jellies.len(), 2);
+        assert_eq!(runtime.mouths.len(), 1);
+        assert!(runtime.told_of_jellies.contains(&1));
+    }
+    assert_eq!(
+        response::<ro3_proto::romsg::SystemBoardCastMsgNtf>(
+            &outputs(&mut fixture.leader_frames),
+            scripted::SYSTEM_BOARD_CAST_MSG
+        )
+        .chat_id,
+        6100004
+    );
+    let scripted = fixture.state.whale_back[&run_id]
+        .script_spawned
+        .iter()
+        .copied()
+        .collect::<Vec<_>>();
+    fixture.state.end_guild_challenge_whale_back(run_id);
+    assert!(!fixture.state.whale_back.contains_key(&run_id));
+    assert!(scripted
+        .iter()
+        .all(|uid| !fixture.state.monsters.contains_key(uid)));
+    let _ = fixture.cleanup;
+}
+
+fn whale_back_cloud_count(fixture: &Fixture, run_id: i64) -> usize {
+    fixture
+        .state
+        .guild_challenge_actors
+        .get(&run_id)
+        .map(|actors| {
+            actors
+                .active()
+                .iter()
+                .filter(|actor| actor.kind == scripted::ActorKind::Prop)
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn tick_whale_back_cloud(fixture: &mut Fixture, run_id: i64) {
+    let runtime = fixture.state.whale_back.get_mut(&run_id).unwrap();
+    runtime.next_tick_ms = 0;
+    if let Some(cloud) = runtime.cloud.as_mut() {
+        cloud.next_step_ms = 0;
+    }
+    fixture.state.tick_guild_challenge_whale_back(run_id);
+}
+
+#[tokio::test]
+async fn whaleback_cloud_explosion_and_tracking_follow_then_clean_up() {
+    let mut fixture = whale_fixture().await;
+    let run_id = enter_whale(&mut fixture).await;
+    let boss = whale_boss_uid(&fixture, run_id);
+    let leader = fixture.leader_id();
+    fixture.state.monsters.get_mut(&boss).unwrap().target = Some(leader);
+    {
+        let runtime = fixture.state.whale_back.get_mut(&run_id).unwrap();
+        assert!(!runtime.easy);
+        runtime.easy = true;
+        runtime.next_tick_ms = 0;
+        runtime.next_cloud_ms = 0;
+    }
+    fixture.state.tick_guild_challenge_whale_back(run_id);
+    assert!(fixture.state.whale_back[&run_id].cloud.is_none());
+    assert_eq!(whale_back_cloud_count(&fixture, run_id), 0);
+    {
+        let runtime = fixture.state.whale_back.get_mut(&run_id).unwrap();
+        runtime.easy = false;
+        runtime.next_tick_ms = 0;
+        runtime.next_cloud_ms = 0;
+    }
+    let _ = outputs(&mut fixture.leader_frames);
+    fixture.state.tick_guild_challenge_whale_back(run_id);
+    {
+        let runtime = &fixture.state.whale_back[&run_id];
+        let cloud = runtime.cloud.as_ref().unwrap();
+        assert_eq!(cloud.skill, 6100700);
+        assert!(!cloud.tracking);
+        let actors = &fixture.state.guild_challenge_actors[&run_id];
+        let actor = actors
+            .active()
+            .iter()
+            .find(|actor| actor.kind == scripted::ActorKind::Prop)
+            .unwrap();
+        assert_eq!(actor.npc(), 6100008);
+        assert_eq!(actor.kind, scripted::ActorKind::Prop);
+        let unique = actors
+            .active()
+            .iter()
+            .map(|actor| actor.uid)
+            .collect::<HashSet<_>>()
+            .len();
+        assert_eq!(unique, actors.active().len());
+        let entity = scripted::actor_aoi_entity(actor);
+        assert!(fixture
+            .state
+            .guild_challenge_actor_candidates(3011108, run_id)
+            .iter()
+            .any(|candidate| candidate.entity == entity));
+        let base = fixture
+            .state
+            .scripted_actor_entity(3011108, actors, actor, crate::now_ms())
+            .unwrap();
+        assert_eq!(base.entity_type, 10);
+    }
+    {
+        let role = fixture
+            .state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap();
+        role.pos = [500.0, 0.0, 100.0];
+        role.hp = 500_000;
+        crate::set_or_add_property(&mut role.properties, ro3_data::stats::attr::HP, 500_000);
+    }
+    for npc in [6100018, 6100019, 6100020] {
+        {
+            let runtime = fixture.state.whale_back.get_mut(&run_id).unwrap();
+            runtime.next_tick_ms = 0;
+            runtime.cloud.as_mut().unwrap().next_step_ms = 0;
+        }
+        fixture.state.tick_guild_challenge_whale_back(run_id);
+        let actors = &fixture.state.guild_challenge_actors[&run_id];
+        assert_eq!(
+            actors
+                .active()
+                .iter()
+                .find(|actor| actor.kind == scripted::ActorKind::Prop)
+                .unwrap()
+                .npc(),
+            npc
+        );
+    }
+    tick_whale_back_cloud(&mut fixture, run_id);
+    assert_eq!(
+        fixture.state.sessions[&1].role.as_ref().unwrap().hp,
+        500_000
+    );
+    assert_eq!(whale_back_cloud_count(&fixture, run_id), 0);
+    fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .pos = [150.0, 0.0, 100.0];
+    {
+        let runtime = fixture.state.whale_back.get_mut(&run_id).unwrap();
+        runtime.next_tick_ms = 0;
+        runtime.next_cloud_ms = 0;
+    }
+    fixture.state.tick_guild_challenge_whale_back(run_id);
+    {
+        let runtime = &fixture.state.whale_back[&run_id];
+        let cloud = runtime.cloud.as_ref().unwrap();
+        assert_eq!(cloud.skill, 6103300);
+        assert!(cloud.tracking);
+    }
+    fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .pos = [154.0, 0.0, 100.0];
+    tick_whale_back_cloud(&mut fixture, run_id);
+    {
+        let actors = &fixture.state.guild_challenge_actors[&run_id];
+        let actor = actors
+            .active()
+            .iter()
+            .find(|actor| actor.kind == scripted::ActorKind::Prop)
+            .unwrap();
+        let placement = actors.placement(actor.uid).unwrap();
+        assert_eq!(actor.npc(), 6100018);
+        assert!(
+            (placement.pos[0] - 154.0).abs() < 0.001,
+            "cloud x={} actor x={} role={:?}",
+            fixture.state.whale_back[&run_id].cloud.as_ref().unwrap().x,
+            placement.pos[0],
+            fixture.state.sessions[&1].role.as_ref().unwrap().pos
+        );
+    }
+    tick_whale_back_cloud(&mut fixture, run_id);
+    tick_whale_back_cloud(&mut fixture, run_id);
+    tick_whale_back_cloud(&mut fixture, run_id);
+    assert!(fixture.state.sessions[&1].role.as_ref().unwrap().hp < 500_000);
+    assert_eq!(whale_back_cloud_count(&fixture, run_id), 0);
+    fixture.state.end_guild_challenge_whale_back(run_id);
+    assert!(!fixture.state.whale_back.contains_key(&run_id));
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn whaleback_boss_summons_waves_and_elites_without_stage_clear_or_rewards() {
+    let mut fixture = whale_fixture().await;
+    let run_id = enter_whale(&mut fixture).await;
+    let boss = whale_boss_uid(&fixture, run_id);
+    let leader = fixture.leader_id();
+    fixture.state.monsters.get_mut(&boss).unwrap().target = Some(leader);
+    {
+        let run = &fixture.state.guild_challenge.runs[&run_id];
+        assert!(!run.settled && !run.whale.unwrap().moving);
+        assert_eq!(run.scene, run.whale.unwrap().head);
+        assert_eq!(run.whale.unwrap().phase, 2);
+        assert_eq!(fixture.state.whale_back[&run_id].boss, boss);
+        assert_eq!(fixture.state.whale_back_boss(run).unwrap().0, boss);
+    }
+    {
+        let runtime = fixture.state.whale_back.get_mut(&run_id).unwrap();
+        runtime.next_tick_ms = 0;
+        runtime.next_minions_ms = 0;
+        runtime.next_elites_ms = 0;
+    }
+    let _ = outputs(&mut fixture.leader_frames);
+    fixture.state.tick_guild_challenge_whale_back(run_id);
+    let summon_notice = response::<ro3_proto::romsg::SystemBoardCastMsgNtf>(
+        &outputs(&mut fixture.leader_frames),
+        scripted::SYSTEM_BOARD_CAST_MSG,
+    );
+    assert_eq!(summon_notice.chat_id, 6100007);
+    {
+        let runtime = &fixture.state.whale_back[&run_id];
+        assert_eq!(runtime.minions.len(), 1);
+        assert_eq!(runtime.elites.len(), 4);
+        assert!(runtime.pulled);
+        for uid in runtime.minions.iter().chain(runtime.elites.iter()) {
+            assert!(fixture.state.monsters[uid].target.is_some());
+            assert!(runtime.script_spawned.contains(uid));
+        }
+    }
+    let jelly = *fixture.state.whale_back[&run_id]
+        .jellies
+        .keys()
+        .next()
+        .unwrap();
+    fixture.state.monsters.get_mut(&jelly).unwrap().hp = 1;
+    {
+        let role = fixture
+            .state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap();
+        crate::set_or_add_property(&mut role.properties, ro3_data::stats::attr::ATK, 1_000);
+        crate::set_or_add_property(&mut role.properties, ro3_data::stats::attr::HIT, 1_000_000);
+    }
+    let center = fixture.state.monsters[&jelly].pos;
+    fixture.state.pending_swings.push(crate::PendingSwing {
+        role: leader,
+        target: jelly,
+        skill: 6109301,
+        session_id: 1,
+        at_ms: 0,
+        heal: false,
+        buff: false,
+        area: false,
+        center,
+        face: 0.0,
+        started_ms: 0,
+        chant_ms: 0,
+    });
+    let swing = fixture.state.pending_swings.pop().unwrap();
+    fixture
+        .state
+        .resolve_player_swing(swing, crate::now_ms())
+        .await;
+    assert!(fixture.state.pending_kill_rewards.is_empty());
+    assert!(
+        !fixture.state.monsters.contains_key(&jelly)
+            || fixture.state.monsters[&jelly].life != crate::MonsterLife::Alive
+    );
+    let minion = fixture.state.whale_back[&run_id].minions[0];
+    fixture.state.monsters.get_mut(&minion).unwrap().hp = 1;
+    let periodic = crate::ActiveBuff {
+        guid: 2,
+        config_id: 2,
+        expire_ms: crate::now_ms() + 10_000,
+        duration_ms: 10_000,
+        pile: 1,
+        source_id: leader,
+        shield: 0,
+        state: 0,
+        periodic_source: Some(crate::PeriodicSource {
+            uid: leader,
+            atk: 1,
+            matk: 1,
+            level: 99,
+            element: 0,
+        }),
+        cooked_food_attribute: None,
+        next_periodic_ms: 0,
+    };
+    let rule = crate::PeriodicRule {
+        kind: crate::PeriodicKind::Damage,
+        interval_ms: 1_000,
+        magic: false,
+        element: 0,
+        ratio: 0,
+        heal_attr: 0,
+        heal_ratio: 0,
+        heal_flat: 0,
+    };
+    fixture
+        .state
+        .apply_periodic_monster(minion, &periodic, rule, i64::MAX);
+    assert!(fixture.state.pending_kill_rewards.is_empty());
+    fixture.state.monsters.get_mut(&boss).unwrap().target = None;
+    fixture.state.monsters.get_mut(&boss).unwrap().hp =
+        fixture.state.monsters[&boss].template.max_hp;
+    {
+        let runtime = fixture.state.whale_back.get_mut(&run_id).unwrap();
+        runtime.next_tick_ms = 0;
+    }
+    fixture.state.tick_guild_challenge_whale_back(run_id);
+    {
+        let runtime = &fixture.state.whale_back[&run_id];
+        assert!(runtime.minions.is_empty());
+        assert!(runtime.elites.is_empty());
+        assert!(!runtime.pulled);
+    }
+    fixture
+        .state
+        .guild_challenge
+        .runs
+        .get_mut(&run_id)
+        .unwrap()
+        .whale
+        .as_mut()
+        .unwrap()
+        .phase = 7;
+    fixture.state.kill_monster(boss, crate::now_ms());
+    assert!(fixture
+        .state
+        .guild_challenge
+        .pending_settlements
+        .contains(&(run_id, true)));
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn whale_dungeon_task_chain_tracks_weak_steps_and_scene_changes() {
+    let mut fixture = whale_fixture().await;
+    let run_id = enter_whale_cannons(&mut fixture).await;
+    fixture
+        .state
+        .store_task(1, ro3_proto::romsg::DbTaskInfo::default(), None);
+    assert!(fixture.state.task_entry(1).is_some());
+    let _ = outputs(&mut fixture.leader_frames);
+    fixture.state.sync_dungeon_task(1);
+    let sync = response::<ro3_proto::romsg::DbTaskInfoIncrement>(
+        &outputs(&mut fixture.leader_frames),
+        tasks::TASK_INFO_SYNC,
+    );
+    let info = match sync.infos[&9000002].value.as_ref().unwrap() {
+        ro3_proto::romsg::db_task_info_increment::infos_field_increment::Value::All(info) => info,
+        _ => panic!("full task sync expected"),
+    };
+    assert_eq!(info.complete_num, vec![0]);
+    fixture
+        .state
+        .guild_challenge
+        .runs
+        .get_mut(&run_id)
+        .unwrap()
+        .whale
+        .as_mut()
+        .unwrap()
+        .weak = 30;
+    fixture.state.sync_dungeon_task(1);
+    let sync = response::<ro3_proto::romsg::DbTaskInfoIncrement>(
+        &outputs(&mut fixture.leader_frames),
+        tasks::TASK_INFO_SYNC,
+    );
+    let info = match sync.infos[&9000002].value.as_ref().unwrap() {
+        ro3_proto::romsg::db_task_info_increment::infos_field_increment::Value::All(info) => info,
+        _ => panic!("full task sync expected"),
+    };
+    assert_eq!(info.complete_num, vec![30]);
+    fixture
+        .state
+        .guild_challenge
+        .runs
+        .get_mut(&run_id)
+        .unwrap()
+        .whale
+        .as_mut()
+        .unwrap()
+        .passed = 3;
+    fixture.state.sync_dungeon_task(1);
+    let sync = response::<ro3_proto::romsg::DbTaskInfoIncrement>(
+        &outputs(&mut fixture.leader_frames),
+        tasks::TASK_INFO_SYNC,
+    );
+    assert!(sync.infos.contains_key(&9000015));
+    assert!(!sync.infos.contains_key(&9000002));
+    fixture
+        .state
+        .guild_challenge
+        .runs
+        .get_mut(&run_id)
+        .unwrap()
+        .scene = 3011112;
+    fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .scene = 3011112;
+    fixture.state.sync_dungeon_task(1);
+    let sync = response::<ro3_proto::romsg::DbTaskInfoIncrement>(
+        &outputs(&mut fixture.leader_frames),
+        tasks::TASK_INFO_SYNC,
+    );
+    assert!(sync.infos.contains_key(&9000020));
+    assert!(!sync.infos.contains_key(&9000015));
+    fixture
+        .state
+        .guild_challenge
+        .runs
+        .get_mut(&run_id)
+        .unwrap()
+        .loaded
+        .remove(&1);
+    fixture
+        .state
+        .finish_guild_challenge_run(run_id, Vec::new(), &[1], &[], false)
+        .await
+        .unwrap();
+    assert!(fixture.state.guild_challenge.runs[&run_id].settled);
+    let sync = response::<ro3_proto::romsg::DbTaskInfoIncrement>(
+        &outputs(&mut fixture.leader_frames),
+        tasks::TASK_INFO_SYNC,
+    );
+    assert!(!sync.infos.contains_key(&9000020));
+    let _ = outputs(&mut fixture.leader_frames);
+    fixture.state.on_guild_challenge_scene_loaded(1);
+    let sync = response::<ro3_proto::romsg::DbTaskInfoIncrement>(
+        &outputs(&mut fixture.leader_frames),
+        tasks::TASK_INFO_SYNC,
+    );
+    assert!(!sync.infos.contains_key(&9000020));
+    let _ = fixture.cleanup;
+}
+
+#[test]
+fn whale_escape_preparation_uses_the_authored_difficulty_skills() {
+    assert_eq!(
+        super::guild_challenge_whale::whale_escape_skill(false, true),
+        6100900
+    );
+    assert_eq!(
+        super::guild_challenge_whale::whale_escape_skill(true, true),
+        6106100
+    );
+    assert_eq!(
+        super::guild_challenge_whale::whale_escape_skill(false, false),
+        6100800
+    );
+    assert_eq!(
+        super::guild_challenge_whale::whale_escape_skill(true, false),
+        6106000
+    );
+}
+
+#[tokio::test]
+async fn whale_escape_waits_for_the_boss_preparation_show() {
+    let mut fixture = whale_fixture().await;
+    install_whale_escape_skills(&mut fixture);
+    let run_id = enter_whale(&mut fixture).await;
+    let boss = whale_boss_uid(&fixture, run_id);
+    fixture.state.monsters.get_mut(&boss).unwrap().hp = super::guild_challenge_whale::escape_floor(
+        2,
+        fixture.state.monsters[&boss].template.max_hp,
+    );
+    fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .pos = [120.0, 0.0, 100.0];
+    fixture.state.sync_aoi(1, false);
+    let _ = outputs(&mut fixture.leader_frames);
+    fixture.state.guild_challenge_damage_committed(run_id);
+    {
+        let run = &fixture.state.guild_challenge.runs[&run_id];
+        let whale = run.whale.unwrap();
+        assert_eq!(run.scene, whale.head);
+        assert!(whale.moving);
+        let escape = whale.escape.unwrap();
+        assert_eq!(escape.target, whale.boneyard);
+        assert_eq!(escape.phase, 3);
+        assert!(escape.ready_ms > crate::now_ms());
+    }
+    assert!(fixture.state.monsters[&boss].busy_until_ms > crate::now_ms());
+    let show = response::<ro3_proto::romsg::UseInSkillInfo>(
+        &outputs(&mut fixture.leader_frames),
+        msg_id::USE_IN_SKILL,
+    );
+    assert_eq!(show.skill_id, 6100900);
+    let cast_serial = fixture.state.cast_serial;
+    fixture.state.guild_challenge_damage_committed(run_id);
+    assert_eq!(fixture.state.cast_serial, cast_serial);
+    fixture.state.refresh_guild_challenge_whale_move(run_id);
+    assert!(
+        fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .moving
+    );
+    fixture
+        .state
+        .guild_challenge
+        .runs
+        .get_mut(&run_id)
+        .unwrap()
+        .whale
+        .as_mut()
+        .unwrap()
+        .escape
+        .as_mut()
+        .unwrap()
+        .ready_ms = 0;
+    fixture.state.tick_guild_challenge_runs().await.unwrap();
+    let run = &fixture.state.guild_challenge.runs[&run_id];
+    assert_eq!(run.scene, 3011112);
+    assert_eq!(run.whale.unwrap().phase, 3);
+    assert!(run.whale.unwrap().escape.is_none());
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn whale_migration_preserves_run_membership_and_boss_health() {
+    let mut fixture = whale_fixture().await;
+    let run_id = enter_whale(&mut fixture).await;
+    assert_eq!(
+        fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .phase,
+        2
+    );
+    let boss = whale_boss_uid(&fixture, run_id);
+    let max_hp = fixture.state.monsters[&boss].template.max_hp;
+    assert_eq!(max_hp, 100_000);
+    let floor = super::guild_challenge_whale::escape_floor(2, max_hp);
+    assert_eq!(floor, 70_000);
+    assert_eq!(super::guild_challenge_whale::escape_floor(7, max_hp), 0);
+    fixture.state.monsters.get_mut(&boss).unwrap().hp = floor;
+    fixture.state.guild_challenge_damage_committed(run_id);
+    fixture.state.tick_guild_challenge_runs().await.unwrap();
+    let run = &fixture.state.guild_challenge.runs[&run_id];
+    assert_eq!(run.scene, 3011112);
+    assert_eq!(run.whale.unwrap().phase, 3);
+    assert!(run.whale.unwrap().moving);
+    assert!(fixture
+        .state
+        .monsters
+        .values()
+        .all(|unit| unit.scene == 3011112));
+    assert_eq!(fixture.state.guild_challenge_run_id(1), Some(run_id));
+    assert!(!fixture
+        .state
+        .guild_challenge
+        .pending_settlements
+        .iter()
+        .any(|(id, _)| *id == run_id));
+    let frames = arrive(&mut fixture, 3011112);
+    assert!(
+        !fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .moving
+    );
+    let base = response::<DungeonBaseInfoNotify>(&frames, msg_id::DUNGEON_BASE_INFO);
+    assert_eq!(
+        base.vars.iter().find(|var| var.var_id == 142).unwrap().vi64,
+        [3]
+    );
+
+    fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .pos = [500.0, 0.0, 500.0];
+    fixture.state.script_player_moved(1);
+    assert_eq!(fixture.state.guild_challenge.runs[&run_id].scene, 3011108);
+    assert_eq!(
+        fixture.state.sessions[&1].role.as_ref().unwrap().pos[0],
+        150.0
+    );
+    assert_eq!(
+        fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .phase,
+        4
+    );
+    assert!(fixture.state.whale_back.contains_key(&run_id));
+    fixture.state.tick_guild_challenge_whale_back(run_id);
+    assert!(fixture.state.whale_back.contains_key(&run_id));
+    arrive(&mut fixture, 3011108);
+    assert_eq!(
+        fixture.state.guild_challenge_actors[&run_id]
+            .active()
+            .iter()
+            .filter(|actor| actor.npc() == 6100013)
+            .count(),
+        5
+    );
+    let boss = whale_boss_uid(&fixture, run_id);
+    assert_eq!(fixture.state.monsters[&boss].hp, floor);
+    let second_floor = super::guild_challenge_whale::escape_floor(4, max_hp);
+    fixture.state.monsters.get_mut(&boss).unwrap().hp = second_floor;
+    fixture.state.guild_challenge_damage_committed(run_id);
+    assert_eq!(fixture.state.guild_challenge.runs[&run_id].scene, 3011111);
+    assert_eq!(
+        fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .phase,
+        5
+    );
+    arrive(&mut fixture, 3011111);
+    fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .pos = [500.0, 0.0, 500.0];
+    fixture.state.script_player_moved(1);
+    assert_eq!(fixture.state.guild_challenge.runs[&run_id].scene, 3011108);
+    assert_eq!(
+        fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .phase,
+        6
+    );
+    arrive(&mut fixture, 3011108);
+    board_whale(&mut fixture, run_id).await;
+    assert_eq!(
+        fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .passed,
+        7
+    );
+    let boss = whale_boss_uid(&fixture, run_id);
+    assert_eq!(fixture.state.monsters[&boss].hp, second_floor);
+    fixture.state.kill_monster(boss, crate::now_ms());
+    assert!(fixture
+        .state
+        .guild_challenge
+        .pending_settlements
+        .contains(&(run_id, true)));
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn whale_escape_units_do_not_clear_the_stage() {
+    let mut fixture = whale_fixture().await;
+    let run_id = enter_whale(&mut fixture).await;
+    let boss = whale_boss_uid(&fixture, run_id);
+    fixture.state.monsters.get_mut(&boss).unwrap().hp = super::guild_challenge_whale::escape_floor(
+        2,
+        fixture.state.monsters[&boss].template.max_hp,
+    );
+    fixture.state.guild_challenge_damage_committed(run_id);
+    arrive(&mut fixture, 3011112);
+    let units = fixture
+        .state
+        .monsters
+        .values()
+        .filter(|unit| unit.scene == 3011112)
+        .map(|unit| unit.uid)
+        .collect::<Vec<_>>();
+    assert!(!units.is_empty());
+    for uid in units {
+        fixture.state.monsters.get_mut(&uid).unwrap().life = crate::MonsterLife::Dead {
+            remove_at_ms: crate::now_ms() + 1_000,
+        };
+    }
+    fixture.state.queue_guild_challenge_kill(run_id);
+    assert!(fixture.state.guild_challenge.pending_settlements.is_empty());
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn whale_periodic_damage_stops_at_the_phase_floor_without_kill_rewards() {
+    let mut fixture = whale_fixture().await;
+    let run_id = enter_whale(&mut fixture).await;
+    let boss = whale_boss_uid(&fixture, run_id);
+    let source = crate::PeriodicSource {
+        uid: fixture.leader_id(),
+        atk: 1,
+        matk: 1,
+        level: 99,
+        element: 0,
+    };
+    let buff = crate::ActiveBuff {
+        guid: 1,
+        config_id: 1,
+        expire_ms: crate::now_ms() + 10_000,
+        duration_ms: 10_000,
+        pile: 1,
+        source_id: source.uid,
+        shield: 0,
+        state: 0,
+        periodic_source: Some(source),
+        cooked_food_attribute: None,
+        next_periodic_ms: 0,
+    };
+    let rule = crate::PeriodicRule {
+        kind: crate::PeriodicKind::Damage,
+        interval_ms: 1_000,
+        magic: false,
+        element: 0,
+        ratio: 0,
+        heal_attr: 0,
+        heal_ratio: 0,
+        heal_flat: 0,
+    };
+    fixture
+        .state
+        .apply_periodic_monster(boss, &buff, rule, i64::MAX);
+    assert!(!fixture.state.monsters.contains_key(&boss));
+    assert!(fixture.state.pending_kill_rewards.is_empty());
+    assert_eq!(
+        fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .boss_hp,
+        70_000
+    );
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn whale_migration_departure_releases_the_loading_guard() {
+    let mut fixture = whale_fixture().await;
+    let run_id = enter_whale(&mut fixture).await;
+    let boss = whale_boss_uid(&fixture, run_id);
+    fixture.state.monsters.get_mut(&boss).unwrap().hp = super::guild_challenge_whale::escape_floor(
+        2,
+        fixture.state.monsters[&boss].template.max_hp,
+    );
+    fixture.state.guild_challenge_damage_committed(run_id);
+    fixture
+        .state
+        .guild_challenge
+        .runs
+        .get_mut(&run_id)
+        .unwrap()
+        .members
+        .push(2);
+    fixture
+        .state
+        .guild_challenge
+        .runs_by_session
+        .insert(2, run_id);
+    let role = fixture
+        .state
+        .sessions
+        .get_mut(&2)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap();
+    role.instance_id = run_id;
+    role.scene = 3011112;
+    role.scene_loading = true;
+    arrive(&mut fixture, 3011112);
+    assert!(
+        fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .moving
+    );
+    fixture.state.guild_challenge_leave(2, run_id);
+    assert!(
+        !fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .moving
+    );
+    assert!(fixture.state.guild_challenge.pending_settlements.is_empty());
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn whale_stalled_scene_load_fails_instead_of_soft_locking() {
+    let mut fixture = whale_fixture().await;
+    let run_id = enter_whale(&mut fixture).await;
+    let boss = whale_boss_uid(&fixture, run_id);
+    fixture.state.monsters.get_mut(&boss).unwrap().hp = super::guild_challenge_whale::escape_floor(
+        2,
+        fixture.state.monsters[&boss].template.max_hp,
+    );
+    fixture.state.guild_challenge_damage_committed(run_id);
+    fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .scene_loading_deadline_ms = 0;
+    fixture.state.tick_guild_challenge_runs().await.unwrap();
+    assert!(fixture
+        .state
+        .guild_challenge
+        .pending_settlements
+        .contains(&(run_id, false)));
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn whale_final_combat_waits_for_every_migrant_to_load() {
+    let mut fixture = whale_fixture().await;
+    let run_id = enter_whale(&mut fixture).await;
+    let boss = whale_boss_uid(&fixture, run_id);
+    fixture
+        .state
+        .guild_challenge
+        .runs
+        .get_mut(&run_id)
+        .unwrap()
+        .whale
+        .as_mut()
+        .unwrap()
+        .phase = 7;
+    fixture
+        .state
+        .guild_challenge
+        .runs
+        .get_mut(&run_id)
+        .unwrap()
+        .whale
+        .as_mut()
+        .unwrap()
+        .moving = true;
+    assert_eq!(
+        fixture.state.guild_challenge_damage(run_id, boss, i64::MAX),
+        0
+    );
+    fixture.state.kill_monster(boss, crate::now_ms());
+    assert_eq!(
+        fixture.state.monsters[&boss].life,
+        crate::MonsterLife::Alive
+    );
+    fixture.state.monsters.get_mut(&boss).unwrap().life = crate::MonsterLife::Dead {
+        remove_at_ms: crate::now_ms() + 1_000,
+    };
+    fixture.state.queue_guild_challenge_kill(run_id);
+    assert!(fixture.state.guild_challenge.pending_settlements.is_empty());
+    let _ = fixture.cleanup;
+}
+
+#[tokio::test]
+async fn whale_chute_starts_slide_and_lends_lope_until_the_return() {
+    let mut fixture = whale_fixture().await;
+    let run_id = enter_whale(&mut fixture).await;
+    let mut boss = whale_boss_uid(&fixture, run_id);
+    for phase in [2, 4] {
+        fixture.state.monsters.get_mut(&boss).unwrap().hp =
+            super::guild_challenge_whale::escape_floor(
+                phase,
+                fixture.state.monsters[&boss].template.max_hp,
+            );
+        fixture.state.guild_challenge_damage_committed(run_id);
+        let escape = if phase == 2 { 3011112 } else { 3011111 };
+        if phase == 2 {
+            arrive(&mut fixture, escape);
+            fixture
+                .state
+                .sessions
+                .get_mut(&1)
+                .unwrap()
+                .role
+                .as_mut()
+                .unwrap()
+                .pos = [500.0, 0.0, 500.0];
+            fixture.state.script_player_moved(1);
+            arrive(&mut fixture, 3011108);
+            boss = whale_boss_uid(&fixture, run_id);
+        }
+    }
+    fixture
+        .state
+        .guild_challenge
+        .runs
+        .get_mut(&run_id)
+        .unwrap()
+        .members
+        .push(2);
+    fixture
+        .state
+        .guild_challenge
+        .runs_by_session
+        .insert(2, run_id);
+    let member = fixture
+        .state
+        .sessions
+        .get_mut(&2)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap();
+    member.instance_id = run_id;
+    member.scene = 3011111;
+    member.scene_loading = true;
+    assert!(
+        fixture.state.guild_challenge.runs[&run_id]
+            .whale
+            .unwrap()
+            .moving
+    );
+    assert_eq!(
+        fixture.state.sessions[&2].role.as_ref().unwrap().scene,
+        3011111
+    );
+    let frames = arrive(&mut fixture, 3011111);
+    assert!(!fixture.state.sessions[&1]
+        .role
+        .as_ref()
+        .unwrap()
+        .buffs
+        .iter()
+        .any(|buff| buff.config_id == 6000001));
+    fixture
+        .state
+        .sessions
+        .get_mut(&2)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .scene_loading = false;
+    fixture.state.on_guild_challenge_scene_loaded(2);
+    let _ = outputs(&mut fixture.member_frames);
+    let frames = [frames, outputs(&mut fixture.leader_frames)].concat();
+    assert!(frames
+        .iter()
+        .any(|(id, _)| *id == scripted::CUSTOM_DATA_CHANGE));
+    let event = response::<ro3_proto::romsg::DungeonEventNotify>(&frames, msg_id::DUNGEON_EVENT);
+    assert_eq!(event.cli_funcname, "SyncWhaleBackState");
+    assert_eq!(event.params[0].int_params, [1]);
+    let role = fixture.state.sessions[&1].role.as_ref().unwrap();
+    assert!(role.buffs.iter().any(|buff| buff.config_id == 6003001));
+    assert!(role.buffs.iter().any(|buff| buff.config_id == 6000001));
+    assert!(fixture.state.sessions[&2]
+        .role
+        .as_ref()
+        .unwrap()
+        .buffs
+        .iter()
+        .any(|buff| buff.config_id == 6000001));
+    assert!(fixture.state.guild_challenge_sliding(1));
+    assert_eq!(
+        fixture.state.guild_challenge_cast_skill(1, 600101),
+        Some(4122201)
+    );
+    assert_eq!(
+        fixture.state.guild_challenge_cast_skill(1, 4122201),
+        Some(4122201)
+    );
+    assert!(fixture.state.guild_challenge_lope_damage(1, 4122201));
+    fixture.state.grant_whale_double_jump(1);
+    assert_eq!(
+        fixture.state.guild_challenge_cast_skill(1, 600101),
+        Some(4122202)
+    );
+    fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap()
+        .pos = [500.0, 0.0, 500.0];
+    fixture.state.script_player_moved(1);
+    let role = fixture.state.sessions[&1].role.as_ref().unwrap();
+    assert!(!role
+        .buffs
+        .iter()
+        .any(|buff| matches!(buff.config_id, 6003001 | 6000001 | 6000501)));
+    assert_eq!(fixture.state.guild_challenge_cast_skill(1, 600101), None);
+    assert!(fixture.state.guild_challenge.sliding.is_empty());
+    let role = fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap();
+    let available = role
+        .allowance
+        .available(std::time::Instant::now(), walk::walk_speed(role.speed_cm));
+    assert!(available <= walk::walk_speed(role.speed_cm) * 1.5 * 5.0 + 1.5 + 1e-6);
+    let _ = fixture.cleanup;
+}

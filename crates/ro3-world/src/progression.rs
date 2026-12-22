@@ -1,7 +1,10 @@
 //! Minimal daily liveness/stage rewards and growth-class rank rewards.
 
+use std::collections::HashSet;
+
 use prost::Message;
-use ro3_data::{int, GameData};
+use ro3_data::tasks::TaskIndex;
+use ro3_data::{int, int_value, GameData};
 use ro3_proto::romsg::{
     db_daily_activity_info_increment, db_growth_class_info_increment,
     db_stage_reward_info_increment, DbDailyActivityData, DbDailyActivityInfo, DbGrowthClassInfo,
@@ -31,6 +34,44 @@ pub struct Reward {
 
 fn game_day(now: i64, offset: i64) -> i64 {
     (now.saturating_add(offset).saturating_sub(5 * 3600)).div_euclid(86_400)
+}
+
+/// `TaskObjectives.CountsTheDay`: quests whose progress is a counter of the game
+/// day (Bonus Time, vigor or the day's caravan departure), not a weekly total.
+fn counts_the_day(target: &[i64]) -> bool {
+    matches!(target.first().copied(), Some(106901 | 106906 | 104011))
+}
+
+/// Reissues only the day-counter quests of weekly activity rows. The weekly row
+/// and its completion count survive; the quest is auto-accepted again next day.
+fn reset_day_counter_tasks(data: &GameData, book: &mut DbTaskInfo) {
+    let index = TaskIndex::new(data);
+    let day_tasks: HashSet<i64> = index
+        .defs
+        .values()
+        .filter(|def| def.targets.iter().any(|target| counts_the_day(target)))
+        .map(|def| def.id)
+        .collect();
+    if day_tasks.is_empty() {
+        return;
+    }
+    for row in data.table("DailyActivityConfig").values() {
+        if int(row, "_iResetTimeType") != 105 {
+            continue;
+        }
+        let Some(tasks) = row
+            .get("_kTaskProgress")
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+        for task in tasks.iter().filter_map(int_value) {
+            if day_tasks.contains(&task) {
+                book.infos.remove(&task);
+                book.complete_task_num.remove(&task);
+            }
+        }
+    }
 }
 
 /// Infers epochs for a pre-v50 role that has activity rows but no epoch row. Older rows
@@ -96,6 +137,9 @@ pub fn reset_daily_with_tasks(
             for task in reset_tasks {
                 book.infos.remove(&task);
                 book.complete_task_num.remove(&task);
+            }
+            if reset_daily && !reset_weekly {
+                reset_day_counter_tasks(data, book);
             }
         }
     }
@@ -531,6 +575,109 @@ mod tests {
         assert!(!record_growth_task(&mut growth, 1, 0));
         assert!(record_growth_task(&mut growth, 20, 1));
         assert_eq!(growth.rank_progress, 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn weekly_day_counter_quests_reissue_daily_without_resetting_the_week() {
+        let root = std::env::temp_dir().join(format!(
+            "ro3-progression-weekly-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            root.join("config/DailyActivityConfig.json"),
+            br#"{
+                "106":{"_iID":106,"_iResetTimeType":105,"_kTaskProgress":[500130]},
+                "107":{"_iID":107,"_iResetTimeType":105,"_kTaskProgress":[500070]},
+                "108":{"_iID":108,"_iResetTimeType":105,"_kTaskProgress":[500080]},
+                "109":{"_iID":109,"_iResetTimeType":105,"_kTaskProgress":[500099]}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config/TaskConfig.json"),
+            br#"{
+                "500130":{"_iTaskID":500130,"_kProgressTarget":[[106901,3600]]},
+                "500070":{"_iTaskID":500070,"_kProgressTarget":[[106906,407,1]]},
+                "500080":{"_iTaskID":500080,"_kProgressTarget":[[104011,1]]},
+                "500099":{"_iTaskID":500099,"_kProgressTarget":[[104002,1]]}
+            }"#,
+        )
+        .unwrap();
+        let data = GameData::load(&root);
+        let now = 1_800_000_000_i64;
+        let mut daily = DbDailyActivityInfo::default();
+        let mut daily_epoch = 0;
+        let mut weekly_epoch = 0;
+        let mut book = DbTaskInfo::default();
+        for task in [500130, 500070, 500080, 500099] {
+            book.infos.insert(task, Default::default());
+            book.complete_task_num.insert(task, 1);
+        }
+        reset_daily_with_tasks(
+            &data,
+            &mut daily,
+            now,
+            0,
+            &mut daily_epoch,
+            &mut weekly_epoch,
+            Some(&mut book),
+        );
+        for task in [500130, 500070, 500080, 500099] {
+            assert!(record_task(
+                &data,
+                &mut daily,
+                task,
+                now,
+                0,
+                &mut daily_epoch,
+                &mut weekly_epoch,
+                None,
+            ));
+        }
+        let week = weekly_epoch;
+        assert!(reset_daily_with_tasks(
+            &data,
+            &mut daily,
+            now + 86_400,
+            0,
+            &mut daily_epoch,
+            &mut weekly_epoch,
+            Some(&mut book),
+        ));
+        assert_eq!(weekly_epoch, week);
+        for activity in [106, 107, 108, 109] {
+            assert_eq!(daily.activity_data[&activity].task_complete_times, 1);
+        }
+        for task in [500130, 500070, 500080] {
+            assert!(!book.infos.contains_key(&task));
+            assert!(!book.complete_task_num.contains_key(&task));
+        }
+        assert!(book.infos.contains_key(&500099));
+        assert!(book.complete_task_num.contains_key(&500099));
+
+        weekly_epoch -= 1;
+        assert!(reset_daily_with_tasks(
+            &data,
+            &mut daily,
+            now + 86_400,
+            0,
+            &mut daily_epoch,
+            &mut weekly_epoch,
+            Some(&mut book),
+        ));
+        for activity in [106, 107, 108, 109] {
+            assert_eq!(daily.activity_data[&activity].task_complete_times, 0);
+        }
+        for task in [500130, 500070, 500080, 500099] {
+            assert!(!book.infos.contains_key(&task));
+            assert!(!book.complete_task_num.contains_key(&task));
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 }
