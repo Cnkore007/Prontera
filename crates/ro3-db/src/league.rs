@@ -942,10 +942,9 @@ impl GuildLeagueStore {
                     (tournament_index, &source_key, now, &mail_id),
                 )?;
 
-                let operation_id =
-                    format!("guild-league-reward:{}:{}", tournament_index, source_key);
+                let operation_id = format!("guild-league-reward:{tournament_index}:{source_key}");
                 let economy_source_key =
-                    format!("guild-league-reward:{}:{}", tournament_index, source_key);
+                    format!("guild-league-reward:{tournament_index}:{source_key}");
                 let intent_hash = hex::encode(sha2::Sha256::digest(&row.payload));
                 crate::economy::append_economy_receipt_in(
                     conn,

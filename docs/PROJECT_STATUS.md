@@ -40,7 +40,7 @@
 | `cargo test --workspace --release` | 1099 passed，0 failed |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过，零警告 |
 | `cargo fmt --all -- --check` | 通过 |
-| `bash -n scripts/*.sh` | 通过 |
+| `for file in scripts/*.sh; do bash -n "$file"; done` | 通过 |
 | Markdown 本地链接与 `git diff --check` | 通过 |
 | `bash scripts/e2e.sh` | 通过，25 条 kill receipts；包含重启与崩溃恢复 |
 

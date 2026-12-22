@@ -612,8 +612,8 @@ impl GameData {
         selectors.iter().any(|selector| {
             let relation = int(selector, "m_kSelectType");
             let subtype = int(selector, "m_kSelectSubType");
-            (relation & relation_bit != 0 || relation & 4 != 0)
-                && !(subtype == 2 && !is_self)
+            (relation & 4 != 0 || relation & relation_bit != 0)
+                && (is_self || subtype != 2)
                 && !(subtype == 16 && is_self)
         })
     }
@@ -637,8 +637,8 @@ impl GameData {
             let relation = int(selector, "m_kSelectType");
             let subtype = int(selector, "m_kSelectSubType");
             let mask = int(selector, "m_kSelectRaceType");
-            (relation & relation_bit != 0 || relation & 4 != 0)
-                && !(subtype == 2 && !is_self)
+            (relation & 4 != 0 || relation & relation_bit != 0)
+                && (is_self || subtype != 2)
                 && !(subtype == 16 && is_self)
                 && (friendly
                     || mask <= 0

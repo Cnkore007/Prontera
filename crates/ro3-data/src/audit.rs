@@ -364,8 +364,8 @@ fn audit_task_award(
     let mut valid = true;
     for entry in entries {
         let exp = task_longs(entry, "_kEXP");
-        if !exp.is_empty()
-            && !(exp.len() >= 2 && exp[0] == 1 && exp[1] > 0 && exp[1] <= i64::from(i32::MAX))
+        if !(exp.is_empty()
+            || (exp.len() >= 2 && exp[0] == 1 && exp[1] > 0 && exp[1] <= i64::from(i32::MAX)))
         {
             report
                 .errors
@@ -754,8 +754,8 @@ fn audit_tasks(data: &GameData, world: &WorldData, report: &mut ContentAudit) {
             }
         }
         let exp = task_longs(row, "_kEXP");
-        if !exp.is_empty()
-            && !(exp.len() >= 2 && exp[0] == 1 && exp[1] > 0 && exp[1] <= i64::from(i32::MAX))
+        if !(exp.is_empty()
+            || (exp.len() >= 2 && exp[0] == 1 && exp[1] > 0 && exp[1] <= i64::from(i32::MAX)))
         {
             report
                 .errors

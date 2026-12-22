@@ -14,7 +14,7 @@ use prost::Message;
 use rand::RngCore;
 use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey, EncodeRsaPublicKey};
 use rsa::pkcs8::LineEnding;
-use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
+use rsa::{Oaep, PrivateKey, PublicKey};
 use sha1::Sha1;
 
 pub use ro3_proto::phonest::EncryptKey;
@@ -128,7 +128,7 @@ impl StreamConverter {
 
 /// The server's gate RSA key pair and the `EncryptKey` handshake.
 pub struct GateCrypto {
-    private: RsaPrivateKey,
+    private: PrivateKey,
     public_pem: String,
 }
 
@@ -141,18 +141,18 @@ impl GateCrypto {
         let private = if private_path.exists() {
             ro3_private_files::restrict_private_file_if_exists(&private_path)?;
             let pem = std::fs::read_to_string(&private_path)?;
-            let key = RsaPrivateKey::from_pkcs1_pem(&pem)?;
+            let key = PrivateKey::from_pkcs1_pem(&pem)?;
             key.validate()?;
             key
         } else {
-            let mut rng = rand::thread_rng();
-            let key = RsaPrivateKey::new(&mut rng, 2048)?;
+            let mut rng = getrandom::SysRng;
+            let key = PrivateKey::new(&mut rng, 2048)?;
             let pem = key.to_pkcs1_pem(LineEnding::LF)?;
             ro3_private_files::write_private_file_atomic(&private_path, pem.as_bytes())?;
             tracing::info!(path = %private_path.display(), "generated a new gate RSA key");
             key
         };
-        let public = RsaPublicKey::from(&private);
+        let public = PublicKey::from(&private);
         let public_pem = public.to_pkcs1_pem(LineEnding::LF)?.to_string();
         ro3_private_files::write_private_file_atomic(
             &dir.join("gate_rsa_public.pem"),
@@ -182,7 +182,7 @@ impl GateCrypto {
     ) -> Result<Vec<u8>, CryptoError> {
         let plain = self
             .private
-            .decrypt(Oaep::new::<Sha1>(), &key_string.key_string)
+            .decrypt(Oaep::<Sha1>::new(), &key_string.key_string)
             .map_err(|_| CryptoError::Decrypt)?;
         let key = EncryptKey::decode(plain.as_slice()).map_err(|_| CryptoError::Malformed)?;
         if key.token != expected_token {
@@ -199,17 +199,15 @@ impl GateCrypto {
         &self,
         key: &[u8],
         token: i64,
-        mut rng: impl RngCore + rand::CryptoRng,
     ) -> Result<EncryptKeyString, CryptoError> {
-        let public = RsaPublicKey::from(&self.private);
+        let public = PublicKey::from(&self.private);
         let envelope = EncryptKey {
             head_padding: vec![0; 8],
             key: key.to_vec(),
             token,
             tail_padding: vec![0; 8],
         };
-        let ciphertext =
-            public.encrypt(&mut rng, Oaep::new::<Sha1>(), &envelope.encode_to_vec())?;
+        let ciphertext = public.oaep_encrypt::<Sha1>(&envelope.encode_to_vec())?;
         Ok(EncryptKeyString {
             key_string: ciphertext,
         })
@@ -278,9 +276,7 @@ mod tests {
         let crypto = GateCrypto::load_or_create(&dir).unwrap();
         let token = GateCrypto::new_handshake_token();
         let key = b"0123456789abcdefghij".to_vec();
-        let sealed = crypto
-            .seal_session_key(&key, token, rand::thread_rng())
-            .unwrap();
+        let sealed = crypto.seal_session_key(&key, token).unwrap();
         assert_eq!(crypto.open_session_key(&sealed, token).unwrap(), key);
         assert!(matches!(
             crypto.open_session_key(&sealed, token + 1),

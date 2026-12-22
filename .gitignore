@@ -4,6 +4,15 @@
 *.db
 *.db-shm
 *.db-wal
+*.sqlite
+*.sqlite3
+*.pem
+*.key
+*.p12
+*.pfx
+.env
+.env.*
+!.env.example
 /localization/**/report.json
 *.json.tmp
 .DS_Store

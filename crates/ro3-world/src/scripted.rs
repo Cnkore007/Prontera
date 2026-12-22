@@ -1815,7 +1815,7 @@ impl ScriptedScene {
     pub fn clear_policy(&self) -> SceneClearPolicy {
         self.steps
             .last()
-            .map_or_default(|step| step.mechanics.clear_policy)
+            .map_or(Default::default(), |step| step.mechanics.clear_policy)
     }
 
     /// The current step's authored routes. Settlement returns an empty list so

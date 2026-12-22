@@ -18,7 +18,7 @@ members = [
 [workspace.package]
 version = "0.0.2"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "GPL-3.0-or-later"
 authors = ["Prontera contributors"]
 repository = "https://github.com/Cnkore007/Prontera"
@@ -30,6 +30,7 @@ base64 = "0.22"
 bytes = "1"
 csv = "1"
 flate2 = "1"
+getrandom = { version = "0.4", features = ["sys_rng"] }
 hex = "0.4"
 parking_lot = "0.12"
 pbkdf2 = "0.12"
@@ -37,11 +38,11 @@ prost = "0.13"
 prost-types = "0.13"
 rand = "0.8"
 rmpv = "1"
-rsa = "0.9"
-rusqlite = { version = "0.32", features = ["bundled", "serde_json", "chrono"] }
+rsa = "0.10"
+rusqlite = { version = "0.41", features = ["bundled", "serde_json", "chrono"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha1 = "0.10"
+sha1 = "0.11"
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
