@@ -25,7 +25,7 @@ Prontera 是面向 *Ragnarok Online 3: Genesis* 协议的独立 Rust 游戏服�
 - **领土与战备**：区域层级与阶段时钟、持久归属、拍卖/自动竞价、战斗队列、据点占领、战争机器/载具/炮弹/残骸、赛季荣耀榜单与护送运行时。
 - **运维与工具**：SQLite WAL（`synchronous=FULL`）与提交后回复、`/prontera/status`、`/prontera/metrics`、`/prontera/online`、本地化覆盖层校验与导出工具（`l10n`）、无头测试客户端 `prontera-bot` 及 E2E 脚本集。
 
-当前进度与验证边界见 [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)。设计细节见 [docs/architecture.md](docs/architecture.md) 与 [docs/protocol.md](docs/protocol.md)，内容缺口见 [docs/CONTENT_GAP.md](docs/CONTENT_GAP.md) 与 [docs/SCRIPTED_GAPS.md](docs/SCRIPTED_GAPS.md)。
+当前进度与验证边界见 [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)，与 ro3emu 的完整度对比见 [docs/RO3EMU_PARITY_2026-12-22.md](docs/RO3EMU_PARITY_2026-12-22.md)。设计细节见 [docs/architecture.md](docs/architecture.md) 与 [docs/protocol.md](docs/protocol.md)，内容缺口见 [docs/CONTENT_GAP.md](docs/CONTENT_GAP.md) 与 [docs/SCRIPTED_GAPS.md](docs/SCRIPTED_GAPS.md)。
 
 ## 工作区结构
 
