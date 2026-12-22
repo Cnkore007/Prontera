@@ -6,7 +6,7 @@
 
 `crates/ro3-world/src/scripted_scenes.json` 共 12 个重建场景：
 
-- 已进入脚本目录：12 个；其中 1022001 仍会在实际 actor 准入阶段因 companion 失败关闭。
+- 已进入脚本目录：12 个；companion actor 校验、AI 与战斗归属已接入。
 - 目录解析失败关闭：0 个。
 - 已进入目录不等于无条件可玩；实际进入仍由 `validate_scripted_scene` 校验地图、NPC、交互、技能、聊天和 actor 数据。
 
@@ -18,7 +18,7 @@
 | 1000501 | Airship | 已接入 | 无；cannon、飞船巡航、远程 AOI 与 10003 进度已接线 |
 | 1010601 | Royal Palace ball | 已接入 | 无 |
 | 1011301 | Prontera North Gate: Baphomet | 已接入 | 无 |
-| 1022001 | Payon Forest: Eddga, Boya and Wule | 目录已接入，实际准入关闭 | companion actor 校验、AI、归属、击杀信用与死亡不复活 |
+| 1022001 | Payon Forest: Eddga, Boya and Wule | 已接入 | companion AI、玩家优先索敌、归属/击杀信用、Boss 范围命中与死亡不复活已接线；真实客户端表现未验证 |
 | 1051001 | Desert Crossroad | 已接入 | 无 |
 | 3120402 | Culvert: Louie's game | 已接入 | 无 |
 | 3120702 | Pharaoh: Relic and Pharaoh | 已接入 | 无；shelter 已接线 |
@@ -71,18 +71,20 @@
 
 依赖：场景编辑器路线数据、现有 actor/AOI 与普通战斗结算；territory 攻城炮台不直接套用。
 
-### P4：companions — 1022001
+### P4（已完成）：companions — 1022001
 
 上游入口：`RaidTrialsService.Companions.cs`。
 
-需要补齐：
+已补齐：
 
-- companion actor 的独立 AI：索敌、技能选择、追击与回位。
-- 队伍/参与者归属、友敌过滤、伤害与击杀信用。
-- 死亡后不复活、步骤结束清理、Boss 目标切换。
-- 与 AOI、技能命中、任务/副本结算的隔离。
+- [x] companion actor 的严格准入：玩家阵营、怪物模板、自身技能、AI 与无 buff 约束。
+- [x] 独立 AI：最近目标、首个可用技能、冷却/攻击 tick、追击距离、回位与 31081 移动。
+- [x] 参与者归属：优先已加载存活成员，否则首个已加载成员；伤害和击杀走现有奖励/任务提交路径。
+- [x] 怪物反击：玩家目标优先、不可达时放弃、普通攻击与 Boss 范围技能命中 companion。
+- [x] 死亡后不复活，尸体按模板时间离开；步骤推进、通关、离场、断线和实例清理释放运行时。
+- [x] 独立 UID 与 AOI：玩家不能选中 companion，companion 不计入普通怪物波次。
 
-依赖：需要新的 companion runtime 与战斗归属模型，范围最大之一。
+依赖：新增 `scripted_companions` 运行时，复用现有伤害公式、击杀提交、AOI 与步骤生命周期；无数据库 Schema 或 protobuf 字段变更。
 
 ### P5（已完成）：ride/drive + continuesTo — 1000301
 
@@ -110,5 +112,4 @@
 
 ## 建议顺序
 
-1. companions：新建 AI 与归属体系，解锁 1022001。
-2. raid trial / tower：作为独立系统重新切片，不混入上述场景修补。
+1. raid trial / tower：作为独立系统重新切片，不混入上述场景修补。

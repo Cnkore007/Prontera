@@ -16,9 +16,10 @@
 //! helpers map a validated ring interaction through its one action-210 message
 //! to the post-swap Bell slot; ambiguous message/ring mappings fail closed.
 //! `lib.rs` still owns the final step/tick and 32700 wiring for those helpers.
-//! Scenes requiring cannons or companions therefore remain closed. Seek is
-//! driven by a generation-tagged, single-callback
-//! runtime on the world tick; its points complete only the winning lookup.
+//! Companion actors are validated and run by `scripted_companions`; they are
+//! kept separate from ordinary scene actors and monster waves. Seek is driven
+//! by a generation-tagged, single-callback runtime on the world tick; its
+//! points complete only the winning lookup.
 
 use std::collections::{HashMap, HashSet};
 
@@ -374,8 +375,8 @@ pub struct ResolvedActor {
     pub offset: [f32; 2],
 }
 
-/// Validates one actor against client data: known NPCConfig type 1/2, point,
-/// buffs and no companion (companions are a separate system not ported yet).
+/// Validates one ordinary actor against client data: known NPCConfig type 1/2,
+/// point and buffs. Companion actors use `scripted_companions` validation.
 pub fn validate_actor(actor: &SceneActor, resolver: &impl ActorResolver) -> Option<ResolvedActor> {
     if actor.npc <= 0 || actor.point <= 0 || actor.companion {
         return None;
@@ -1899,6 +1900,7 @@ pub struct ScriptedStep {
     pub complete: Vec<Trigger>,
     pub ignore: Vec<Trigger>,
     pub actors: Vec<SceneActor>,
+    pub companions: Vec<SceneActor>,
     pub teleport_after: i64,
     pub fight: Vec<FightSpawn>,
     pub mechanics: StepMechanics,
@@ -2313,7 +2315,13 @@ impl SceneActorWorld for LoopState {
 }
 
 impl LoopState {
-    fn actor_viewers(&self, scene: i64, instance_id: i64, pos: [f32; 3], radius: f32) -> Vec<u64> {
+    pub(crate) fn actor_viewers(
+        &self,
+        scene: i64,
+        instance_id: i64,
+        pos: [f32; 3],
+        radius: f32,
+    ) -> Vec<u64> {
         self.scenes
             .get(&scene)
             .map(|members| {
@@ -2338,7 +2346,7 @@ impl LoopState {
             .unwrap_or_default()
     }
 
-    fn send_actor_aoi_enter(
+    pub(crate) fn send_actor_aoi_enter(
         &mut self,
         scene: i64,
         instance_id: i64,
@@ -4617,7 +4625,16 @@ pub(crate) fn parse_scene(id: Option<i64>, value: &Value) -> Option<ScriptedScen
             return None;
         }
         let mechanics = parse_step_mechanics(value)?;
-        let actors = parse_actors(value.get("actors"))?;
+        let listed_actors = parse_actors(value.get("actors"))?;
+        let actors: Vec<SceneActor> = listed_actors
+            .iter()
+            .filter(|actor| !actor.companion)
+            .cloned()
+            .collect();
+        let companions = listed_actors
+            .into_iter()
+            .filter(|actor| actor.companion)
+            .collect();
         let complete = parse_triggers(value.get("complete"))?;
         let ignore = parse_triggers(value.get("ignore"))?;
         let seek = mechanics.seek.clone();
@@ -4705,6 +4722,7 @@ pub(crate) fn parse_scene(id: Option<i64>, value: &Value) -> Option<ScriptedScen
             complete,
             ignore,
             actors,
+            companions,
             teleport_after: value
                 .get("after")
                 .and_then(|after| after.get("teleport"))
@@ -5472,6 +5490,16 @@ mod tests {
                 alone: false,
                 speed_percent: 150,
             })
+        );
+        let payon = catalog.get(1022001).unwrap();
+        assert!(payon.steps[1].actors.is_empty());
+        assert_eq!(
+            payon.steps[1]
+                .companions
+                .iter()
+                .map(|actor| (actor.npc, actor.point))
+                .collect::<Vec<_>>(),
+            vec![(5300086, 21), (5300087, 23)]
         );
     }
 
@@ -7799,6 +7827,7 @@ mod tests {
                         interaction: false,
                     }],
                     actors: Vec::new(),
+                    companions: Vec::new(),
                     teleport_after: 0,
                     fight: Vec::new(),
                     mechanics: StepMechanics::default(),

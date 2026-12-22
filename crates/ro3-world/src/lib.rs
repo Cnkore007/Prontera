@@ -145,6 +145,7 @@ pub mod rift;
 pub mod router;
 pub mod scripted;
 mod scripted_cannons;
+mod scripted_companions;
 mod scripted_rides;
 #[cfg(test)]
 mod scripted_seek_tests;
@@ -1066,6 +1067,8 @@ struct MonsterUnit {
     moving: Option<WalkSegment>,
     /// The role it fights (`MonsterUnit.Target`); none while roaming or returning.
     target: Option<i64>,
+    /// The allied companion this monster answers when no player holds it.
+    companion_target: Option<u64>,
     /// Each attacker's hatred (`MonsterUnit.ThreatTable`); a fighting monster turns to one
     /// that out-earns its target by `HatredExceedValue`.
     threat: HashMap<i64, Threat>,
@@ -1960,6 +1963,7 @@ struct LoopState {
     scripted_mechanics: scripted::MechanicsRuntime,
     scripted_cannons: HashMap<u64, scripted_cannons::CannonSeat>,
     scripted_flights: HashMap<i64, scripted_cannons::Flight>,
+    scripted_companions: scripted_companions::CompanionRuntime,
     scripted_rides: HashMap<i64, scripted_rides::RideRun>,
     scripted_ride_seats: HashMap<u64, scripted_rides::RideSeat>,
     /// Scenes whose authored spawn groups have been deployed (once per process).
@@ -2125,6 +2129,7 @@ impl LoopState {
             scripted_mechanics: scripted::MechanicsRuntime::default(),
             scripted_cannons: HashMap::new(),
             scripted_flights: HashMap::new(),
+            scripted_companions: scripted_companions::CompanionRuntime::default(),
             scripted_rides: HashMap::new(),
             scripted_ride_seats: HashMap::new(),
             spawned_scenes: HashSet::new(),
@@ -5319,6 +5324,11 @@ impl LoopState {
                     return false;
                 }
             }
+            for companion in &step.companions {
+                if scripted_companions::companion_spawn(data.as_ref(), &map, companion).is_none() {
+                    return false;
+                }
+            }
         }
         true
     }
@@ -5400,6 +5410,16 @@ impl LoopState {
                 instance_id,
                 "scripted actor sync failed; step refused"
             );
+            self.clear_scripted_companions_for_instance(instance_id);
+            return;
+        }
+        if !self.sync_scripted_companions(instance_id, scene, &step.companions) {
+            tracing::error!(
+                scene,
+                instance_id,
+                "scripted companion sync failed; step refused"
+            );
+            self.clear_scripted_companions_for_instance(instance_id);
             return;
         }
         self.instance_scripts
@@ -5890,6 +5910,7 @@ impl LoopState {
             }
         }
         if next >= scene_len {
+            self.clear_scripted_companions_for_instance(instance_id);
             self.send_scripted_guide_event(
                 instance_id,
                 scene,
@@ -6194,6 +6215,7 @@ impl LoopState {
             next_roam_ms,
             moving: None,
             target: None,
+            companion_target: None,
             threat: HashMap::new(),
             hatred: HatredRules::read(self.world_data.data()),
             returning: false,
@@ -6500,6 +6522,7 @@ impl LoopState {
     }
 
     fn clear_instance_actors(&mut self, instance_id: i64) {
+        self.clear_scripted_companions_for_instance(instance_id);
         self.instance_monsters.remove(&instance_id);
         self.monsters
             .retain(|_, unit| unit.instance_id != instance_id);
@@ -6620,6 +6643,7 @@ impl LoopState {
             if let Some(script) = self.instance_scripts.get(&instance_id) {
                 candidates.extend(self.scripted_actor_candidates(scene, &script.actors));
             }
+            candidates.extend(self.scripted_companion_candidates(scene, instance_id));
             candidates.extend(self.guild_challenge_actor_candidates(scene, instance_id));
         }
 
@@ -6644,6 +6668,11 @@ impl LoopState {
             let now = now_ms();
             let mut bases = Vec::new();
             for entity in &selection.entered {
+                if let Some(base) = self.scripted_companion_entity(scene, instance_id, *entity, now)
+                {
+                    bases.push(base);
+                    continue;
+                }
                 if instance_id != 0 {
                     if let Some(actors) = self.guild_challenge_actors.get(&instance_id) {
                         if let Some(actor) = scripted::actor_for_aoi_entity(actors, *entity) {
@@ -7653,6 +7682,7 @@ impl LoopState {
         let now = now_ms();
         self.advance_scripted_rides(now);
         self.advance_scripted_flights(now);
+        self.tick_scripted_companions(now);
         let continuations = self.scripted_mechanics.due_continuations(now);
         for continuation in continuations {
             if self
@@ -8399,7 +8429,22 @@ impl LoopState {
                 .collect();
             let nav = navs.get(&scene).and_then(|nav| nav.as_deref());
             if !unit.scripted_idle {
-                for action in tick_monster(unit, &unit_viewers, &players, nav, now) {
+                let companion_target = unit.companion_target.and_then(|uid| {
+                    self.scripted_companions.get(uid).and_then(|companion| {
+                        (companion.alive()
+                            && companion.scene == unit.scene
+                            && companion.instance_id == unit.instance_id)
+                            .then_some(companion.pos)
+                    })
+                });
+                for action in tick_monster_with_companion(
+                    unit,
+                    &unit_viewers,
+                    &players,
+                    nav,
+                    now,
+                    companion_target,
+                ) {
                     match action {
                         MonsterAction::Movement(message) => {
                             movements.push((scene, unit.instance_id, unit.uid, unit.pos, *message))
@@ -8594,6 +8639,37 @@ impl LoopState {
         else {
             return;
         };
+        if !self.role_owner.contains_key(&hit.target) {
+            let Some(companion) = self.scripted_companions.get(hit.target as u64) else {
+                return;
+            };
+            let instance_id = self
+                .monsters
+                .get(&uid)
+                .map(|unit| unit.instance_id)
+                .unwrap_or(0);
+            if companion.alive()
+                && companion.scene == scene
+                && companion.instance_id == instance_id
+                && distance_xz(
+                    companion.pos,
+                    self.monsters
+                        .get(&uid)
+                        .map_or(companion.pos, |unit| unit.pos),
+                ) <= template.attack_range + 2.0
+            {
+                self.damage_companion(
+                    uid,
+                    companion.uid,
+                    hit.skill,
+                    hit.session_id,
+                    1000002,
+                    true,
+                    crate::now_ms(),
+                );
+            }
+            return;
+        }
         let Some(session_id) = self.role_owner.get(&hit.target).copied() else {
             return;
         };
@@ -9400,6 +9476,33 @@ impl LoopState {
             .row("SkillConfig", i64::from(hit.skill))
             .map(|row| ro3_data::int(row, "_iTargetMax").max(1) as usize)
             .unwrap_or(1);
+        let inside = |pos: [f32; 3]| {
+            let distance = crate::distance_xz(pos, hit.center);
+            let (forward, side) =
+                facing_offset(pos[0] - hit.center[0], pos[2] - hit.center[2], hit.face);
+            match hit.area {
+                ro3_data::boss_skills::BossSkillArea::AroundSelf
+                | ro3_data::boss_skills::BossSkillArea::AroundTarget => {
+                    if let Some(ring) = hit.ring {
+                        distance >= ring.inner - 0.1 && distance <= ring.outer + 0.1
+                    } else {
+                        distance <= hit.radius + 0.1
+                    }
+                }
+                ro3_data::boss_skills::BossSkillArea::Fan => {
+                    distance <= hit.radius + 0.1
+                        && (distance < 0.5
+                            || (f64::from(side.abs())).atan2(f64::from(forward))
+                                <= hit.angle.to_radians() / 2.0)
+                }
+                ro3_data::boss_skills::BossSkillArea::Rect => {
+                    forward >= -0.5
+                        && forward <= hit.radius + 0.1
+                        && side.abs() <= hit.width / 2.0 + 0.1
+                }
+                ro3_data::boss_skills::BossSkillArea::Target => false,
+            }
+        };
         let mut victims = self
             .role_owner
             .iter()
@@ -9410,38 +9513,12 @@ impl LoopState {
                     && role.scene == scene
                     && role.instance_id == instance_id;
                 let distance = crate::distance_xz(role.pos, hit.center);
-                let (forward, side) = facing_offset(
-                    role.pos[0] - hit.center[0],
-                    role.pos[2] - hit.center[2],
-                    hit.face,
-                );
-                let inside = match hit.area {
-                    ro3_data::boss_skills::BossSkillArea::AroundSelf
-                    | ro3_data::boss_skills::BossSkillArea::AroundTarget => {
-                        if let Some(ring) = hit.ring {
-                            distance >= ring.inner - 0.1 && distance <= ring.outer + 0.1
-                        } else {
-                            distance <= hit.radius + 0.1
-                        }
-                    }
-                    ro3_data::boss_skills::BossSkillArea::Fan => {
-                        distance <= hit.radius + 0.1
-                            && (distance < 0.5
-                                || (f64::from(side.abs())).atan2(f64::from(forward))
-                                    <= hit.angle.to_radians() / 2.0)
-                    }
-                    ro3_data::boss_skills::BossSkillArea::Rect => {
-                        forward >= -0.5
-                            && forward <= hit.radius + 0.1
-                            && side.abs() <= hit.width / 2.0 + 0.1
-                    }
-                    ro3_data::boss_skills::BossSkillArea::Target => false,
-                };
-                (present && inside).then_some((*role_id, distance))
+                (present && inside(role.pos)).then_some((*role_id, distance))
             })
             .collect::<Vec<_>>();
         victims.sort_by(|left, right| left.1.total_cmp(&right.1));
         victims.truncate(target_limit);
+        let player_hits = victims.len();
         for (role_id, _) in victims {
             self.apply_monster_skill_hit(
                 uid,
@@ -9457,6 +9534,30 @@ impl LoopState {
                 break;
             }
             self.push_boss_player(uid, &boss_skill, role_id, crate::now_ms());
+        }
+        let mut companions = self
+            .scripted_companions
+            .units(instance_id)
+            .filter(|companion| {
+                companion.alive() && companion.scene == scene && inside(companion.pos)
+            })
+            .map(|companion| (crate::distance_xz(companion.pos, hit.center), companion.uid))
+            .collect::<Vec<_>>();
+        companions.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)));
+        companions.truncate(target_limit.saturating_sub(player_hits));
+        for (_, companion_uid) in companions {
+            self.damage_companion(
+                uid,
+                companion_uid,
+                hit.skill,
+                hit.session_id,
+                1000002,
+                boss_skill.damages,
+                crate::now_ms(),
+            );
+            if !self.boss_cast_current(uid, hit.cast_serial) {
+                break;
+            }
         }
     }
 
@@ -11292,6 +11393,7 @@ impl LoopState {
                 remove_at_ms: now + u64::from(template.body_remain_ms) + 200,
             };
             unit.target = None;
+            unit.companion_target = None;
             unit.returning = false;
             unit.pending_hits.clear();
             unit.pending_boss_hits.clear();
@@ -23162,6 +23264,7 @@ struct SwingAction {
 /// One monster's tick (`MonsterService.Tick`, without pets, marches, skills, slow effects
 /// and death): walk in progress, fight, return, then roam. `viewers` are the roles that can
 /// see it and `players` resolves the role it fights.
+#[cfg(test)]
 fn tick_monster(
     unit: &mut MonsterUnit,
     viewers: &[i64],
@@ -23169,10 +23272,41 @@ fn tick_monster(
     nav: Option<&NavGrid>,
     now: u64,
 ) -> Vec<MonsterAction> {
+    tick_monster_inner(unit, viewers, players, nav, now, None)
+}
+
+fn tick_monster_with_companion(
+    unit: &mut MonsterUnit,
+    viewers: &[i64],
+    players: &HashMap<i64, PlayerView>,
+    nav: Option<&NavGrid>,
+    now: u64,
+    companion_target: Option<[f32; 3]>,
+) -> Vec<MonsterAction> {
+    tick_monster_inner(unit, viewers, players, nav, now, companion_target)
+}
+
+fn tick_monster_inner(
+    unit: &mut MonsterUnit,
+    viewers: &[i64],
+    players: &HashMap<i64, PlayerView>,
+    nav: Option<&NavGrid>,
+    now: u64,
+    companion_target: Option<[f32; 3]>,
+) -> Vec<MonsterAction> {
     let mut out = Vec::new();
     // A corpse fights no more, roams no more and waits for its scheduled replacement.
     if unit.life != MonsterLife::Alive {
         return out;
+    }
+    if unit.companion_target.is_some() && companion_target.is_none() {
+        unit.companion_target = None;
+        if unit.target.is_none() {
+            if let Some(message) = disengage(unit, nav, now) {
+                out.push(MonsterAction::Movement(Box::new(message)));
+            }
+            return out;
+        }
     }
     if now < unit.busy_until_ms {
         advance_walk(unit, now);
@@ -23189,7 +23323,12 @@ fn tick_monster(
         return out;
     }
     // A monster nobody sees, with nothing in progress, only moves its roam clock on.
-    if viewers.is_empty() && unit.moving.is_none() && unit.target.is_none() && !unit.returning {
+    if viewers.is_empty()
+        && unit.moving.is_none()
+        && unit.target.is_none()
+        && unit.companion_target.is_none()
+        && !unit.returning
+    {
         if now >= unit.next_roam_ms && unit.template.roam_distance > 0.0 {
             schedule_roam(unit, now);
         }
@@ -23226,6 +23365,81 @@ fn tick_monster(
         let target = target.expect("checked just above").pos;
         out.extend(fight(unit, nav, target_id, target, now));
         return out;
+    }
+    if unit.companion_target.is_some() {
+        let target = companion_target.expect("companion target checked above");
+        if out_of_leash(unit, target) {
+            unit.companion_target = None;
+            if let Some(message) = disengage(unit, nav, now) {
+                out.push(MonsterAction::Movement(Box::new(message)));
+            }
+            return out;
+        }
+        if !unit.returning
+            && !viewers.is_empty()
+            && looks_around(now, unit.uid)
+            && unit.template.aggressive
+            && (unit.combat.speed_cm != 0 || unit.template.attack_range > 0.0)
+        {
+            if let Some(target_id) = nearest_target(unit, viewers, players) {
+                engage(unit, target_id, now);
+                return out;
+            }
+        }
+        unit.returning = false;
+        let distance = distance_xz(unit.pos, target);
+        if distance <= unit.template.attack_range + REACH_SLACK {
+            if unit.moving.is_some() {
+                unit.moving = None;
+                out.push(MonsterAction::Movement(Box::new(monster_stop(unit, now))));
+            }
+            if !unit.control.forbid_attack && now >= unit.next_swing_ms {
+                let aspd = (unit.combat.base_aspd as f64 / 100.0).clamp(0.1, 5.0);
+                let interval = ((f64::from(unit.template.swing_interval_ms)) / aspd)
+                    .round()
+                    .max(1.0) as u64;
+                unit.next_swing_ms = now + interval;
+                unit.face = facing_angle(unit.pos[0], unit.pos[2], target[0], target[2]);
+                out.push(MonsterAction::Swing(SwingAction {
+                    target: unit
+                        .companion_target
+                        .expect("companion target checked above")
+                        as i64,
+                    skill: unit.template.normal_attack,
+                    target_pos: target,
+                    face: unit.face,
+                    skill_ms: unit.template.skill_ms,
+                    hit_point_ms: unit.template.hit_point_ms,
+                }));
+            }
+            return out;
+        }
+        if unit.combat.speed_cm <= 0 {
+            unit.companion_target = None;
+        } else {
+            if unit.moving.is_none() || now >= unit.next_chase_ms {
+                if let Some(message) = next_detour_leg(unit, nav, target[0], target[2], now) {
+                    return vec![MonsterAction::Movement(Box::new(message))];
+                }
+                unit.next_chase_ms = now + CHASE_REPATH_MS;
+                let go = MAX_SEGMENT.min(distance - unit.template.attack_range * APPROACH_SHARE);
+                if go > MIN_CHASE_STEP {
+                    let to = [
+                        unit.pos[0] + (target[0] - unit.pos[0]) / distance * go,
+                        unit.pos[1],
+                        unit.pos[2] + (target[2] - unit.pos[2]) / distance * go,
+                    ];
+                    if let Some(message) = walk_to(unit, nav, to, 1.0, now) {
+                        return vec![MonsterAction::Movement(Box::new(message))];
+                    }
+                    return walk_around(unit, nav, target[0], target[2], now)
+                        .map(|message| MonsterAction::Movement(Box::new(message)))
+                        .into_iter()
+                        .collect();
+                }
+            }
+            return out;
+        }
     }
     // Aggressive monsters look for a player on every fourth 50 ms tick, staggered by uid.
     if !viewers.is_empty()
@@ -31728,6 +31942,7 @@ mod tests {
             }],
             ignore: Vec::new(),
             actors: Vec::new(),
+            companions: Vec::new(),
             teleport_after: 0,
             fight: Vec::new(),
             mechanics: scripted::StepMechanics {
@@ -32095,6 +32310,7 @@ mod tests {
                             offset: [0.0, 0.0],
                             companion: false,
                         }],
+                        companions: Vec::new(),
                         teleport_after: 0,
                         fight: vec![scripted::FightSpawn {
                             npc: 150003,
@@ -32475,6 +32691,7 @@ mod tests {
                 offset: [0.0, 0.0],
                 companion: false,
             }],
+            companions: Vec::new(),
             teleport_after: 0,
             fight: Vec::new(),
             mechanics: scripted::StepMechanics {
@@ -32627,6 +32844,7 @@ mod tests {
             }],
             ignore: Vec::new(),
             actors: Vec::new(),
+            companions: Vec::new(),
             teleport_after: 0,
             fight: Vec::new(),
             mechanics: scripted::StepMechanics {
@@ -32755,6 +32973,7 @@ mod tests {
             }],
             ignore: Vec::new(),
             actors: Vec::new(),
+            companions: Vec::new(),
             teleport_after: 0,
             fight: Vec::new(),
             mechanics: scripted::StepMechanics {
@@ -33702,6 +33921,7 @@ mod tests {
             }],
             ignore: Vec::new(),
             actors: vec![actor],
+            companions: Vec::new(),
             teleport_after: 0,
             fight: Vec::new(),
             mechanics: scripted::StepMechanics::default(),
@@ -33824,6 +34044,7 @@ mod tests {
                 complete: Vec::new(),
                 ignore: Vec::new(),
                 actors: Vec::new(),
+                companions: Vec::new(),
                 teleport_after: 0,
                 fight: Vec::new(),
                 mechanics,
@@ -39388,6 +39609,7 @@ mod tests {
             next_roam_ms: 0,
             moving: None,
             target: None,
+            companion_target: None,
             threat: HashMap::new(),
             hatred: HatredRules {
                 exceed_bp: 3000,

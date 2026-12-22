@@ -4148,6 +4148,7 @@ async fn reconnect_baseline_resets_stale_entities_and_always_syncs_empty_buffs()
         next_roam_ms: 0,
         moving: None,
         target: None,
+        companion_target: None,
         threat: HashMap::new(),
         hatred: HatredRules {
             exceed_bp: 3000,

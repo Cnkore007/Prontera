@@ -12,6 +12,7 @@
 
 ### Added
 
+- Scripted dungeon companions for `1022001`, including independent target/search/attack AI, participant kill credit, monster retaliation, Boss area hits, AOI isolation, cleanup, and permanent death.
 - Scripted dungeon ride/drive and scene continuation for `1000301`, including route interpolation, alone carrier re-show, vehicle seat/3C/carry synchronization, driver region sampling, exit delay, and `continuesTo`.
 - GitHub Actions CI for formatting, shell syntax, Clippy, and workspace tests.
 - Dependabot configuration for Cargo and GitHub Actions dependencies, plus `cargo audit` in CI.
