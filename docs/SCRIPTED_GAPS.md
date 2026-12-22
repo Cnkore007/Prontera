@@ -103,13 +103,27 @@
 
 依赖：guides 路线模型、场景 actor/AOI 与既有场景续接。无数据库 Schema 或 protobuf 字段变更；真实客户端显示与手感仍需单独验证。
 
+### P6（第一切片已完成）：raid trial — Nasha Dance test
+
+上游入口：`RaidTrialsService.RaidTrials.cs`、`RaidTrialVerdict.cs` 与 `Reconstructed/raid-trials.json` 的 `nasha`。
+
+已补齐：
+
+- [x] 多人副本 Boss 生成后按 NPC 启用支持的 raid 脚本；Boss 进入战斗 25 秒后触发一次 trial。
+- [x] 每名已加载存活玩家一个 type-4 Circle-Stepping Magic Circle，从 601–623 稳定随机抽取并限制 1–10 个。
+- [x] 4618/4611 提示与 `${1}` 秒级倒计时；Boss 在 15 秒窗口内 hold 并播放 14744200。
+- [x] 窗口结束时按 2 米半径判定 `stand`：圈内玩家获得 30 秒 Perfect State 14742501 与 4616，圈外玩家受到 35% 最大生命的 14740500 伤害与 4615。
+- [x] trial 专属技能从普通 Boss 轮转排除；圈点接入 AOI 进入/离开/重同步，玩家离开战斗或实例清理时无判定撤销并释放对象。
+
+边界：当前仅加载并执行 Nasha 的单个 `stand` trial；其余 15 个 raid 脚本和 49 个 trial 未启用，未实现规则失败关闭。无数据库 Schema 或 protobuf 字段变更；真实客户端表现仍未验证。
+
 ## 独立大项
 
 以下不属于 12 个重建脚本场景，但仍在副本 backlog：
 
-- raid trial：`RaidTrialsService.*` 约 3000 行，包含 shelter、cannon、companions、spin、sweep、bonds、links、charge、waves 等完整战斗玩法。
+- raid trial：已接入 Nasha `stand` 第一切片；`RaidTrialsService.*` 其余 shelter、spin、sweep、bonds、links、charge、waves、compose 等完整战斗玩法仍待移植。
 - tower：`TowerService.*` 与 `TowerPetUnit`，包含楼层、宠物、属性压制和持久化进度。
 
 ## 建议顺序
 
-1. raid trial / tower：作为独立系统重新切片，不混入上述场景修补。
+1. 继续 raid trial：优先静态 avoid/spread/shelter 与占位/击杀规则，再补移动和组合机制；tower 保持独立切片。

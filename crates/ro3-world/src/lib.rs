@@ -137,6 +137,7 @@ pub mod mvp;
 pub mod npc;
 pub mod party;
 pub mod progression;
+mod raid_trials;
 pub mod reconnect;
 #[cfg(test)]
 mod reconnect_tests;
@@ -1961,6 +1962,7 @@ struct LoopState {
     melody_lope_air: HashMap<u64, u64>,
     melody_lope_form: HashSet<u64>,
     scripted_mechanics: scripted::MechanicsRuntime,
+    raid_trials: HashMap<i64, raid_trials::RaidTrialRuntime>,
     scripted_cannons: HashMap<u64, scripted_cannons::CannonSeat>,
     scripted_flights: HashMap<i64, scripted_cannons::Flight>,
     scripted_companions: scripted_companions::CompanionRuntime,
@@ -2127,6 +2129,7 @@ impl LoopState {
             melody_lope_air: HashMap::new(),
             melody_lope_form: HashSet::new(),
             scripted_mechanics: scripted::MechanicsRuntime::default(),
+            raid_trials: HashMap::new(),
             scripted_cannons: HashMap::new(),
             scripted_flights: HashMap::new(),
             scripted_companions: scripted_companions::CompanionRuntime::default(),
@@ -5107,6 +5110,7 @@ impl LoopState {
             -1,
             0,
         );
+        self.start_raid_trials_for_boss(instance_id, scene, unit.uid, npc_id);
         self.instance_waves.insert(instance_id, usize::MAX);
         info!(
             scene,
@@ -6188,12 +6192,15 @@ impl LoopState {
         // Resolve once per spawn. `None` is the cached non-Boss sentinel, so the
         // per-tick path never rebuilds BossSkillSets for ordinary monsters.
         let boss_options = ro3_data::boss_skills::BossSkillOptions::default();
-        let boss_book =
+        let mut boss_book =
             ro3_data::boss_skills::BossSkillSets::new(self.world_data.data(), boss_options)
                 .for_npc(
                     i64::from(template.npc_id),
                     i64::from(template.normal_attack),
                 );
+        boss_book = boss_book
+            .map(|book| raid_trials::exclude_trial_skills(book, template.npc_id))
+            .filter(|book| !book.skills.is_empty());
         let boss_skills = boss_skills::phase_opener_for(boss_book.clone(), boss_options);
         let boss_rotation = boss_book.and_then(|book| {
             boss_skills::BossRotation::new(book, boss_options, self.world_data.data())
@@ -6522,6 +6529,7 @@ impl LoopState {
     }
 
     fn clear_instance_actors(&mut self, instance_id: i64) {
+        self.clear_raid_trials_for_instance(instance_id, crate::now_ms());
         self.clear_scripted_companions_for_instance(instance_id);
         self.instance_monsters.remove(&instance_id);
         self.monsters
@@ -6643,6 +6651,7 @@ impl LoopState {
             if let Some(script) = self.instance_scripts.get(&instance_id) {
                 candidates.extend(self.scripted_actor_candidates(scene, &script.actors));
             }
+            candidates.extend(self.raid_trial_candidates(scene, instance_id));
             candidates.extend(self.scripted_companion_candidates(scene, instance_id));
             candidates.extend(self.guild_challenge_actor_candidates(scene, instance_id));
         }
@@ -6668,6 +6677,10 @@ impl LoopState {
             let now = now_ms();
             let mut bases = Vec::new();
             for entity in &selection.entered {
+                if let Some(base) = self.raid_trial_entity(scene, instance_id, *entity, now) {
+                    bases.push(base);
+                    continue;
+                }
                 if let Some(base) = self.scripted_companion_entity(scene, instance_id, *entity, now)
                 {
                     bases.push(base);
@@ -7682,6 +7695,7 @@ impl LoopState {
         let now = now_ms();
         self.advance_scripted_rides(now);
         self.advance_scripted_flights(now);
+        self.tick_raid_trials(now);
         self.tick_scripted_companions(now);
         let continuations = self.scripted_mechanics.due_continuations(now);
         for continuation in continuations {
@@ -9590,6 +9604,32 @@ impl LoopState {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn apply_monster_skill_hit_with_max_hp_basis_points(
+        &mut self,
+        uid: i64,
+        template: &MonsterTemplate,
+        skill_id: i32,
+        target_role_id: i64,
+        session_id: i64,
+        max_hp_basis_points: u32,
+        debuffs: MonsterDebuffMode,
+    ) {
+        self.apply_monster_skill_hit_routed_with_damage(
+            uid,
+            template,
+            skill_id,
+            target_role_id,
+            session_id,
+            1000002,
+            true,
+            debuffs,
+            uid,
+            true,
+            Some(max_hp_basis_points),
+        );
+    }
+
     /// Same hit with an explicit packet source and victim-viewer routing for ground
     /// objects, whose `31101` source is the object rather than the damaging boss.
     #[allow(clippy::too_many_arguments)]
@@ -9605,6 +9645,36 @@ impl LoopState {
         debuffs: MonsterDebuffMode,
         source_id: i64,
         target_viewers: bool,
+    ) {
+        self.apply_monster_skill_hit_routed_with_damage(
+            uid,
+            template,
+            skill_id,
+            target_role_id,
+            session_id,
+            show_point,
+            damages,
+            debuffs,
+            source_id,
+            target_viewers,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_monster_skill_hit_routed_with_damage(
+        &mut self,
+        uid: i64,
+        template: &MonsterTemplate,
+        skill_id: i32,
+        target_role_id: i64,
+        session_id: i64,
+        show_point: i32,
+        damages: bool,
+        debuffs: MonsterDebuffMode,
+        source_id: i64,
+        target_viewers: bool,
+        max_hp_basis_points: Option<u32>,
     ) {
         let Some(unit) = self.monsters.get(&uid).filter(|unit| {
             unit.life == MonsterLife::Alive
@@ -9643,14 +9713,23 @@ impl LoopState {
         let defender = defender_stats(&role.properties);
         let correction = skill.map_or(0.0, |skill| element_factor(data, skill.element, 1));
         let (damage, result) = if damages {
-            monster_combat_hit_damage(
-                &combat,
-                &template,
-                skill,
-                &defender,
-                HitRolls::roll(),
-                correction,
-            )
+            if let Some(basis_points) = max_hp_basis_points {
+                let max_hp = property_value(&role.properties, attr::MAX_HP).max(1);
+                let damage =
+                    (((i128::from(max_hp) * i128::from(basis_points.min(10_000))) / 10_000)
+                        .clamp(0, i128::from(max_hp)) as i64)
+                        .max(1);
+                (damage, DamageHitResult::Normal)
+            } else {
+                monster_combat_hit_damage(
+                    &combat,
+                    &template,
+                    skill,
+                    &defender,
+                    HitRolls::roll(),
+                    correction,
+                )
+            }
         } else {
             (0, DamageHitResult::Normal)
         };

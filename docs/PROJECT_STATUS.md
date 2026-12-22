@@ -17,6 +17,7 @@
 - 脚本化 cannon 已接入，`1000501 Airship` 进入目录；登炮、离炮、开火、飞船巡航、远程 AOI 与 10003 击杀进度均有自动化覆盖。
 - 脚本化 ride/drive 已接入，`1000301 Bobo and the Deniro` 进入目录；alone 路线、座位/3C/carry、驾驶区域采样、下车延迟与 `continuesTo=1000401` 均有自动化覆盖。
 - 脚本化 companions 已接入，`1022001 Payon Forest` 的友方 NPC 具备独立 AI、玩家优先索敌、击杀信用、Boss 范围命中与死亡不复活；真实客户端表现仍未验证。
+- raid trial 第一切片已接入：Nasha `Dance test` 在多人副本 Boss 战斗中生成计时圈点，执行成功 buff、失败 35% 最大生命伤害与演出/清理；其余 raid trial 规则未启用。
 - 首章 `101000 → 102016` 的 24 个任务已形成服务端闭环并测试到首次转职；真实导出首章审计零错误，但仍有 3 个客户端追踪点和 2 个任务材料来源缺口，未宣称真实客户端完整跑通。
 - 已修复 v0.0.2 反馈中的公会创建不扣展示材料、队伍标记未接线和野外 MVP 简报缺失/无复活倒计时；相关协议与重连路径已补自动化覆盖。
 - “已实现”仅表示当前服务端与加密协议路径形成闭环，不等于完整上游 parity 或真实客户端显示兼容。
@@ -42,6 +43,7 @@
 | Ilmata / Guild Challenge | 管理、单场景战斗、Whale 迁移与 Melody 90% Harp 已实现 | Melody 30% Opening Movement、声刃、水墙/漩涡、15% 末段、Shadow/Almagia、ChaosCourt、剧情/大厅与拍卖分红未完成 |
 | Boss 技能 | 普通轮转、show 时间轴、增益、召唤、地面物、预警、环带与位移子集已实现 | 仍使用 `HitEffect` 回退，完整 EffectData 表现未移植 |
 | 脚本化副本 | 12 个重建场景全部进入目录；guides、cannon、飞船巡航、远程 AOI、ride/drive、companions 与续关已实现 | 真实客户端 companion 战斗、ride 手感与显示未验证 |
+| Raid trial | Nasha `Dance test` 的 Boss 触发、计时圈点、提示、演出、成功 buff、失败百分比伤害与清理已实现 | 其余 15 个脚本、49 个 trial 与真实客户端表现未验证 |
 | 本地化与客户端数据 | 脚手架、校验和只读审计已完成 | 仓库不包含官方素材、导出数据、密钥或运行数据库 |
 
 更细的待办见 [CONTENT_GAP.md](CONTENT_GAP.md) 与 [SCRIPTED_GAPS.md](SCRIPTED_GAPS.md)。
@@ -56,6 +58,7 @@
 | `cargo audit` | 通过；保留 5 条既有警告（1 条 unmaintained、4 条 yanked） |
 | `cargo test --workspace` | 1108 passed，0 failed |
 | `cargo test --workspace` | 1114 passed，0 failed |
+| `cargo test --workspace` | 1123 passed，0 failed |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过，零警告 |
 | `cargo fmt --all -- --check` | 通过 |
 | `cargo audit` | 通过；5 条既有警告（chrono 未维护与 4 个 yanked 依赖） |
@@ -64,6 +67,7 @@
 | `bash scripts/e2e.sh` | 通过，25 条 kill receipts；包含重启与崩溃恢复 |
 | `bash scripts/e2e-party.sh` | 通过，覆盖队伍标记同步与重连恢复 |
 | `bash scripts/e2e-guild.sh` | 通过，覆盖公会创建与扣费 |
+| `bash scripts/e2e-dungeons.sh` | 通过；私人副本、多人 Boss、共享实例与返回路径 |
 
 测试主要使用合成配置与加密协议机器人；真实客户端的完整显示和玩法兼容性仍需单独验证。
 
@@ -78,6 +82,7 @@
 - `1000501` 已解锁；guides/cannon 新增 9 个自动化测试，覆盖数据解析、严格规则、远程 AOI、Maya/Airship 实际准入、炮座协议与飞船进度。
 - `1000301` 已解锁；新增路线几何、alone 清 buff/重显、Vehicle 座位/3C/carry、换座/朝向、驾驶区域采样、下车延迟、续关和清理测试。
 - `1022001` 已解锁；新增 companion 准入、AI/冷却/回位、AOI/不可选中、玩家优先索敌、击杀信用、怪物反击、死亡不复活与清理测试。
+- Nasha raid trial 已接入；新增目录/技能排除、Boss 生成入口、type-4 圈点、倒计时、AOI 重同步、成功/失败判定、中断与缺数据失败关闭测试。
 - 首章任务补齐根任务退役前置、type 18 自动接受、装备品质目标、提交材料原子扣除与严格后代职业转职判定；场景 `m_kTaskPoints` 并入地图点集和任务 NPC 距离校验。
 - 对导出中缺失几何的主线客户端剧情对话使用严格身份回退；审计区分客户端/服务器动作，UI 追踪动作与追踪点缺失仅保留告警，不再误判服务端不支持。
 
@@ -98,7 +103,7 @@
 2. 补 Rift 三客户端加密 Boss/奖励 E2E，验证多人 readiness、私有房间、结算与重启补发。
 3. 完成 Mock Battle 战场生成与计分，或继续明确维持非可玩壳。
 4. 对齐 Guild Challenge 最新增量：Melody 30% Opening Movement、声刃、水墙/漩涡与 ChaosCourt，再补剧情/大厅和拍卖分红。
-5. 按 `SCRIPTED_GAPS.md` 将 raid trial 与 tower 作为独立系统重新切片。
+5. 按 `SCRIPTED_GAPS.md` 继续补齐 raid trial 静态规则，再将 tower 作为独立系统切片。
 
 ## 结构债
 
