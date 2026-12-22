@@ -179,6 +179,7 @@ bash scripts/e2e.sh
 - 提交前完成格式、Clippy、测试和相关 E2E 验证。
 - 协议、数据库 Schema、世界循环改动必须补充回归测试和文档。
 - 合并、打 tag、发布 Release、部署生产环境由维护者确认。
+- Issues 自动分诊默认只读，安装与运行方式见 [docs/ISSUE_TRIAGE.md](docs/ISSUE_TRIAGE.md)。
 
 ## 📚 文档
 
@@ -194,6 +195,7 @@ bash scripts/e2e.sh
 | [SCRIPTED_GAPS.md](docs/SCRIPTED_GAPS.md) | 脚本副本剩余事项 |
 | [AGENTS.md](AGENTS.md) | Agent 工作规则 |
 | [SECURITY.md](SECURITY.md) | 安全报告与支持版本 |
+| [ISSUE_TRIAGE.md](docs/ISSUE_TRIAGE.md) | 本地 Agent 自动阅读与分诊 Issues |
 
 ## 📄 许可
 

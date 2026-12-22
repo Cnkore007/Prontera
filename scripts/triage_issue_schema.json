@@ -1,0 +1,68 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "category": {
+      "type": "string",
+      "enum": ["bug", "question", "feature", "duplicate", "security", "invalid", "other"]
+    },
+    "needs_fix": {
+      "type": "boolean"
+    },
+    "confidence": {
+      "type": "string",
+      "enum": ["low", "medium", "high"]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "suggested_area": {
+      "type": "string",
+      "enum": [
+        "protocol",
+        "crypto",
+        "database",
+        "world",
+        "http",
+        "localization",
+        "build-ci",
+        "docs",
+        "security",
+        "other"
+      ]
+    },
+    "reproduction_quality": {
+      "type": "string",
+      "enum": ["none", "partial", "clear"]
+    },
+    "risk": {
+      "type": "string",
+      "enum": ["low", "medium", "high"]
+    },
+    "next_action": {
+      "type": "string",
+      "enum": [
+        "ignore",
+        "answer",
+        "investigate",
+        "prepare_fix",
+        "escalate_security",
+        "needs_human"
+      ]
+    }
+  },
+  "required": [
+    "category",
+    "needs_fix",
+    "confidence",
+    "summary",
+    "reason",
+    "suggested_area",
+    "reproduction_quality",
+    "risk",
+    "next_action"
+  ]
+}

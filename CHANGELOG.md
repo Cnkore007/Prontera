@@ -11,6 +11,8 @@
 - Security policy, private vulnerability reporting guidance, and Agent collaboration rules.
 - Copilot repository instructions and a pull request checklist for validation and security review.
 - Expanded `.gitignore` coverage for private keys, environment files, and SQLite databases.
+- Added read-only local GitHub Issues triage with Codex classification and optional launchd scheduling.
+- Added Python syntax and unit checks for issue-triage tooling to CI.
 
 ### Changed
 

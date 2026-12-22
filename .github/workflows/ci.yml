@@ -45,6 +45,11 @@ jobs:
             bash -n "$file"
           done
 
+      - name: Check Python tooling
+        run: |
+          python3 -m py_compile scripts/triage_issues.py scripts/install_issue_triage.py
+          python3 -m unittest discover -s scripts/tests -v
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 

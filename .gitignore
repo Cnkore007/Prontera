@@ -18,3 +18,5 @@
 .DS_Store
 /dist
 mono_crash.*.json
+__pycache__/
+*.pyc
