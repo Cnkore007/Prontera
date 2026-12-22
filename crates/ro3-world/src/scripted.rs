@@ -39,6 +39,8 @@ use crate::{msg_id, LoopState};
 /// own UID namespace below 2^53 so a 32700 on them never reaches world NPCs.
 pub const SCENE_ACTOR_UID_BASE: u64 = 1 << 47;
 pub const SCENE_ACTOR_UID_LIMIT: u64 = SCENE_ACTOR_UID_BASE << 1;
+/// `LC_DunGeon_VarDefine` PGuideWayList: scene-editor routes the client draws.
+pub const GUIDE_WAY_VAR: i32 = 10021;
 
 pub fn is_scene_actor_uid(uid: u64) -> bool {
     (SCENE_ACTOR_UID_BASE..SCENE_ACTOR_UID_LIMIT).contains(&uid)
@@ -252,12 +254,21 @@ pub struct Seek {
 /// the terminal step by [`parse_scene`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StepMechanics {
+    /// `None`: the scene does not author per-step routes; `Some([])`: hide all.
+    pub guides: Option<Vec<i64>>,
+    pub cannon: Option<Cannon>,
     pub slide: Option<Slide>,
     pub shuffle: Option<Shuffle>,
     pub reaction: Option<StepReaction>,
     pub shelter: Option<Shelter>,
     pub seek: Option<Seek>,
     pub clear_policy: SceneClearPolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cannon {
+    pub interaction: i64,
+    pub fire: i32,
 }
 
 /// A scene-editor point plus the actor's authored placement offset.
@@ -294,6 +305,9 @@ pub trait ActorResolver {
     fn npc_type(&self, npc: i32) -> Option<i64>;
     fn has_point(&self, point: i64) -> bool;
     fn has_buff(&self, buff: i32) -> bool;
+    fn has_guide_route(&self, _route: i64) -> bool {
+        false
+    }
 
     /// Scene-editor point placement for runtime sync. Resolvers that only model
     /// validation can leave this as `None`; runtime sync then fails closed.
@@ -523,12 +537,22 @@ pub fn validate_step_mechanics(
     mechanics: &StepMechanics,
     resolver: &impl ActorResolver,
 ) -> bool {
+    let guides_valid = mechanics.guides.as_ref().is_none_or(|routes| {
+        routes
+            .iter()
+            .all(|route| *route > 0 && resolver.has_guide_route(*route))
+    });
+    let cannon_valid = mechanics.cannon.as_ref().is_none_or(|cannon| {
+        cannon.interaction > 0 && cannon.fire > 0 && resolver.has_skill(cannon.fire)
+    });
     let seek_conflict = mechanics.seek.is_some()
         && (mechanics.slide.is_some()
             || mechanics.shuffle.is_some()
             || mechanics.reaction.is_some()
             || mechanics.shelter.is_some());
-    !seek_conflict
+    guides_valid
+        && cannon_valid
+        && !seek_conflict
         && mechanics
             .slide
             .as_ref()
@@ -1742,6 +1766,7 @@ pub fn match_scripted_trigger(
 pub struct FightSpawn {
     pub npc: i32,
     pub point: i64,
+    pub route: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1767,6 +1792,12 @@ pub struct ScriptedScene {
 }
 
 impl ScriptedScene {
+    pub fn has_step_guides(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| step.mechanics.guides.is_some())
+    }
+
     /// The authored delay between the terminal completion and scene transition.
     pub fn continue_after_ms(&self) -> u64 {
         self.steps
@@ -1785,6 +1816,26 @@ impl ScriptedScene {
         self.steps
             .last()
             .map_or_default(|step| step.mechanics.clear_policy)
+    }
+
+    /// The current step's authored routes. Settlement returns an empty list so
+    /// the client removes the arrows; the caller decides whether the scene has
+    /// any routes and is eligible for solo guide arrows.
+    pub fn guide_routes(&self, step: usize, settled: bool) -> Option<Vec<i64>> {
+        if settled {
+            return Some(Vec::new());
+        }
+        if !self.has_step_guides() {
+            return None;
+        }
+        Some(
+            self.steps
+                .get(step)?
+                .mechanics
+                .guides
+                .clone()
+                .unwrap_or_default(),
+        )
     }
 }
 
@@ -1856,6 +1907,13 @@ impl ActorResolver for LoopActorResolver<'_> {
 
     fn has_point(&self, point: i64) -> bool {
         self.world_data.map(self.scene).points.contains_key(&point)
+    }
+
+    fn has_guide_route(&self, route: i64) -> bool {
+        self.world_data
+            .map(self.scene)
+            .guide_paths
+            .contains_key(&route)
     }
 
     fn has_buff(&self, buff: i32) -> bool {
@@ -4419,7 +4477,7 @@ pub(crate) fn parse_scene(id: Option<i64>, value: &Value) -> Option<ScriptedScen
     let clear_policy = parse_scene_clear_policy(value)?;
     let mut steps = Vec::new();
     for value in value["steps"].as_array()? {
-        let unsupported = ["cannon", "rideAfter", "driveAfter", "companions", "guides"]
+        let unsupported = ["rideAfter", "driveAfter", "companions"]
             .iter()
             .any(|key| value.get(*key).is_some())
             || value
@@ -4481,12 +4539,22 @@ pub(crate) fn parse_scene(id: Option<i64>, value: &Value) -> Option<ScriptedScen
             .into_iter()
             .flatten()
         {
-            if spawn.get("route").is_some() {
-                return None;
-            }
+            let route = match spawn.get("route") {
+                None => None,
+                Some(route) => {
+                    let route = route.as_i64()?;
+                    (route != 0).then_some(route)
+                }
+            };
+            let point = if route.is_some() {
+                spawn.get("point").and_then(Value::as_i64).unwrap_or(0)
+            } else {
+                spawn.get("point")?.as_i64()?
+            };
             fight.push(FightSpawn {
                 npc: i32::try_from(spawn.get("npc")?.as_i64()?).ok()?,
-                point: spawn.get("point")?.as_i64()?,
+                point,
+                route,
             });
         }
         if complete.is_empty() && fight.is_empty() {
@@ -4805,6 +4873,14 @@ pub fn parse_seek(value: &Value) -> Option<Seek> {
 /// fails closed.
 pub fn parse_step_mechanics(value: &Value) -> Option<StepMechanics> {
     value.as_object()?;
+    let guides = match value.get("guides") {
+        None => None,
+        Some(guides) => Some(parse_guides(guides)?),
+    };
+    let cannon = match value.get("cannon") {
+        None => None,
+        Some(cannon) => Some(parse_cannon(cannon)?),
+    };
     let slide = match value.get("slide") {
         None => None,
         Some(slide) => Some(parse_slide(slide)?),
@@ -4826,6 +4902,8 @@ pub fn parse_step_mechanics(value: &Value) -> Option<StepMechanics> {
         Some(seek) => Some(parse_seek(seek)?),
     };
     Some(StepMechanics {
+        guides,
+        cannon,
         slide,
         shuffle,
         reaction,
@@ -4833,6 +4911,45 @@ pub fn parse_step_mechanics(value: &Value) -> Option<StepMechanics> {
         seek,
         clear_policy: SceneClearPolicy::default(),
     })
+}
+
+fn parse_cannon(value: &Value) -> Option<Cannon> {
+    let object = value.as_object()?;
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "interaction" | "fire" | "why"))
+    {
+        return None;
+    }
+    parse_why(value)?;
+    let interaction = value.get("interaction")?.as_i64()?;
+    let fire = json_i32(value.get("fire")?)?;
+    let interaction = i32::try_from(interaction).ok()?;
+    (interaction > 0 && fire > 0).then_some(Cannon {
+        interaction: i64::from(interaction),
+        fire,
+    })
+}
+
+fn parse_guides(value: &Value) -> Option<Vec<i64>> {
+    let object = value.as_object()?;
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "routes" | "why"))
+    {
+        return None;
+    }
+    parse_why(value)?;
+    let mut routes = Vec::new();
+    let mut seen = HashSet::new();
+    for route in value.get("routes")?.as_array()? {
+        let route = route.as_i64()?;
+        if route <= 0 || !seen.insert(route) {
+            return None;
+        }
+        routes.push(route);
+    }
+    Some(routes)
 }
 
 fn parse_reaction(value: &Value) -> Option<StepReaction> {
@@ -4915,6 +5032,7 @@ fn parse_triggers(value: Option<&Value>) -> Option<Vec<Trigger>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[derive(Debug, Clone)]
     struct TestWorld {
@@ -4925,6 +5043,7 @@ mod tests {
         chats: HashSet<i32>,
         skills: HashSet<i32>,
         speeds: HashMap<i32, i32>,
+        guide_routes: HashSet<i64>,
     }
 
     impl ActorResolver for TestWorld {
@@ -4938,6 +5057,10 @@ mod tests {
 
         fn has_buff(&self, buff: i32) -> bool {
             self.buffs.contains(&buff)
+        }
+
+        fn has_guide_route(&self, route: i64) -> bool {
+            self.guide_routes.contains(&route)
         }
 
         fn has_chat(&self, chat: i32) -> bool {
@@ -5010,6 +5133,7 @@ mod tests {
             chats: HashSet::from([500]),
             skills: HashSet::from([600]),
             speeds: HashMap::from([(10, 140), (400133, 500)]),
+            guide_routes: HashSet::from([25, 33]),
         }
     }
 
@@ -5117,16 +5241,92 @@ mod tests {
     fn embedded_catalog_tracks_remaining_script_gaps() {
         let catalog = ScriptedCatalog::load();
         for scene in [
-            1000201, 1010601, 1022001, 1051001, 3120402, 3120702, 3120703, 1011301, 3120802,
+            1000201, 1000401, 1000501, 1010601, 1022001, 1051001, 3120402, 3120702, 3120703,
+            1011301, 3120802,
         ] {
             assert!(
                 catalog.get(scene).is_some(),
                 "supported scene {scene} rejected"
             );
         }
-        for scene in [1000301, 1000401, 1000501] {
-            assert!(catalog.is_rejected(scene), "blocked scene {scene} admitted");
+        assert!(
+            catalog.is_rejected(1000301),
+            "blocked scene 1000301 admitted"
+        );
+    }
+
+    #[test]
+    fn guides_parse_validate_and_select_only_the_current_step() {
+        let valid = json!({"routes":[25,33],"why":"authored"});
+        assert_eq!(parse_guides(&valid), Some(vec![25, 33]));
+        assert_eq!(parse_guides(&json!({"routes":[]})), Some(Vec::new()));
+        for invalid in [
+            json!({"routes":[25,25]}),
+            json!({"routes":[0]}),
+            json!({"routes":[-1]}),
+            json!({"routes":[25.5]}),
+            json!({"routes":[25],"unknown":true}),
+            json!({}),
+        ] {
+            assert!(parse_guides(&invalid).is_none(), "accepted {invalid}");
         }
+        let mechanics = parse_step_mechanics(&json!({
+            "guides":{"routes":[25]},
+            "complete":[{"point":1}]
+        }))
+        .unwrap();
+        assert!(validate_step_mechanics(&[], &mechanics, &test_world()));
+        let missing = parse_step_mechanics(&json!({
+            "guides":{"routes":[26]},
+            "complete":[{"point":1}]
+        }))
+        .unwrap();
+        assert!(!validate_step_mechanics(&[], &missing, &test_world()));
+
+        let doc: Value = serde_json::from_str(include_str!("scripted_scenes.json")).unwrap();
+        let scene = parse_scene(Some(1000401), &doc["scenes"]["1000401"]).unwrap();
+        assert!(scene.has_step_guides());
+        assert_eq!(scene.guide_routes(0, false), Some(Vec::new()));
+        assert_eq!(scene.guide_routes(1, false), Some(vec![25]));
+        assert_eq!(scene.guide_routes(2, false), Some(vec![25]));
+        assert_eq!(scene.guide_routes(3, false), Some(Vec::new()));
+        assert_eq!(scene.guide_routes(4, false), Some(vec![33]));
+        assert_eq!(scene.guide_routes(5, true), Some(Vec::new()));
+    }
+
+    #[test]
+    fn cannons_and_patrol_spawns_parse_strictly() {
+        assert_eq!(
+            parse_cannon(&json!({"interaction":5300006,"fire":5353001,"why":"authored"})),
+            Some(Cannon {
+                interaction: 5300006,
+                fire: 5353001,
+            })
+        );
+        for invalid in [
+            json!({"interaction":0,"fire":5353001}),
+            json!({"interaction":5300006,"fire":0}),
+            json!({"interaction":5300006,"fire":5353001,"unknown":true}),
+            json!({"interaction":5300006}),
+            json!({"interaction":2147483648i64,"fire":5353001}),
+        ] {
+            assert!(parse_cannon(&invalid).is_none(), "accepted {invalid}");
+        }
+
+        let doc: Value = serde_json::from_str(include_str!("scripted_scenes.json")).unwrap();
+        let scene = parse_scene(Some(1000501), &doc["scenes"]["1000501"]).unwrap();
+        let step = &scene.steps[1];
+        assert_eq!(
+            step.mechanics.cannon,
+            Some(Cannon {
+                interaction: 5300006,
+                fire: 5353001,
+            })
+        );
+        assert_eq!(step.fight[0].route, Some(97));
+        assert_eq!(step.fight[1].route, Some(95));
+        assert_eq!(step.fight[2].route, Some(96));
+        assert_eq!(step.fight[1].point, 0);
     }
 
     #[test]
@@ -6075,6 +6275,7 @@ mod tests {
             chats: HashSet::from([500, 5310002]),
             skills: HashSet::from([600]),
             speeds: HashMap::from([(400133, 500)]),
+            guide_routes: HashSet::new(),
         };
         (actors, shuffle, world)
     }
@@ -6101,6 +6302,7 @@ mod tests {
             chats: HashSet::from([5310002, 5310003, 5310004, 5310008, 5310009]),
             skills: HashSet::new(),
             speeds: HashMap::from([(400133, 500)]),
+            guide_routes: HashSet::new(),
         }
     }
 
@@ -6423,6 +6625,8 @@ mod tests {
         assert!(!validate_shuffle(&ring_mismatch, &shuffle, &world));
 
         let mechanics = StepMechanics {
+            guides: None,
+            cannon: None,
             slide: Some(Slide {
                 side_cm: 1,
                 down_cm: 2,
@@ -6438,6 +6642,8 @@ mod tests {
         };
         assert!(validate_step_mechanics(&actors, &mechanics, &world));
         let bad_mechanics = StepMechanics {
+            guides: None,
+            cannon: None,
             slide: Some(Slide {
                 side_cm: 1,
                 down_cm: 2,
@@ -7369,6 +7575,8 @@ mod tests {
         world.chats.extend([5310003, 5310004, 5310008, 5310009]);
         world.buffs.extend([5402101, 5402201]);
         let mechanics = StepMechanics {
+            guides: None,
+            cannon: None,
             slide: None,
             shuffle: Some(shuffle),
             reaction: Some(StepReaction {

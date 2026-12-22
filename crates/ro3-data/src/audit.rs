@@ -4,6 +4,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::tasks::RETIRED_ROOT_PREREQUISITE;
 use crate::{int, numbers, GameData, WorldData};
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -315,13 +316,16 @@ fn action_opcode(
             .push(format!("task {task_id} has a non-numeric action opcode"));
         return None;
     };
-    if data.row("ActionConfig", opcode).is_none() {
+    let Some(row) = data.row("ActionConfig", opcode) else {
         report.errors.push(format!(
             "task {task_id} references missing ActionConfig {opcode}"
         ));
         return None;
-    }
-    Some(opcode)
+    };
+    Some(match int(row, "_iEXECHost") {
+        1 | 2 => opcode,
+        _ => 0,
+    })
 }
 
 fn audit_task_award(
@@ -422,7 +426,7 @@ fn audit_tasks(data: &GameData, world: &WorldData, report: &mut ContentAudit) {
         let mut supported = true;
         let pre = task_longs(row, "_kPreTask");
         for required in &pre {
-            if !tasks.contains_key(required) {
+            if *required != RETIRED_ROOT_PREREQUISITE && !tasks.contains_key(required) {
                 report.errors.push(format!(
                     "task {id} references missing prerequisite {required}"
                 ));
@@ -437,13 +441,13 @@ fn audit_tasks(data: &GameData, world: &WorldData, report: &mut ContentAudit) {
         }
         let accept = task_longs(row, "_kAcceptTask");
         let deliver = task_longs(row, "_kDeliverTask");
-        if !matches!(accept.first().copied().unwrap_or(0), 2 | 3) {
+        if !matches!(accept.first().copied().unwrap_or(0), 1..=3) {
             report
                 .warnings
                 .push(format!("task {id} has unsupported accept mode"));
             supported = false;
         }
-        if !matches!(deliver.first().copied().unwrap_or(0), 2 | 3) {
+        if !matches!(deliver.first().copied().unwrap_or(0), 1..=3) {
             report
                 .warnings
                 .push(format!("task {id} has unsupported delivery mode"));
@@ -492,9 +496,22 @@ fn audit_tasks(data: &GameData, world: &WorldData, report: &mut ContentAudit) {
                         continue;
                     }
                     let npc = crate::int_value(&target[1]).unwrap_or(0);
-                    if npc > 0 && data.row("NPCConfig", npc).is_none() {
+                    let scene = crate::int_value(&target[2]).unwrap_or(0);
+                    let dialog = crate::int_value(&target[3]).unwrap_or(0);
+                    let map = world.map(scene);
+                    let authored = map.points.contains_key(&npc)
+                        || map
+                            .npcs
+                            .iter()
+                            .any(|npc_entry| i64::from(npc_entry.npc_id) == npc)
+                        || map.task_npc_points.contains_key(&npc);
+                    let client_story = int(row, "_iTaskType") == 1
+                        && data.row("MapConfig", scene).is_some()
+                        && ((npc == dialog && data.row("DialogueConfig", dialog).is_some())
+                            || data.row("NPCConfig", npc).is_some());
+                    if npc > 0 && !authored && !client_story {
                         report.errors.push(format!(
-                            "task {id} progress target references missing NPCConfig {npc}"
+                            "task {id} dialog target references missing scene {scene} point/NPC {npc}"
                         ));
                     }
                 }
@@ -600,6 +617,17 @@ fn audit_tasks(data: &GameData, world: &WorldData, report: &mut ContentAudit) {
                         supported = false;
                     }
                 }
+                106002 => {
+                    if target.len() != 3
+                        || crate::int_value(&target[1]).is_none_or(|quality| quality < 0)
+                        || crate::int_value(&target[2]).is_none_or(|count| count <= 0)
+                    {
+                        report.warnings.push(format!(
+                            "task {id} has a malformed equipment-quality target"
+                        ));
+                        supported = false;
+                    }
+                }
                 104002 | 104014 => {
                     if target.len() < 3
                         || crate::int_value(target.last().unwrap()).unwrap_or(0) <= 0
@@ -655,8 +683,18 @@ fn audit_tasks(data: &GameData, world: &WorldData, report: &mut ContentAudit) {
                 }
             }
         }
+        let before_track_warnings = report.warnings.len();
         for action in task_actions(row, "_kTrack") {
             if action.is_empty() || action[0].is_empty() {
+                continue;
+            }
+            if action[0] == "1" {
+                if action.len() < 2 {
+                    report
+                        .warnings
+                        .push(format!("task {id} has a malformed UI track action"));
+                    supported = false;
+                }
                 continue;
             }
             if !matches!(action[0].as_str(), "142" | "143")
@@ -678,9 +716,9 @@ fn audit_tasks(data: &GameData, world: &WorldData, report: &mut ContentAudit) {
                 report.warnings.push(format!(
                     "task {id} track references missing scene {scene} point {point}"
                 ));
-                supported = false;
             }
         }
+        let track_warnings = report.warnings.len() - before_track_warnings;
         for action in task_actions(row, "_kAcceptAction") {
             match action_opcode(data, &action, *id, report) {
                 Some(0) => {}
@@ -705,6 +743,7 @@ fn audit_tasks(data: &GameData, world: &WorldData, report: &mut ContentAudit) {
                         ));
                     }
                 }
+                Some(621) if action.len() == 1 => {}
                 Some(_) => {
                     report.warnings.push(format!(
                         "task {id} has an unsupported server-side delivery action"
@@ -726,7 +765,7 @@ fn audit_tasks(data: &GameData, world: &WorldData, report: &mut ContentAudit) {
             supported = false;
         }
         if report.errors.len() == before_errors
-            && report.warnings.len() == before_warnings
+            && report.warnings.len() - track_warnings == before_warnings
             && supported
         {
             report.tasks_supported += 1;
@@ -854,10 +893,24 @@ mod tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::create_dir_all(root.join("sceneeditor")).unwrap();
+        std::fs::write(
+            root.join("sceneeditor/quest.json"),
+            serde_json::to_vec(&json!({
+                "m_kTaskPoints": {
+                    "9": {"npcId": 9, "position": {"x": 0.0, "y": 0.0, "z": 0.0}, "eulerAnglesY": 0.0}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         for (name, value) in [
             ("ItemConfig", json!({})),
             ("EquipConfig", json!({})),
-            ("MapConfig", json!({})),
+            (
+                "MapConfig",
+                json!({"10": {"_iID": 10, "_kResSceneEditorName": "quest"}}),
+            ),
             ("NPCConfig", json!({"9":{"_iID":9}})),
             ("ActionConfig", json!({})),
             (
@@ -899,6 +952,72 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("supported dialog/kill")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn task_audit_accepts_retired_root_and_first_chapter_target_shapes() {
+        let root =
+            std::env::temp_dir().join(format!("ro3-audit-first-chapter-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::create_dir_all(root.join("sceneeditor")).unwrap();
+        std::fs::write(
+            root.join("sceneeditor/quest.json"),
+            serde_json::to_vec(&json!({
+                "m_kTaskPoints": {
+                    "11": {"position": {"x": 1.0, "y": 2.0, "z": 3.0}, "eulerAnglesY": 90.0}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for (name, value) in [
+            ("ItemConfig", json!({})),
+            ("EquipConfig", json!({})),
+            (
+                "MapConfig",
+                json!({"10": {"_iID": 10, "_kResSceneEditorName": "quest"}}),
+            ),
+            (
+                "ActionConfig",
+                json!({
+                    "1": {"_iID": 1, "_iEXECHost": 0},
+                    "621": {"_iID": 621, "_iEXECHost": 1}
+                }),
+            ),
+            (
+                "TaskConfig",
+                json!({
+                    "101000": {
+                        "_iTaskID": 101000,
+                        "_iTaskType": 1,
+                        "_kPreTask": [999999],
+                        "_kAcceptTask": [1],
+                        "_kDeliverTask": [1],
+                        "_kProgressTarget": [[106002, 1, 1], [104001, 11, 10, 12]],
+                        "_kTrack": [
+                            ["1", "TOPBAR", "UI_Sys_BagPanel", "2"],
+                            ["142", "10", "999", "-1"]
+                        ],
+                        "_kEXECAction": [["1", "TOPBAR", "UI_Sys_BagPanel"], ["621"]]
+                    }
+                }),
+            ),
+        ] {
+            std::fs::write(
+                root.join("config").join(format!("{name}.json")),
+                serde_json::to_vec(&value).unwrap(),
+            )
+            .unwrap();
+        }
+        let data = Arc::new(GameData::load(&root));
+        let world = WorldData::new(data.clone());
+        let report = audit(data.as_ref(), &world);
+        assert_eq!(report.tasks_total, 1);
+        assert_eq!(report.tasks_supported, 1);
+        assert_eq!(report.tasks_unsupported, 0);
+        assert!(report.ok(), "{:?}", report.errors);
+        assert!(!report.errors.iter().any(|error| error.contains("999999")));
         let _ = std::fs::remove_dir_all(root);
     }
 

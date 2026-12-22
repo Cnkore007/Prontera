@@ -52,6 +52,7 @@ const TARGET_KILL_INVOLVED: i64 = 104014;
 const TARGET_KILL_ON_MAP: i64 = 310001;
 const TARGET_MAP_KILL: i64 = 103043;
 const TARGET_USE: i64 = 103042;
+const TARGET_EQUIPMENT_QUALITY: i64 = 106002;
 const TARGET_BASE_LEVEL: i64 = 101002;
 const TARGET_JOB_CHANGE: i64 = 104005;
 const TARGET_SKILL_POINTS: i64 = 104012;
@@ -69,6 +70,7 @@ const TARGET_VAULT_JOIN: i64 = 106907;
 const TARGET_GVE_JOIN: i64 = 103014;
 const TARGET_CONNECT_AFK: i64 = 106014;
 const ACTION_CONSUME_ITEM: i64 = 20;
+const ACTION_ENTER_CUT_SCENE: i64 = 621;
 const ERROR_TASK_MISSING: i32 = 100;
 const ERROR_TASK_EXISTS: i32 = 101;
 const ERROR_TASK_NO_CONFIG: i32 = 102;
@@ -98,7 +100,7 @@ pub(crate) fn is_running(book: Option<&DbTaskInfo>, task_id: i64) -> bool {
         .is_some_and(|info| info.status == TASK_RUNNING)
 }
 
-use ro3_data::tasks::{TaskDef, TaskIndex};
+use ro3_data::tasks::{TaskDef, TaskIndex, RETIRED_ROOT_PREREQUISITE};
 
 #[cfg(test)]
 fn task_defs(data: &ro3_data::GameData) -> HashMap<i64, TaskDef> {
@@ -180,6 +182,7 @@ fn delivery_actions(data: &ro3_data::GameData, def: &TaskDef) -> Option<Vec<(i32
     for action in &def.exec_actions {
         match server_opcode(data, action) {
             0 => {}
+            ACTION_ENTER_CUT_SCENE if action.len() == 1 => {}
             ACTION_CONSUME_ITEM
                 if action.len() == 3
                     && action[1].parse::<i32>().is_ok()
@@ -206,6 +209,10 @@ fn delivered(book: &DbTaskInfo, id: i64) -> bool {
             .is_some_and(|info| info.status == TASK_STATUS_DELIVERY)
 }
 
+fn prerequisite_delivered(book: &DbTaskInfo, id: i64) -> bool {
+    id == RETIRED_ROOT_PREREQUISITE || delivered(book, id)
+}
+
 fn active(info: &TaskInfo) -> bool {
     matches!(info.status, TASK_RUNNING | TASK_FINISH)
 }
@@ -216,7 +223,7 @@ fn required(target: &[i64]) -> i64 {
         Some(TARGET_KILL | TARGET_KILL_INVOLVED) => target.last().copied().unwrap_or(0),
         Some(TARGET_KILL_ON_MAP) => target.get(1).copied().unwrap_or(0),
         Some(TARGET_MAP_KILL) => target.get(2).copied().unwrap_or(0),
-        Some(TARGET_USE) => target.get(2).copied().unwrap_or(0),
+        Some(TARGET_USE | TARGET_EQUIPMENT_QUALITY) => target.get(2).copied().unwrap_or(0),
         Some(TARGET_BASE_LEVEL | TARGET_SKILL_POINTS | TARGET_STAT_POINTS) => {
             target.get(1).copied().unwrap_or(0)
         }
@@ -233,34 +240,35 @@ fn required(target: &[i64]) -> i64 {
 }
 
 fn supported_target(target: &[i64]) -> bool {
-    matches!(
-        target.first().copied(),
+    match target.first().copied() {
+        Some(TARGET_EQUIPMENT_QUALITY) => target.len() == 3 && target[1] >= 0 && target[2] > 0,
         Some(
             TARGET_DIALOG
-                | TARGET_AREA
-                | TARGET_KILL
-                | TARGET_KILL_INVOLVED
-                | TARGET_KILL_ON_MAP
-                | TARGET_MAP_KILL
-                | TARGET_USE
-                | TARGET_BASE_LEVEL
-                | TARGET_JOB_CHANGE
-                | TARGET_SKILL_POINTS
-                | TARGET_STAT_POINTS
-                | TARGET_TASK_DONE
-                | TARGET_JOB_RANK
-                | TARGET_COLLECT
-                | TARGET_SUBMIT
-                | TARGET_CLIENT_INTERACT
-                | TARGET_PYD_DOWNLOAD
-                | TARGET_AFK_TIME
-                | TARGET_RESTRICT_USE
-                | TARGET_CONNECT_AFK
-                | TARGET_ONEPIECE_COUNT
-                | TARGET_VAULT_JOIN
-                | TARGET_GVE_JOIN
-        )
-    )
+            | TARGET_AREA
+            | TARGET_KILL
+            | TARGET_KILL_INVOLVED
+            | TARGET_KILL_ON_MAP
+            | TARGET_MAP_KILL
+            | TARGET_USE
+            | TARGET_BASE_LEVEL
+            | TARGET_JOB_CHANGE
+            | TARGET_SKILL_POINTS
+            | TARGET_STAT_POINTS
+            | TARGET_TASK_DONE
+            | TARGET_JOB_RANK
+            | TARGET_COLLECT
+            | TARGET_SUBMIT
+            | TARGET_CLIENT_INTERACT
+            | TARGET_PYD_DOWNLOAD
+            | TARGET_AFK_TIME
+            | TARGET_RESTRICT_USE
+            | TARGET_CONNECT_AFK
+            | TARGET_ONEPIECE_COUNT
+            | TARGET_VAULT_JOIN
+            | TARGET_GVE_JOIN,
+        ) => true,
+        _ => false,
+    }
 }
 
 fn kill_target_matches(target: &[i64], npc_id: i32, scene: i64) -> bool {
@@ -503,14 +511,18 @@ pub(crate) fn advance_onepiece_targets(
 }
 
 fn career_descendant(data: &ro3_data::GameData, mut career: i32, ancestor: i32) -> bool {
-    for _ in 0..8 {
-        if career == ancestor {
-            return true;
-        }
+    let mut seen = HashSet::new();
+    while seen.insert(career) {
         let Some(row) = data.row("JobConfig", i64::from(career)) else {
             break;
         };
         career = int(row, "_iParentId") as i32;
+        if career == ancestor {
+            return true;
+        }
+        if career <= 0 {
+            break;
+        }
     }
     false
 }
@@ -558,6 +570,17 @@ fn passive_value(
                     .sum()
             }
         }
+        Some(TARGET_EQUIPMENT_QUALITY) if target.len() == 3 => items
+            .iter()
+            .filter(|item| {
+                item.grid > 0
+                    && data
+                        .row("ItemConfig", i64::from(item.entry))
+                        .is_some_and(|row| {
+                            int(row, "_iType") == 5 && int(row, "_iQuality") >= target[1]
+                        })
+            })
+            .count() as i64,
         _ => 0,
     }
 }
@@ -603,6 +626,7 @@ pub(crate) fn evaluate_passive_tasks(
                             | TARGET_JOB_RANK
                             | TARGET_COLLECT
                             | TARGET_SUBMIT
+                            | TARGET_EQUIPMENT_QUALITY
                     )
                 )
             {
@@ -793,21 +817,6 @@ pub(crate) fn advance_interact_targets(
     changed
 }
 
-fn exact_targets(def: &TaskDef, info: &TaskInfo) -> bool {
-    !def.targets.is_empty()
-        && def.targets.len() == info.complete_num.len()
-        && def
-            .targets
-            .iter()
-            .zip(&info.complete_num)
-            .all(|(target, count)| {
-                target.len() == 4
-                    && target.first().copied() == Some(TARGET_DIALOG)
-                    && required(target) > 0
-                    && *count == required(target)
-            })
-}
-
 /// `TaskService.Complete`: every supported objective has reached its required count.
 fn completed_targets(def: &TaskDef, info: &TaskInfo) -> bool {
     !def.targets.is_empty()
@@ -817,8 +826,35 @@ fn completed_targets(def: &TaskDef, info: &TaskInfo) -> bool {
             .iter()
             .zip(&info.complete_num)
             .all(|(target, count)| {
-                supported_target(target) && required(target) > 0 && *count >= required(target)
+                supported_target(target) && required(target) > 0 && *count == required(target)
             })
+}
+
+fn targets_supported(def: &TaskDef) -> bool {
+    !def.targets.is_empty()
+        && def
+            .targets
+            .iter()
+            .all(|target| supported_target(target) && required(target) > 0)
+}
+
+fn submission_costs(data: &ro3_data::GameData, def: &TaskDef) -> Option<Vec<(i32, i32)>> {
+    let mut costs = Vec::new();
+    for target in &def.targets {
+        if target.first().copied() != Some(TARGET_SUBMIT) {
+            continue;
+        }
+        if target.len() != 4 || target[3] != 1 {
+            return None;
+        }
+        let item = i32::try_from(target[1]).ok()?;
+        let count = i32::try_from(target[2]).ok()?;
+        if item <= 0 || count <= 0 || data.row("ItemConfig", i64::from(item)).is_none() {
+            return None;
+        }
+        costs.push((item, count));
+    }
+    Some(costs)
 }
 
 fn within_horizontal_reach(pos: [f32; 3], x: f32, z: f32, reach_squared: f32) -> bool {
@@ -838,6 +874,11 @@ fn interaction_npc_near(map: &MapWorld, npc_id: i64, pos: [f32; 3]) -> bool {
         .iter()
         .filter(|npc| i64::from(npc.npc_id) == npc_id)
         .any(|npc| within_horizontal_reach(pos, npc.x, npc.z, 15.0 * 15.0))
+        || map.task_npc_points.get(&npc_id).is_some_and(|points| {
+            points
+                .iter()
+                .any(|point| within_horizontal_reach(pos, point.x, point.z, 15.0 * 15.0))
+        })
 }
 
 fn region_contains(map: &MapWorld, area_id: i64, pos: [f32; 3]) -> bool {
@@ -863,6 +904,15 @@ fn npc_position(
             && npc.scene == args[2]
     }) {
         return near(pos, npc.x, npc.z).then_some((npc.x, npc.z));
+    }
+    if requested_npc_id == args[1] {
+        if let Some(point) = map
+            .task_npc_points
+            .get(&args[1])
+            .and_then(|points| points.iter().find(|point| near(pos, point.x, point.z)))
+        {
+            return Some((point.x, point.z));
+        }
     }
     if requested_npc_id != 0 {
         return None;
@@ -898,6 +948,39 @@ fn dialog_matches(
         (*id) == target[1] && (*id) == req.areapointid && near(pos, point.x, point.z)
     });
     npc_match || point_match
+}
+
+fn client_story_dialog_matches(
+    data: &ro3_data::GameData,
+    def: &TaskDef,
+    map: &MapWorld,
+    target: &[i64],
+    req: &ClientNpcInteractReq,
+    loading: bool,
+) -> bool {
+    if loading
+        || def.task_type != 1
+        || target.len() != 4
+        || target[0] != TARGET_DIALOG
+        || target[1] <= 0
+        || target[2] != map.scene
+        || target[3] != i64::from(req.dialog_id)
+        || (req.npc_uid == 0 && req.areapointid != target[1])
+    {
+        return false;
+    }
+    if map.points.contains_key(&target[1])
+        || map
+            .npcs
+            .iter()
+            .any(|npc| i64::from(npc.npc_id) == target[1])
+        || map.task_npc_points.contains_key(&target[1])
+    {
+        return false;
+    }
+    let virtual_point = target[1] == target[3] && data.row("DialogueConfig", target[3]).is_some();
+    let client_npc = data.row("NPCConfig", target[1]).is_some();
+    virtual_point || client_npc
 }
 
 fn normalize(index: &TaskIndex, book: &mut DbTaskInfo) -> bool {
@@ -1153,7 +1236,9 @@ fn accept_refusal(
         None => ERROR_TASK_NO_CONFIG,
         Some(_) if book.infos.get(&req.id).is_some_and(active) => ERROR_TASK_EXISTS,
         Some(def) if delivered(book, def.id) || !matches!(def.accept, 2 | 3) => ERROR_TASK_STATUS,
-        Some(def) if !def.pre.iter().all(|pre| delivered(book, *pre)) => ERROR_TASK_PREREQUISITE,
+        Some(def) if !def.pre.iter().all(|pre| prerequisite_delivered(book, *pre)) => {
+            ERROR_TASK_PREREQUISITE
+        }
         Some(def) if def.condition != 0 || !accept_actions_supported(data, def) => {
             ERROR_TASK_REQUIREMENTS
         }
@@ -1169,6 +1254,7 @@ fn accept_refusal(
 }
 
 fn advance_dialog(
+    data: &ro3_data::GameData,
     book: &mut DbTaskInfo,
     defs: &HashMap<i64, TaskDef>,
     map: &MapWorld,
@@ -1187,7 +1273,10 @@ fn advance_dialog(
         };
         let mut moved = false;
         for (index, target) in def.targets.iter().enumerate() {
-            if index >= info.complete_num.len() || !dialog_matches(map, target, req, pos, loading) {
+            if index >= info.complete_num.len()
+                || !(dialog_matches(map, target, req, pos, loading)
+                    || client_story_dialog_matches(data, def, map, target, req, loading))
+            {
                 continue;
             }
             let next = info.complete_num[index]
@@ -1199,7 +1288,7 @@ fn advance_dialog(
             }
         }
         if moved {
-            if exact_targets(def, info) {
+            if completed_targets(def, info) {
                 info.status = TASK_FINISH;
             }
             changed.push(info.clone());
@@ -1277,13 +1366,13 @@ impl LoopState {
         let mut accepted = Vec::new();
         let defs = self.task_index.defs.clone();
         for def in defs.values() {
-            if def.accept != 1 || !matches!(def.task_type, 1 | 2 | 19) {
+            if def.accept != 1 || !matches!(def.task_type, 1 | 2 | 18 | 19) {
                 continue;
             }
             if book.infos.get(&def.id).is_some_and(active) || delivered(book, def.id) {
                 continue;
             }
-            if !def.pre.iter().all(|pre| delivered(book, *pre)) {
+            if !def.pre.iter().all(|pre| prerequisite_delivered(book, *pre)) {
                 continue;
             }
             let context = crate::FunctionContext {
@@ -1298,7 +1387,11 @@ impl LoopState {
             if def.condition != 0 && !crate::function_condition(&context, def.condition, 0) {
                 continue;
             }
-            if !accept_actions_supported(self.world_data.data(), def) {
+            if !accept_actions_supported(self.world_data.data(), def)
+                || !targets_supported(def)
+                || delivery_actions(self.world_data.data(), def).is_none()
+                || submission_costs(self.world_data.data(), def).is_none()
+            {
                 continue;
             }
             book.infos.insert(
@@ -1340,8 +1433,11 @@ impl LoopState {
                 if def.task_type != 5
                     || book.infos.get(&def.id).is_some_and(active)
                     || delivered(book, def.id)
-                    || !def.pre.iter().all(|pre| delivered(book, *pre))
+                    || !def.pre.iter().all(|pre| prerequisite_delivered(book, *pre))
                     || !accept_actions_supported(self.world_data.data(), def)
+                    || !targets_supported(def)
+                    || delivery_actions(self.world_data.data(), def).is_none()
+                    || submission_costs(self.world_data.data(), def).is_none()
                 {
                     continue;
                 }
@@ -2334,7 +2430,15 @@ impl LoopState {
         let defs = self.task_index.defs.clone();
         let mut book = self.task_book(session_id);
         let map = self.world_data.map(scene);
-        let changed = advance_dialog(&mut book, &defs, &map, &req, pos, loading);
+        let changed = advance_dialog(
+            self.world_data.data(),
+            &mut book,
+            &defs,
+            &map,
+            &req,
+            pos,
+            loading,
+        );
         if changed.is_empty() {
             return Ok(());
         }
@@ -2415,11 +2519,7 @@ impl LoopState {
                 self.task_delivery_error(session_id, automatic, ERROR_TASK_STATUS, one.id);
                 continue;
             }
-            if !(if automatic {
-                completed_targets(def, info)
-            } else {
-                exact_targets(def, info)
-            }) {
+            if !completed_targets(def, info) {
                 self.task_delivery_error(session_id, automatic, ERROR_TASK_REQUIREMENTS, one.id);
                 continue;
             }
@@ -2439,10 +2539,15 @@ impl LoopState {
                 self.task_delivery_error(session_id, automatic, ERROR_TASK_REQUIREMENTS, one.id);
                 continue;
             }
-            let Some(costs) = delivery_actions(self.world_data.data(), def) else {
+            let Some(mut costs) = delivery_actions(self.world_data.data(), def) else {
                 self.task_delivery_error(session_id, automatic, ERROR_TASK_REQUIREMENTS, one.id);
                 continue;
             };
+            let Some(submitted) = submission_costs(self.world_data.data(), def) else {
+                self.task_delivery_error(session_id, automatic, ERROR_TASK_REQUIREMENTS, one.id);
+                continue;
+            };
+            costs.extend(submitted);
             let role_snapshot = self
                 .sessions
                 .get(&session_id)
@@ -2736,12 +2841,16 @@ mod tests {
                     face: 0.0,
                 },
             )]),
+            task_npc_points: HashMap::new(),
             monster_points: Default::default(),
             off_ground_points: Vec::new(),
             spawn_groups: Vec::new(),
             scene_groups: Default::default(),
             gathering_points: Vec::new(),
             regions: HashMap::new(),
+            guide_routes: Vec::new(),
+            guide_paths: HashMap::new(),
+            patrol_paths: HashMap::new(),
         }
     }
 
@@ -2751,6 +2860,17 @@ mod tests {
         assert!(interaction_npc_near(&map, 9, [0.0, 0.0, 0.0]));
         assert!(!interaction_npc_near(&map, 10, [0.0, 0.0, 0.0]));
         assert!(!interaction_npc_near(&map, 9, [16.0, 0.0, 0.0]));
+        map.task_npc_points.insert(
+            10,
+            vec![MapPoint {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                face: 0.0,
+            }],
+        );
+        assert!(interaction_npc_near(&map, 10, [0.0, 0.0, 0.0]));
+        assert!(!interaction_npc_near(&map, 10, [16.0, 0.0, 0.0]));
 
         map.npcs.clear();
         assert!(!interaction_npc_near(&map, 9, [0.0, 0.0, 0.0]));
@@ -2930,6 +3050,29 @@ mod tests {
     }
 
     #[test]
+    fn task_npc_positions_validate_manual_accept_and_delivery() {
+        let mut map = test_map();
+        map.npcs.clear();
+        map.task_npc_points.insert(
+            9,
+            vec![MapPoint {
+                x: 1.0,
+                y: 0.0,
+                z: 2.0,
+                face: 0.0,
+            }],
+        );
+        let args = [2, 9, 10, 9, 0];
+        assert_eq!(
+            npc_position(&map, &args, 9, [1.0, 0.0, 2.0], false),
+            Some((1.0, 2.0))
+        );
+        assert_eq!(npc_position(&map, &args, 9, [14.0, 0.0, 2.0], false), None);
+        assert_eq!(npc_position(&map, &args, 8, [1.0, 0.0, 2.0], false), None);
+        assert_eq!(npc_position(&map, &args, 9, [1.0, 0.0, 2.0], true), None);
+    }
+
+    #[test]
     fn login_normalization_preserves_unknown_and_resizes_known() {
         let data = task_data(
             json!({"7": {"_iTaskID": 7, "_kProgressTarget": [[104001, 9, 10, 11], [104001, 9, 10, 12]]}}),
@@ -3053,7 +3196,7 @@ mod tests {
     }
 
     #[test]
-    fn delivery_requires_supported_exact_targets() {
+    fn delivery_requires_supported_completed_targets() {
         let data = task_data(
             json!({"7": {"_iTaskID": 7, "_kProgressTarget": [[104001, 9, 10, 11]], "_kDeliverTask": [2, 9, 10, 0, 11]}}),
         );
@@ -3064,19 +3207,27 @@ mod tests {
             complete_num: vec![1],
             ..Default::default()
         };
-        assert!(exact_targets(&def, &info));
+        assert!(completed_targets(&def, &info));
         info.complete_num[0] = 0;
-        assert!(!exact_targets(&def, &info));
+        assert!(!completed_targets(&def, &info));
         info.complete_num[0] = 2;
-        assert!(!exact_targets(&def, &info));
+        assert!(!completed_targets(&def, &info));
         info.complete_num = Vec::new();
-        assert!(!exact_targets(&def, &info));
+        assert!(!completed_targets(&def, &info));
         info.complete_num = vec![1];
         let mut unsupported = def.clone();
         unsupported.targets[0][0] = 104002;
-        assert!(!exact_targets(&unsupported, &info));
+        assert!(!completed_targets(&unsupported, &info));
         unsupported.targets[0].pop();
-        assert!(!exact_targets(&unsupported, &info));
+        assert!(!completed_targets(&unsupported, &info));
+        let submit = TaskDef {
+            targets: vec![vec![TARGET_SUBMIT, 1, 2, 1]],
+            ..def.clone()
+        };
+        info.complete_num[0] = 2;
+        assert!(completed_targets(&submit, &info));
+        info.complete_num[0] = 1;
+        assert!(!completed_targets(&submit, &info));
     }
 
     #[test]
@@ -3297,6 +3448,120 @@ mod tests {
     }
 
     #[test]
+    fn client_story_dialog_fallback_requires_missing_geometry_and_matching_identity() {
+        let data = data(json!({
+            "TaskConfig": {
+                "7": {"_iTaskID": 7, "_iTaskType": 1, "_kProgressTarget": [[104001, 1010001, 10, 1010001]]},
+                "8": {"_iTaskID": 8, "_iTaskType": 1, "_kProgressTarget": [[104001, 200014, 10, 20001401]]},
+                "9": {"_iTaskID": 9, "_iTaskType": 2, "_kProgressTarget": [[104001, 1010001, 10, 1010001]]}
+            },
+            "DialogueConfig": {"1010001": {"_iID": 1010001}},
+            "NPCConfig": {"200014": {"_iID": 200014}}
+        }));
+        let defs = task_defs(&data);
+        let map = test_map();
+        let virtual_point = ClientNpcInteractReq {
+            npc_uid: 0,
+            dialog_id: 1010001,
+            areapointid: 1010001,
+            sort_id: 0,
+        };
+        assert!(client_story_dialog_matches(
+            &data,
+            &defs[&7],
+            &map,
+            &defs[&7].targets[0],
+            &virtual_point,
+            false
+        ));
+        assert!(!client_story_dialog_matches(
+            &data,
+            &defs[&7],
+            &map,
+            &defs[&7].targets[0],
+            &ClientNpcInteractReq {
+                areapointid: 0,
+                ..virtual_point
+            },
+            false
+        ));
+        assert!(!client_story_dialog_matches(
+            &data,
+            &defs[&7],
+            &map,
+            &defs[&7].targets[0],
+            &virtual_point,
+            true
+        ));
+        assert!(!client_story_dialog_matches(
+            &data,
+            &defs[&9],
+            &map,
+            &defs[&9].targets[0],
+            &virtual_point,
+            false
+        ));
+
+        let client_npc = ClientNpcInteractReq {
+            npc_uid: 77,
+            dialog_id: 20001401,
+            areapointid: 0,
+            sort_id: 0,
+        };
+        assert!(client_story_dialog_matches(
+            &data,
+            &defs[&8],
+            &map,
+            &defs[&8].targets[0],
+            &client_npc,
+            false
+        ));
+        assert!(client_story_dialog_matches(
+            &data,
+            &defs[&8],
+            &map,
+            &defs[&8].targets[0],
+            &ClientNpcInteractReq {
+                npc_uid: 0,
+                areapointid: 200014,
+                ..client_npc
+            },
+            false
+        ));
+        assert!(!client_story_dialog_matches(
+            &data,
+            &defs[&8],
+            &map,
+            &defs[&8].targets[0],
+            &ClientNpcInteractReq {
+                npc_uid: 0,
+                areapointid: 0,
+                ..client_npc
+            },
+            false
+        ));
+
+        let mut authored = map.clone();
+        authored.points.insert(
+            1010001,
+            MapPoint {
+                x: 100.0,
+                y: 0.0,
+                z: 100.0,
+                face: 0.0,
+            },
+        );
+        assert!(!client_story_dialog_matches(
+            &data,
+            &defs[&7],
+            &authored,
+            &defs[&7].targets[0],
+            &virtual_point,
+            false
+        ));
+    }
+
+    #[test]
     fn dialog_progress_clamps_at_required_and_finishes_only_exact_targets() {
         let data = task_data(
             json!({"7": {"_iTaskID": 7, "_kProgressTarget": [[104001,9,10,11],[104001,9,10,12]]}}),
@@ -3324,19 +3589,55 @@ mod tests {
             ..first
         };
         assert_eq!(
-            advance_dialog(&mut book, &defs, &map, &first, [0.0, 0.0, 0.0], false).len(),
+            advance_dialog(
+                &data,
+                &mut book,
+                &defs,
+                &map,
+                &first,
+                [0.0, 0.0, 0.0],
+                false
+            )
+            .len(),
             1
         );
         assert_eq!(book.infos[&7].complete_num, vec![1, 0]);
         assert_eq!(book.infos[&7].status, TASK_RUNNING);
-        assert!(advance_dialog(&mut book, &defs, &map, &first, [0.0, 0.0, 0.0], false).is_empty());
+        assert!(advance_dialog(
+            &data,
+            &mut book,
+            &defs,
+            &map,
+            &first,
+            [0.0, 0.0, 0.0],
+            false
+        )
+        .is_empty());
         assert_eq!(
-            advance_dialog(&mut book, &defs, &map, &second, [0.0, 0.0, 0.0], false).len(),
+            advance_dialog(
+                &data,
+                &mut book,
+                &defs,
+                &map,
+                &second,
+                [0.0, 0.0, 0.0],
+                false
+            )
+            .len(),
             1
         );
         assert_eq!(book.infos[&7].complete_num, vec![1, 1]);
         assert_eq!(book.infos[&7].status, TASK_FINISH);
-        assert!(advance_dialog(&mut book, &defs, &map, &second, [0.0, 0.0, 0.0], false).is_empty());
+        assert!(advance_dialog(
+            &data,
+            &mut book,
+            &defs,
+            &map,
+            &second,
+            [0.0, 0.0, 0.0],
+            false
+        )
+        .is_empty());
         assert_eq!(book.infos[&7].complete_num, vec![1, 1]);
     }
 

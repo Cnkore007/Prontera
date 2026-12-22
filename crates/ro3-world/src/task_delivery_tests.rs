@@ -127,14 +127,28 @@ async fn make_fixture_with_limit(base_exp: i64, initial_exp: i64, base_limit: i3
             "_kDeliverTask": [3],
             "_kProgressTarget": [[106701, 1]]
         }},
-        "ActionConfig": {"20": {"_iID": 20, "_iEXECHost": 2}},
-        "JobConfig": {"1000": {"_iID": 1000, "_iJobRank": 1, "_iParentId": 0}},
+        "ActionConfig": {
+            "1": {"_iID": 1, "_iEXECHost": 0},
+            "20": {"_iID": 20, "_iEXECHost": 2},
+            "36": {"_iID": 36, "_iEXECHost": 0},
+            "41": {"_iID": 41, "_iEXECHost": 0},
+            "345": {"_iID": 345, "_iEXECHost": 0},
+            "621": {"_iID": 621, "_iEXECHost": 1}
+        },
+        "JobConfig": {
+            "1000": {"_iID": 1000, "_iJobRank": 1, "_iParentId": 0},
+            "1100": {"_iID": 1100, "_iParentId": 1000, "_iNotTransformJob": 1, "_iJobRank": 2}
+        },
         "NPCConfig": {"9": {"_iID": 9, "_iInteractID": [901]}},
         "ItemConfig": {
             "1": {"_iID": 1, "_iType": 2, "_iStackLimit": 99},
             "2": {"_iID": 2, "_iType": 2, "_iStackLimit": 99, "_iIsUse": 1,
                   "_iGroupUse": 1, "_iUseEffect": [[100, 1, 0, 0]]},
-            "7": {"_iID": 7, "_iType": 1}
+            "7": {"_iID": 7, "_iType": 1},
+            "3": {"_iID": 3, "_iType": 5, "_iQuality": 1, "_iStackLimit": 1,
+                  "_iEquipPart": 2, "_iLevelNeed": 1},
+            "1253013": {"_iID": 1253013, "_iType": 9, "_iStackLimit": 9999},
+            "1253014": {"_iID": 1253014, "_iType": 9, "_iStackLimit": 9999}
         },
         "MultiverseGroupConfig": {"910": {"_iType": 0, "_iValue_default": 904}},
         "AwardConfig": {"904": [{"_kEXP": [1, 30], "_kAward": [[7, 5, 0]]}]},
@@ -145,7 +159,12 @@ async fn make_fixture_with_limit(base_exp: i64, initial_exp: i64, base_limit: i3
         "BaseLvLimitConfig": {"10001": {"_iID": 10001, "_iBaseLimit": base_limit}},
         "FunctionConfig": {"44": {"_iID": 44, "_kOpenCondition": 1}},
         "LC_ConditionList": {"1": {"m_kSubConditionList": [{"m_kData": [4004, 7]}]}},
-        "JobLvConfig": {"101": {"_iID": 101, "_iMaxJobLv": 2, "_iJobeExp": 20}},
+        "JobLvConfig": {
+            "101": {"_iID": 101, "_iMaxJobLv": 2, "_iJobeExp": 20},
+            "201": {"_iID": 201, "_iMaxJobLv": 50},
+            "202": {"_iID": 202, "_iJobeExp": 0},
+            "203": {"_iID": 203, "_iJobeExp": 100}
+        },
         "MapConfig": {"10": {"_iID": 10, "_kName": [2], "_kResSceneEditorName": "quest"}}
     });
     for (name, rows) in tables.as_object().unwrap() {
@@ -1490,4 +1509,581 @@ async fn task_book_cache_is_scoped_to_role_and_evicted_on_session_removal() {
         },
     );
     assert!(fixture.state.task_entry(1).is_none());
+}
+
+fn novice_item(guid: i64, entry: i32, stack: i32, pack: i32, grid: i32) -> ro3_db::ItemRow {
+    ro3_db::ItemRow {
+        guid,
+        entry,
+        stack,
+        pack,
+        sort: guid,
+        expire_tm: 0,
+        is_locked: false,
+        grid,
+        attrs: Default::default(),
+        enchantments: Default::default(),
+    }
+}
+
+fn novice_task(
+    id: i64,
+    task_type: i32,
+    pre: &[i64],
+    deliver: &[i64],
+    targets: Vec<Vec<i64>>,
+    exec_actions: Vec<Vec<String>>,
+) -> ro3_data::tasks::TaskDef {
+    ro3_data::tasks::TaskDef {
+        id,
+        task_type,
+        stronger_rank: 0,
+        pre: pre.to_vec(),
+        condition: 0,
+        if_reset: 0,
+        if_give_up: 0,
+        accept: 1,
+        deliver: deliver[0],
+        targets,
+        award: 0,
+        exp: 0,
+        exp_valid: true,
+        accept_args: vec![1],
+        deliver_args: deliver.to_vec(),
+        accept_actions: Vec::new(),
+        exec_actions,
+        track: Vec::new(),
+    }
+}
+
+async fn novice_dialog(fixture: &mut Fixture, dialog_id: i32) {
+    fixture
+        .state
+        .handle_task_message(
+            1,
+            CLIENT_NPC_INTERACT,
+            &ClientNpcInteractReq {
+                npc_uid: 0,
+                dialog_id,
+                areapointid: 9,
+                sort_id: 0,
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    fixture.state.settle_tasks(1).await;
+}
+
+async fn novice_area(fixture: &mut Fixture) {
+    fixture
+        .state
+        .handle_task_message(
+            1,
+            CLIENT_ENTER_AREA,
+            &ClientEnterAreaReq { area_id: 5 }.encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    fixture.state.settle_tasks(1).await;
+}
+
+async fn novice_deliver(fixture: &mut Fixture, id: i64) {
+    fixture
+        .state
+        .handle_task_message(
+            1,
+            TASK_DELIVERY,
+            &TaskDeliveryReq {
+                req: vec![ro3_proto::romsg::TaskDeliverySingleReq { id, npc_id: 9 }],
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    fixture.state.settle_tasks(1).await;
+}
+
+#[tokio::test]
+async fn novice_main_story_reaches_first_job_change() {
+    let mut fixture = make_fixture(0, 0).await;
+    let role_id = fixture.role_id;
+    let currency = fixture.state.sessions[&1]
+        .role
+        .as_ref()
+        .unwrap()
+        .currency
+        .clone();
+    let mut items = fixture.state.sessions[&1]
+        .role
+        .as_ref()
+        .unwrap()
+        .items
+        .clone();
+    items.extend([
+        novice_item(10, 1253013, 5, 1, 0),
+        novice_item(11, 1253014, 5, 1, 0),
+        novice_item(12, 3, 1, 2, 1),
+        novice_item(13, 3, 1, 2, 2),
+        novice_item(14, 3, 1, 2, 3),
+    ]);
+    fixture
+        .state
+        .roles
+        .save_bag(role_id, items.clone(), currency.clone())
+        .await
+        .unwrap();
+    let role = fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap();
+    role.items = items;
+    role.currency = currency;
+
+    let tasks = [
+        novice_task(
+            101000,
+            1,
+            &[999999],
+            &[1],
+            vec![vec![TARGET_DIALOG, 9, 10, 11]],
+            vec![],
+        ),
+        novice_task(
+            101010,
+            1,
+            &[101000],
+            &[1],
+            vec![vec![TARGET_AREA, 10, 5]],
+            vec![vec!["36".into(), "5350019".into()]],
+        ),
+        novice_task(
+            101020,
+            1,
+            &[101010],
+            &[1],
+            vec![vec![TARGET_DIALOG, 9, 10, 12]],
+            vec![],
+        ),
+        novice_task(
+            101030,
+            1,
+            &[101020],
+            &[1],
+            vec![vec![TARGET_COLLECT, 1253013, 5]],
+            vec![],
+        ),
+        novice_task(
+            101040,
+            1,
+            &[101030],
+            &[1],
+            vec![vec![TARGET_BASE_LEVEL, 1]],
+            vec![],
+        ),
+        novice_task(
+            101050,
+            1,
+            &[101040],
+            &[1],
+            vec![vec![TARGET_EQUIPMENT_QUALITY, 1, 1]],
+            vec![],
+        ),
+        novice_task(
+            101060,
+            1,
+            &[101050],
+            &[1],
+            vec![vec![TARGET_BASE_LEVEL, 1]],
+            vec![],
+        ),
+        novice_task(
+            101070,
+            18,
+            &[101060],
+            &[2, 9, 10, 9, 0],
+            vec![vec![TARGET_SUBMIT, 1253013, 5, 1]],
+            vec![vec!["345".into(), "1300018".into()]],
+        ),
+        novice_task(
+            101080,
+            1,
+            &[101070],
+            &[1],
+            vec![vec![TARGET_COLLECT, 1253014, 5]],
+            vec![],
+        ),
+        novice_task(
+            101090,
+            18,
+            &[101080],
+            &[2, 9, 10, 9, 0],
+            vec![vec![TARGET_SUBMIT, 1253014, 5, 1]],
+            vec![],
+        ),
+        novice_task(
+            101100,
+            1,
+            &[101090],
+            &[1],
+            vec![vec![TARGET_EQUIPMENT_QUALITY, 1, 3]],
+            vec![],
+        ),
+        novice_task(
+            101110,
+            1,
+            &[101100],
+            &[1],
+            vec![vec![TARGET_BASE_LEVEL, 1]],
+            vec![],
+        ),
+        novice_task(
+            101120,
+            1,
+            &[101110],
+            &[1],
+            vec![vec![TARGET_AREA, 10, 5]],
+            vec![vec!["41".into(), "12".into()], vec!["621".into()]],
+        ),
+        novice_task(
+            101122,
+            1,
+            &[101120],
+            &[1],
+            vec![vec![TARGET_AREA, 10, 5]],
+            vec![vec![
+                "1".into(),
+                "TOPBAR".into(),
+                "UI_Sys_GrowthManualPopPanel".into(),
+                "1".into(),
+            ]],
+        ),
+        novice_task(
+            101130,
+            1,
+            &[101122],
+            &[1],
+            vec![vec![TARGET_AREA, 10, 5]],
+            vec![vec!["36".into(), "5350021".into()]],
+        ),
+        novice_task(
+            102000,
+            1,
+            &[101130],
+            &[1],
+            vec![vec![TARGET_DIALOG, 9, 10, 14]],
+            vec![],
+        ),
+        novice_task(
+            102005,
+            1,
+            &[102000],
+            &[1],
+            vec![vec![TARGET_DIALOG, 9, 10, 15]],
+            vec![],
+        ),
+        novice_task(
+            102010,
+            1,
+            &[102005],
+            &[1],
+            vec![vec![TARGET_AREA, 10, 5]],
+            vec![vec!["36".into(), "5350018".into()]],
+        ),
+        novice_task(
+            102011,
+            1,
+            &[102010],
+            &[1],
+            vec![vec![TARGET_DIALOG, 9, 10, 16]],
+            vec![],
+        ),
+        novice_task(
+            102012,
+            1,
+            &[102011],
+            &[1],
+            vec![vec![TARGET_BASE_LEVEL, 1]],
+            vec![],
+        ),
+        novice_task(
+            102013,
+            1,
+            &[102012],
+            &[1],
+            vec![vec![TARGET_BASE_LEVEL, 1]],
+            vec![],
+        ),
+        novice_task(
+            102014,
+            1,
+            &[102011],
+            &[1],
+            vec![vec![TARGET_DIALOG, 9, 10, 17]],
+            vec![],
+        ),
+        novice_task(
+            102015,
+            1,
+            &[102014],
+            &[1],
+            vec![vec![TARGET_CLIENT_INTERACT, 901, 1]],
+            vec![],
+        ),
+        novice_task(
+            102016,
+            1,
+            &[102015],
+            &[1],
+            vec![vec![TARGET_JOB_CHANGE, 1000]],
+            vec![],
+        ),
+    ];
+    fixture.state.task_index.defs.clear();
+    for task in tasks {
+        fixture.state.task_index.defs.insert(task.id, task);
+    }
+
+    fixture.state.tasks_login_sync(1).await;
+    assert_eq!(
+        stored_book(&fixture).await.infos[&101000].status,
+        TASK_RUNNING
+    );
+
+    novice_dialog(&mut fixture, 11).await;
+    assert_eq!(
+        stored_book(&fixture).await.infos[&101010].status,
+        TASK_RUNNING
+    );
+    novice_area(&mut fixture).await;
+    assert_eq!(
+        stored_book(&fixture).await.infos[&101020].status,
+        TASK_RUNNING
+    );
+    novice_dialog(&mut fixture, 12).await;
+    assert_eq!(
+        stored_book(&fixture).await.infos[&101070].status,
+        TASK_FINISH
+    );
+
+    novice_deliver(&mut fixture, 101070).await;
+    assert_eq!(
+        stored_book(&fixture).await.infos[&101090].status,
+        TASK_FINISH
+    );
+    assert!(fixture
+        .state
+        .roles
+        .load_items(role_id)
+        .await
+        .unwrap()
+        .iter()
+        .all(|item| item.entry != 1253013));
+
+    novice_deliver(&mut fixture, 101090).await;
+    assert_eq!(
+        stored_book(&fixture).await.infos[&101120].status,
+        TASK_RUNNING
+    );
+    assert!(fixture
+        .state
+        .roles
+        .load_items(role_id)
+        .await
+        .unwrap()
+        .iter()
+        .all(|item| item.entry != 1253014));
+
+    novice_area(&mut fixture).await;
+    assert_eq!(
+        stored_book(&fixture).await.infos[&101122].status,
+        TASK_RUNNING
+    );
+    novice_area(&mut fixture).await;
+    assert_eq!(
+        stored_book(&fixture).await.infos[&101130].status,
+        TASK_RUNNING
+    );
+    novice_area(&mut fixture).await;
+    assert_eq!(
+        stored_book(&fixture).await.infos[&102000].status,
+        TASK_RUNNING
+    );
+
+    novice_dialog(&mut fixture, 14).await;
+    assert_eq!(
+        stored_book(&fixture).await.infos[&102005].status,
+        TASK_RUNNING
+    );
+    novice_dialog(&mut fixture, 15).await;
+    assert_eq!(
+        stored_book(&fixture).await.infos[&102010].status,
+        TASK_RUNNING
+    );
+    novice_area(&mut fixture).await;
+    assert_eq!(
+        stored_book(&fixture).await.infos[&102011].status,
+        TASK_RUNNING
+    );
+    novice_dialog(&mut fixture, 16).await;
+    assert_eq!(
+        stored_book(&fixture).await.infos[&102014].status,
+        TASK_RUNNING
+    );
+    novice_dialog(&mut fixture, 17).await;
+    assert_eq!(
+        stored_book(&fixture).await.infos[&102015].status,
+        TASK_RUNNING
+    );
+
+    fixture
+        .state
+        .handle_task_message(
+            1,
+            TRIGGER_TASK_EVENT,
+            &TriggerTaskEventReq {
+                task_id: 901,
+                goal_count: 1,
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    fixture.state.settle_tasks(1).await;
+    let before_job_change = stored_book(&fixture).await;
+    assert_eq!(before_job_change.infos[&102016].status, TASK_RUNNING);
+    assert_eq!(before_job_change.infos[&102016].complete_num, vec![0]);
+
+    {
+        let role = fixture
+            .state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap();
+        role.row.level = 10;
+        role.row.job_level = 10;
+        role.row.job_exp = 0;
+    }
+    fixture
+        .state
+        .roles
+        .save_progress(role_id, 10, 0, 10, 0)
+        .await
+        .unwrap();
+    fixture
+        .state
+        .transform_job(
+            1,
+            &ro3_proto::romsg::PlayerTransformJobReq { job_id: 1100 }.encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    fixture.state.settle_tasks(1).await;
+
+    assert_eq!(
+        stored_book(&fixture).await.infos[&102016].status,
+        TASK_STATUS_DELIVERY
+    );
+    assert_eq!(
+        fixture
+            .state
+            .roles
+            .get(role_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .career,
+        1100
+    );
+}
+
+#[tokio::test]
+async fn equipping_equipment_settles_quality_targets() {
+    use ro3_proto::romsg::{EquipItemOprReq, EquipItemOprType, EquipPosType};
+
+    let mut fixture = make_fixture(0, 0).await;
+    let role_id = fixture.role_id;
+    let currency = fixture.state.sessions[&1]
+        .role
+        .as_ref()
+        .unwrap()
+        .currency
+        .clone();
+    let mut items = fixture.state.sessions[&1]
+        .role
+        .as_ref()
+        .unwrap()
+        .items
+        .clone();
+    let mut equipment = novice_item(12, 3, 1, 1, 0);
+    equipment.attrs.insert(3, 1);
+    items.push(equipment);
+    fixture
+        .state
+        .roles
+        .save_bag(role_id, items.clone(), currency.clone())
+        .await
+        .unwrap();
+    let role = fixture
+        .state
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .role
+        .as_mut()
+        .unwrap();
+    role.items = items;
+    role.currency = currency;
+    let task = novice_task(
+        101050,
+        1,
+        &[],
+        &[1],
+        vec![vec![TARGET_EQUIPMENT_QUALITY, 1, 1]],
+        vec![],
+    );
+    fixture.state.task_index.defs.clear();
+    fixture.state.task_index.defs.insert(task.id, task);
+
+    fixture.state.tasks_login_sync(1).await;
+    assert_eq!(
+        stored_book(&fixture).await.infos[&101050].status,
+        TASK_RUNNING
+    );
+    assert_eq!(
+        stored_book(&fixture).await.infos[&101050].complete_num,
+        vec![0]
+    );
+
+    fixture
+        .state
+        .equip_item(
+            1,
+            &EquipItemOprReq {
+                opr: EquipItemOprType::EquipOprTypeEquip as i32,
+                pos: EquipPosType::MainHand as i32,
+                item_guid: 12,
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    let response = frames(&mut fixture)
+        .into_iter()
+        .find(|(id, _)| *id == crate::msg_id::EQUIP_OPR)
+        .map(|(_, body)| ro3_proto::romsg::EquipItemOprResp::decode(body.as_slice()).unwrap())
+        .unwrap();
+    assert_eq!(response.result, 0);
+    fixture.state.settle_pending_tasks().await;
+    assert_eq!(
+        stored_book(&fixture).await.infos[&101050].status,
+        TASK_STATUS_DELIVERY
+    );
 }
