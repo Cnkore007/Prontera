@@ -4,9 +4,183 @@
     "repository": "https://github.com/aethai/ro3emu-server",
     "commit": "0e45b36570be414754f04f7493675e5425a0a12b",
     "path": "src/Ro3Emu.Server/Reconstructed/raid-trials.json",
-    "key": "nasha"
+    "keys": ["nasha", "maya", "osiris", "pharaoh", "orc-hero", "baphomet"]
   },
   "raids": {
+    "maya": {
+      "name": "Maya (five-player raid, Ant Hell 3120501)",
+      "bosses": [4340005, 4340000],
+      "evidence": [
+        "ChatConfig and the guide name Petrify Mist: a circle appears where each player stands and they must move away before the Petrifying Mist lands.",
+        "NPCConfig 4340015 is the Petrify Mist circle. SkillConfig 4342301 is Petrifying Mist Tracking; BuffConfig 4340301 is the petrify debuff.",
+        "The other Maya trials use Quicksand pulls and Silk Spit links and remain outside this static trial slice."
+      ],
+      "guessed": [
+        "Petrify Mist starts 55 s after Maya engages, repeats every 70 s, and places one circle at each fighter's current position.",
+        "A fighter still within 4 m when the 4 s window closes takes 30% of maximum HP as Petrifying Mist Tracking and Petrify for 3 s; one who moved away is unharmed."
+      ],
+      "trials": [
+        {
+          "name": "Petrify Mist",
+          "start": { "firstMs": 55000, "everyMs": 70000 },
+          "windowMs": 4000,
+          "boss": {},
+          "objects": [
+            {
+              "npc": 4340015,
+              "at": { "onPlayers": true }
+            }
+          ],
+          "rule": "avoid",
+          "radius": 4,
+          "fail": { "who": "failing", "hpPercent": 30, "skill": 4342301, "buff": 4340301, "buffMs": 3000 }
+        }
+      ]
+    },
+    "osiris": {
+      "name": "Osiris (five-player raid, Pyramid 3120601)",
+      "bosses": [4360004, 4360000],
+      "evidence": [
+        "ChatConfig 5004 is the Star Shift countdown and TenChallengeHandbookIDConfig 1050603 names Astral Shift.",
+        "NPCConfig 4360008 is the type-4 Astral Shift circle and SkillConfig 4361701 is the Astral Shift hit.",
+        "Dark Pulse uses moving beams and destructible Horongs, so it remains outside this static slice."
+      ],
+      "guessed": [
+        "Astral Shift starts 55 s after Osiris engages and repeats 60 s after the previous window ends.",
+        "One circle is frozen under each fighter at the start; a fighter still within 3 m after 5 s takes 35% of maximum HP."
+      ],
+      "trials": [
+        {
+          "name": "Astral Shift",
+          "start": { "firstMs": 55000, "everyMs": 60000 },
+          "tips": [5004],
+          "tipParam": "countdown",
+          "windowMs": 5000,
+          "objects": [
+            {
+              "npc": 4360008,
+              "at": { "onPlayers": true }
+            }
+          ],
+          "rule": "avoid",
+          "radius": 3,
+          "fail": { "who": "failing", "hpPercent": 35, "skill": 4361701 }
+        }
+      ]
+    },
+    "pharaoh": {
+      "name": "Pharaoh (five-player raid, Sphinx 3120701)",
+      "bosses": [4370000, 4370001],
+      "evidence": [
+        "ChatConfig 4370002 and 4314408 require hiding behind the Pyramid for Divine Light Purification; 4370005 requires moving away from a marked player.",
+        "NPCConfig 4370003 is the type-4 Pyramid at authored points 66-69; BuffConfig 4374901 is the AOE Marker.",
+        "Coffin Trap and Death Ray use destructible or rotating objects and remain outside this static slice."
+      ],
+      "guessed": [
+        "Divine Light Purification starts 45 s in and repeats 60 s after the previous window ends; Pharaoh holds for 8 s and players must stand in a 2 m half-width, 6 m deep Pyramid shadow.",
+        "Marked starts 65 s in and repeats 60 s after the previous window ends; two marked players with anyone within 6 m, and those nearby players, take 40% of maximum HP."
+      ],
+      "trials": [
+        {
+          "name": "Divine Light Purification",
+          "start": { "firstMs": 45000, "everyMs": 60000 },
+          "tips": [4370002, 4314408],
+          "windowMs": 8000,
+          "boss": { "hold": true, "show": 4371101 },
+          "objects": [
+            {
+              "npc": 4370003,
+              "at": { "points": [66, 67, 68, 69] }
+            }
+          ],
+          "rule": "shelter",
+          "width": 2,
+          "depth": 6,
+          "fail": { "who": "failing", "hpPercent": 55, "skill": 4371101 }
+        },
+        {
+          "name": "Marked",
+          "start": { "firstMs": 65000, "everyMs": 60000 },
+          "tips": [4370005],
+          "windowMs": 6000,
+          "marks": { "count": 2, "buff": 4374901 },
+          "rule": "spread",
+          "radius": 6,
+          "fail": { "who": "failing", "hpPercent": 40, "skill": 4370401 }
+        }
+      ]
+    },
+    "orc-hero": {
+      "name": "Orc Hero (five-player raid, Orc Village 3120101)",
+      "bosses": [43100003, 43100000],
+      "evidence": [
+        "TenChallengeHandbookIDConfig 1050201 requires players to stay apart during Blade Deflection.",
+        "BuffConfig 4311601 is the Weapon Deflection Mechanic Callout and SkillConfig 4310901 is the repeated ricochet hit.",
+        "Lost Giant Blade and Giant-Blade Kunai require pickup/carry rules and remain outside this static slice."
+      ],
+      "guessed": [
+        "Blade Deflection starts 80 s in and repeats 70 s after the previous window ends; three random fighters are marked.",
+        "After 6 s a marked fighter with anyone within 5 m, and those nearby fighters, take 30% of maximum HP."
+      ],
+      "trials": [
+        {
+          "name": "Blade Deflection",
+          "start": { "firstMs": 80000, "everyMs": 70000 },
+          "windowMs": 6000,
+          "marks": { "count": 3, "buff": 4311601 },
+          "rule": "spread",
+          "radius": 5,
+          "fail": { "who": "failing", "hpPercent": 30, "skill": 4310901 }
+        }
+      ]
+    },
+    "baphomet": {
+      "name": "Baphomet (five-player raid, Labyrinth 3120901)",
+      "bosses": [4390000, 4390001],
+      "evidence": [
+        "ChatConfig 4314472 requires hiding behind a stone pillar and 4314475 requires moving away before the pillars explode.",
+        "NPCConfig 4390004 is the type-4 stone pillar at authored points 29-34; SkillConfig 4393301 is the full-screen hit and 4392501 is the pillar blast.",
+        "Charge, Summon Evil, Scythe Dance and Triple Charge use lanes, HP phases or moving objects and remain outside this static slice."
+      ],
+      "guessed": [
+        "Demonic Pillar starts 30 s in and repeats 70 s after the previous window ends; Baphomet holds for 8 s and players must stand in a 2 m half-width, 6 m deep pillar shadow.",
+        "Pillar blast starts 44 s in and repeats 70 s after the previous window ends; a fighter within 5 m of a pillar after 5 s takes 30% of maximum HP."
+      ],
+      "trials": [
+        {
+          "name": "Demonic Pillar",
+          "start": { "firstMs": 30000, "everyMs": 70000 },
+          "tips": [4314472],
+          "windowMs": 8000,
+          "boss": { "hold": true, "show": 4393301 },
+          "objects": [
+            {
+              "npc": 4390004,
+              "at": { "points": [29, 30, 31, 32, 33, 34] }
+            }
+          ],
+          "rule": "shelter",
+          "width": 2,
+          "depth": 6,
+          "fail": { "who": "failing", "hpPercent": 50, "skill": 4393301 }
+        },
+        {
+          "name": "Pillar blast",
+          "start": { "firstMs": 44000, "everyMs": 70000 },
+          "tips": [4314475],
+          "windowMs": 5000,
+          "objects": [
+            {
+              "npc": 4390004,
+              "at": { "points": [29, 30, 31, 32, 33, 34] }
+            }
+          ],
+          "rule": "avoid",
+          "radius": 5,
+          "fail": { "who": "failing", "hpPercent": 30, "skill": 4392501 }
+        }
+      ]
+    },
     "nasha": {
       "name": "Nasha (Realm of the Gods 3020102)",
       "bosses": [14740100, 14740000, 14740200],

@@ -1,5 +1,5 @@
-//! Authoritative raid-trial runtime. The first supported slice is Nasha's
-//! static `stand` dance test; other upstream rules remain absent and fail closed.
+//! Authoritative raid-trial runtime for the supported static `stand`, `avoid`,
+//! `spread`, and `shelter` slices. Unsupported rules fail closed.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
@@ -33,7 +33,7 @@ struct UpstreamRef {
     repository: String,
     commit: String,
     path: String,
-    key: String,
+    keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -54,14 +54,23 @@ pub(crate) struct RaidScript {
 struct RaidTrial {
     name: String,
     start: TrialStart,
+    #[serde(default)]
     tips: Vec<i32>,
     #[serde(default)]
     tip_param: String,
     window_ms: u64,
+    #[serde(default)]
     boss: TrialBoss,
+    #[serde(default)]
     objects: Vec<TrialObject>,
     rule: String,
+    #[serde(default)]
     radius: f32,
+    #[serde(default)]
+    width: f32,
+    #[serde(default)]
+    depth: f32,
+    marks: Option<TrialMarks>,
     success: Option<TrialOutcome>,
     fail: TrialOutcome,
 }
@@ -77,9 +86,19 @@ struct TrialStart {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
+#[derive(Default)]
 struct TrialBoss {
     hold: bool,
     show: i32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrialMarks {
+    count: u32,
+    #[serde(default)]
+    buff: i32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -91,12 +110,27 @@ struct TrialObject {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
 struct TrialPlace {
     points: Vec<i64>,
     #[serde(rename = "perPlayer")]
     per_player: u32,
     min: u32,
     max: u32,
+    #[serde(rename = "onPlayers")]
+    on_players: bool,
+}
+
+impl Default for TrialPlace {
+    fn default() -> Self {
+        Self {
+            points: Vec::new(),
+            per_player: 0,
+            min: 0,
+            max: u32::MAX,
+            on_players: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -143,7 +177,7 @@ impl RaidTrialCatalog {
         for script in document.raids.values() {
             if script.name.is_empty()
                 || script.bosses.is_empty()
-                || script.trials.len() != 1
+                || script.trials.is_empty()
                 || script.bosses.iter().any(|boss| *boss <= 0)
                 || !script.trials.iter().all(valid_trial)
             {
@@ -155,7 +189,13 @@ impl RaidTrialCatalog {
                 }
             }
         }
-        if !document.raids.contains_key(&document.upstream.key) {
+        let upstream_keys = document.upstream.keys.iter().collect::<HashSet<_>>();
+        if upstream_keys.len() != document.upstream.keys.len()
+            || upstream_keys.len() != document.raids.len()
+            || upstream_keys
+                .into_iter()
+                .any(|key| !document.raids.contains_key(key))
+        {
             return None;
         }
         Some(Self { by_boss })
@@ -169,7 +209,9 @@ impl RaidTrialCatalog {
         let mut skills = HashSet::new();
         if let Some(script) = Self::load().for_boss(npc) {
             for trial in &script.trials {
-                skills.insert(i64::from(trial.boss.show));
+                if trial.boss.show > 0 {
+                    skills.insert(i64::from(trial.boss.show));
+                }
                 add_outcome_skills(&mut skills, &trial.fail);
                 if let Some(success) = &trial.success {
                     add_outcome_skills(&mut skills, success);
@@ -187,21 +229,44 @@ fn add_outcome_skills(skills: &mut HashSet<i64>, outcome: &TrialOutcome) {
 }
 
 fn valid_trial(trial: &RaidTrial) -> bool {
+    let static_shape = match trial.rule.as_str() {
+        "stand" | "avoid" => {
+            trial.radius.is_finite()
+                && trial.radius > 0.0
+                && trial.width == 0.0
+                && trial.depth == 0.0
+                && !trial.objects.is_empty()
+        }
+        "shelter" => {
+            trial.radius == 0.0
+                && trial.width.is_finite()
+                && trial.width > 0.0
+                && trial.depth.is_finite()
+                && trial.depth > 0.0
+                && !trial.objects.is_empty()
+        }
+        "spread" => {
+            trial.radius.is_finite()
+                && trial.radius > 0.0
+                && trial.width == 0.0
+                && trial.depth == 0.0
+                && trial.objects.is_empty()
+                && trial.marks.as_ref().is_some_and(|marks| marks.count > 0)
+        }
+        _ => false,
+    };
     !trial.name.is_empty()
         && trial.start.first_ms > 0
         && !(trial.start.every_ms > 0 && trial.start.every_ms < 10_000)
         && trial.window_ms > 0
         && matches!(trial.tip_param.as_str(), "" | "countdown")
-        && trial.rule == "stand"
-        && trial.radius.is_finite()
-        && trial.radius > 0.0
-        && trial.boss.hold
-        && trial.boss.show > 0
-        && !trial.tips.is_empty()
+        && static_shape
+        && (!trial.boss.hold || trial.boss.show > 0)
         && trial.tips.iter().all(|tip| *tip > 0)
-        && !trial.objects.is_empty()
         && trial.objects.iter().all(valid_object)
         && valid_outcome(&trial.fail, "failing")
+        && (trial.rule != "spread" || trial.marks.is_some())
+        && (trial.rule == "spread" || trial.marks.is_none())
         && trial
             .success
             .as_ref()
@@ -209,14 +274,20 @@ fn valid_trial(trial: &RaidTrial) -> bool {
 }
 
 fn valid_object(object: &TrialObject) -> bool {
+    if object.npc <= 0 {
+        return false;
+    }
+    if object.at.on_players {
+        return object.at.points.is_empty()
+            && object.at.per_player == 0
+            && object.at.min == 0
+            && object.at.max == u32::MAX;
+    }
     let mut points = HashSet::new();
-    object.npc > 0
-        && !object.at.points.is_empty()
+    !object.at.points.is_empty()
         && object.at.points.iter().all(|point| *point > 0)
         && object.at.points.iter().all(|point| points.insert(*point))
-        && object.at.per_player > 0
-        && object.at.min > 0
-        && object.at.max >= object.at.min
+        && (object.at.per_player == 0 || (object.at.min > 0 && object.at.max >= object.at.min))
 }
 
 fn valid_outcome(outcome: &TrialOutcome, who: &str) -> bool {
@@ -235,6 +306,8 @@ struct TrialRun {
     ends_at_ms: u64,
     actors: scripted::SceneActors,
     show_session_id: i64,
+    marked_role_ids: HashSet<i64>,
+    marked_buffs: Vec<(u64, i64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -243,7 +316,7 @@ pub(crate) struct RaidTrialRuntime {
     boss_uid: i64,
     scene: i64,
     engaged_at_ms: u64,
-    next_due_ms: u64,
+    next_due_ms: Vec<u64>,
     quiet_until_ms: u64,
     next_tick_ms: u64,
     active: Option<TrialRun>,
@@ -251,12 +324,13 @@ pub(crate) struct RaidTrialRuntime {
 
 impl RaidTrialRuntime {
     fn new(script: RaidScript, boss_uid: i64, scene: i64) -> Self {
+        let next_due_ms = vec![u64::MAX; script.trials.len()];
         Self {
             script,
             boss_uid,
             scene,
             engaged_at_ms: 0,
-            next_due_ms: u64::MAX,
+            next_due_ms,
             quiet_until_ms: 0,
             next_tick_ms: 0,
             active: None,
@@ -269,6 +343,21 @@ struct TrialParticipant {
     session_id: u64,
     role_id: i64,
     pos: [f32; 3],
+    face: f32,
+}
+
+fn trial_circle_positions(run: &TrialRun) -> Vec<[f32; 3]> {
+    let circles = run
+        .actors
+        .active()
+        .iter()
+        .filter_map(|actor| {
+            run.actors
+                .placement(actor.uid)
+                .map(|placement| placement.pos)
+        })
+        .collect::<Vec<_>>();
+    circles
 }
 
 impl LoopState {
@@ -356,19 +445,15 @@ impl LoopState {
                     self.clear_raid_trial_run(&run, runtime.boss_uid, now);
                 }
                 runtime.engaged_at_ms = 0;
-                runtime.next_due_ms = u64::MAX;
+                runtime.next_due_ms.fill(u64::MAX);
                 self.raid_trials.insert(instance_id, runtime);
                 continue;
             }
             if runtime.engaged_at_ms == 0 {
                 runtime.engaged_at_ms = now;
-                runtime.next_due_ms = runtime
-                    .script
-                    .trials
-                    .iter()
-                    .map(|trial| now.saturating_add(trial.start.first_ms))
-                    .min()
-                    .unwrap_or(u64::MAX);
+                for (due, trial) in runtime.next_due_ms.iter_mut().zip(&runtime.script.trials) {
+                    *due = now.saturating_add(trial.start.first_ms);
+                }
             }
             if runtime
                 .active
@@ -376,11 +461,17 @@ impl LoopState {
                 .is_some_and(|run| now >= run.ends_at_ms)
             {
                 self.end_raid_trial(&mut runtime, true, now);
-            } else if runtime.active.is_none()
-                && now >= runtime.next_due_ms
-                && now >= runtime.quiet_until_ms
-            {
-                self.start_raid_trial(&mut runtime, now);
+            } else if runtime.active.is_none() && now >= runtime.quiet_until_ms {
+                let due = runtime
+                    .next_due_ms
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, due)| now >= **due)
+                    .min_by_key(|(index, due)| (**due, *index))
+                    .map(|(index, _)| index);
+                if let Some(index) = due {
+                    self.start_raid_trial(&mut runtime, index, now);
+                }
             }
             self.raid_trials.insert(instance_id, runtime);
         }
@@ -422,6 +513,7 @@ impl LoopState {
                         session_id: *session_id,
                         role_id: role.row.id,
                         pos: role.pos,
+                        face: role.face,
                     })
             })
             .collect::<Vec<_>>();
@@ -438,16 +530,26 @@ impl LoopState {
             .chain([&trial.fail.say])
             .chain(trial.success.as_ref().map(|outcome| &outcome.say))
             .all(|chat| *chat == 0 || data.row("ChatConfig", i64::from(*chat)).is_some())
-            && data
-                .row("SkillConfig", i64::from(trial.boss.show))
-                .is_some()
+            && (trial.boss.show == 0
+                || data
+                    .row("SkillConfig", i64::from(trial.boss.show))
+                    .is_some())
             && (trial.fail.skill == 0
                 || data
                     .row("SkillConfig", i64::from(trial.fail.skill))
                     .is_some())
             && (trial.success.as_ref().is_none_or(|success| {
-                success.buff == 0 || data.row("BuffConfig", i64::from(success.buff)).is_some()
+                success.skill == 0 || data.row("SkillConfig", i64::from(success.skill)).is_some()
             }))
+            && (trial
+                .success
+                .as_ref()
+                .is_none_or(|success| success.buff == 0 || valid_buff(data, success.buff)))
+            && (trial.fail.buff == 0 || valid_buff(data, trial.fail.buff))
+            && trial
+                .marks
+                .as_ref()
+                .is_none_or(|marks| marks.buff == 0 || valid_buff(data, marks.buff))
             && trial.objects.iter().all(|object| {
                 data.row("NPCConfig", i64::from(object.npc))
                     .is_some_and(|row| ro3_data::int(row, "_iNPCType") == 4)
@@ -459,8 +561,8 @@ impl LoopState {
             })
     }
 
-    fn start_raid_trial(&mut self, runtime: &mut RaidTrialRuntime, now: u64) {
-        let Some(trial) = runtime.script.trials.first().cloned() else {
+    fn start_raid_trial(&mut self, runtime: &mut RaidTrialRuntime, index: usize, now: u64) {
+        let Some(trial) = runtime.script.trials.get(index).cloned() else {
             return;
         };
         let participants = self.raid_trial_participants(
@@ -478,50 +580,126 @@ impl LoopState {
         let instance_id = boss.instance_id;
         let boss_uid = boss.uid;
         let mut wanted = Vec::new();
+        let mut placements = HashMap::new();
+        let authored_points = trial
+            .objects
+            .iter()
+            .flat_map(|object| object.at.points.iter().copied())
+            .collect::<HashSet<_>>();
+        let mut anchors = self
+            .world_data
+            .map(runtime.scene)
+            .points
+            .keys()
+            .copied()
+            .filter(|point| *point > 0 && !authored_points.contains(point))
+            .collect::<Vec<_>>();
+        anchors.sort_unstable();
+        let mut anchors = anchors.into_iter();
         for object in &trial.objects {
-            let mut points = object.at.points.clone();
-            let seed = (boss_uid as u64).rotate_left(17) ^ now.rotate_left(31) ^ object.npc as u64;
-            points.shuffle(&mut StdRng::seed_from_u64(seed));
-            let count = (object.at.per_player as usize * participants.len())
-                .clamp(object.at.min as usize, object.at.max as usize)
-                .min(points.len());
-            for point in points.into_iter().take(count) {
-                wanted.push(scripted::SceneActor {
-                    npc: object.npc,
-                    point,
-                    buffs: Vec::new(),
-                    offset: [0.0, 0.0],
-                    companion: false,
-                });
+            if object.at.on_players {
+                for participant in &participants {
+                    let Some(point) = anchors.next() else {
+                        return;
+                    };
+                    let id = scripted::ActorId {
+                        npc: object.npc,
+                        point,
+                    };
+                    wanted.push(scripted::SceneActor {
+                        npc: object.npc,
+                        point,
+                        buffs: Vec::new(),
+                        offset: [0.0, 0.0],
+                        companion: false,
+                    });
+                    placements.insert(
+                        id,
+                        scripted::ActorPlacement {
+                            pos: participant.pos,
+                            face: participant.face,
+                        },
+                    );
+                }
+            } else {
+                let mut points = object.at.points.clone();
+                let seed =
+                    (boss_uid as u64).rotate_left(17) ^ now.rotate_left(31) ^ object.npc as u64;
+                points.shuffle(&mut StdRng::seed_from_u64(seed));
+                let count = if object.at.per_player > 0 {
+                    (object.at.per_player as usize * participants.len())
+                        .clamp(object.at.min as usize, object.at.max as usize)
+                        .min(points.len())
+                } else {
+                    points.len()
+                };
+                for point in points.into_iter().take(count) {
+                    wanted.push(scripted::SceneActor {
+                        npc: object.npc,
+                        point,
+                        buffs: Vec::new(),
+                        offset: [0.0, 0.0],
+                        companion: false,
+                    });
+                }
             }
         }
         wanted.sort_by_key(|actor| actor.point);
         let mut actors = scripted::SceneActors::new();
-        let resolver = scripted::LoopActorResolver {
-            world_data: self.world_data.as_ref(),
-            scene: runtime.scene,
-        };
-        if !actors.can_sync_runtime(&wanted, &resolver)
-            || self
-                .sync_scripted_actors(runtime.scene, instance_id, &mut actors, &wanted)
-                .is_none()
+        if self
+            .sync_scripted_actors_with_placements(
+                runtime.scene,
+                instance_id,
+                &mut actors,
+                &wanted,
+                &placements,
+            )
+            .is_none()
         {
             return;
         }
         let ends_at_ms = now.saturating_add(trial.window_ms);
-        runtime.next_due_ms = if trial.start.every_ms > 0 {
+        runtime.next_due_ms[index] = if trial.start.every_ms > 0 {
             ends_at_ms.saturating_add(trial.start.every_ms)
         } else {
             u64::MAX
         };
-        runtime.active = Some(TrialRun {
+        let mut run = TrialRun {
             trial,
             scene: runtime.scene,
             instance_id,
             ends_at_ms,
             actors,
             show_session_id: 0,
-        });
+            marked_role_ids: HashSet::new(),
+            marked_buffs: Vec::new(),
+        };
+        if let Some(marks) = &run.trial.marks {
+            let mut drawn = participants.clone();
+            let seed = (boss_uid as u64).rotate_left(17)
+                ^ now.rotate_left(31)
+                ^ (index as u64).rotate_left(47)
+                ^ run.trial.name.len() as u64;
+            drawn.shuffle(&mut StdRng::seed_from_u64(seed));
+            drawn.truncate((marks.count as usize).min(drawn.len()));
+            let mark_ms =
+                u32::try_from(run.trial.window_ms.saturating_add(1_000)).unwrap_or(u32::MAX);
+            for participant in drawn {
+                run.marked_role_ids.insert(participant.role_id);
+                if marks.buff > 0 {
+                    if let Some(guid) = self.add_raid_trial_buff(
+                        participant.session_id,
+                        marks.buff,
+                        mark_ms,
+                        boss_uid,
+                        now,
+                    ) {
+                        run.marked_buffs.push((participant.session_id, guid));
+                    }
+                }
+            }
+        }
+        runtime.active = Some(run);
         for tip in &runtime.active.as_ref().unwrap().trial.tips {
             self.send_raid_trial_tip(instance_id, *tip, &runtime.active.as_ref().unwrap().trial);
         }
@@ -531,6 +709,8 @@ impl LoopState {
                 unit.busy_until_ms = unit.busy_until_ms.max(ends_at_ms);
                 unit.next_swing_ms = unit.next_swing_ms.max(ends_at_ms);
             }
+        }
+        if trial.boss.show > 0 {
             self.play_raid_trial_show(runtime.active.as_mut().unwrap(), boss_uid, now);
         }
     }
@@ -613,10 +793,11 @@ impl LoopState {
         } else {
             Vec::new()
         };
-        let (passed, failing) = judge_stand_trial(&run, &participants);
+        let boss_pos = boss.as_ref().map_or([0.0; 3], |unit| unit.pos);
+        let (passed, failing) = judge_static_trial_at(&run, &participants, boss_pos);
         if judge && boss_fights {
             if !failing.is_empty() {
-                self.apply_raid_trial_failure(runtime.boss_uid, &run.trial.fail, &failing);
+                self.apply_raid_trial_failure(runtime.boss_uid, &run.trial.fail, &failing, now);
             }
             if !passed.is_empty() {
                 self.apply_raid_trial_success(
@@ -635,6 +816,7 @@ impl LoopState {
         boss_uid: i64,
         outcome: &TrialOutcome,
         failing: &[TrialParticipant],
+        now: u64,
     ) {
         let Some(boss) = self.monsters.get(&boss_uid) else {
             return;
@@ -652,6 +834,21 @@ impl LoopState {
                 outcome.hp_percent.saturating_mul(100),
                 super::MonsterDebuffMode::Row,
             );
+            if outcome.buff > 0
+                && self
+                    .sessions
+                    .get(&participant.session_id)
+                    .and_then(|session| session.role.as_ref())
+                    .is_some_and(|role| !role.dead)
+            {
+                self.add_raid_trial_buff(
+                    participant.session_id,
+                    outcome.buff,
+                    outcome.buff_ms,
+                    boss_uid,
+                    now,
+                );
+            }
         }
         for participant in failing {
             if self
@@ -702,16 +899,13 @@ impl LoopState {
         duration_ms: u32,
         source_id: i64,
         now: u64,
-    ) {
+    ) -> Option<i64> {
         let data = self.world_data.data().clone();
         let change = {
-            let Some(role) = self
+            let role = self
                 .sessions
                 .get_mut(&session_id)
-                .and_then(|session| session.role.as_mut())
-            else {
-                return;
-            };
+                .and_then(|session| session.role.as_mut())?;
             crate::add_buff(
                 &mut role.buffs,
                 data.as_ref(),
@@ -733,6 +927,7 @@ impl LoopState {
         }
         self.rebuild_player_properties(session_id);
         self.publish_player_stats(session_id, false);
+        change.added.as_ref().map(|buff| buff.guid)
     }
 
     fn send_raid_trial_say(&mut self, session_id: u64, chat: i32) {
@@ -788,6 +983,25 @@ impl LoopState {
                 unit.next_swing_ms = unit.next_swing_ms.min(now);
             }
         }
+        let mut removed = BTreeMap::<u64, Vec<i64>>::new();
+        for (session_id, guid) in &run.marked_buffs {
+            if let Some(role) = self
+                .sessions
+                .get_mut(session_id)
+                .and_then(|session| session.role.as_mut())
+            {
+                let before = role.buffs.len();
+                role.buffs.retain(|buff| buff.guid != *guid);
+                if role.buffs.len() != before {
+                    removed.entry(*session_id).or_default().push(*guid);
+                }
+            }
+        }
+        for (session_id, guids) in removed {
+            self.publish_buff_removed(session_id, &guids);
+            self.rebuild_player_properties(session_id);
+            self.publish_player_stats(session_id, false);
+        }
     }
 
     pub(crate) fn clear_raid_trials_for_instance(&mut self, instance_id: i64, now: u64) {
@@ -800,34 +1014,91 @@ impl LoopState {
     }
 }
 
-fn judge_stand_trial(
+fn judge_static_trial_at(
     run: &TrialRun,
     participants: &[TrialParticipant],
+    boss_pos: [f32; 3],
 ) -> (Vec<TrialParticipant>, Vec<TrialParticipant>) {
-    let circles = run
-        .actors
-        .active()
-        .iter()
-        .filter_map(|actor| {
-            run.actors
-                .placement(actor.uid)
-                .map(|placement| placement.pos)
-        })
-        .collect::<Vec<_>>();
+    let circles = trial_circle_positions(run);
+    let spread_failing =
+        spread_failing_role_ids(participants, &run.marked_role_ids, run.trial.radius);
     participants.iter().fold(
         (Vec::new(), Vec::new()),
         |(mut passed, mut failing), participant| {
-            if circles
-                .iter()
-                .any(|pos| distance_xz(*pos, participant.pos) <= run.trial.radius)
-            {
-                passed.push(*participant);
-            } else {
+            let failed = match run.trial.rule.as_str() {
+                "stand" => !circles
+                    .iter()
+                    .any(|pos| distance_xz(*pos, participant.pos) <= run.trial.radius),
+                "avoid" => circles
+                    .iter()
+                    .any(|pos| distance_xz(*pos, participant.pos) <= run.trial.radius),
+                "shelter" => !circles.iter().any(|cover| {
+                    sheltered(
+                        boss_pos,
+                        *cover,
+                        participant.pos,
+                        run.trial.width,
+                        run.trial.depth,
+                    )
+                }),
+                "spread" => spread_failing.contains(&participant.role_id),
+                _ => true,
+            };
+            if failed {
                 failing.push(*participant);
+            } else {
+                passed.push(*participant);
             }
             (passed, failing)
         },
     )
+}
+
+fn sheltered(
+    boss_pos: [f32; 3],
+    cover_pos: [f32; 3],
+    pos: [f32; 3],
+    width: f32,
+    depth: f32,
+) -> bool {
+    let vx = cover_pos[0] - boss_pos[0];
+    let vz = cover_pos[2] - boss_pos[2];
+    let distance = vx.hypot(vz);
+    if distance < 0.5 {
+        return false;
+    }
+    let ux = vx / distance;
+    let uz = vz / distance;
+    let wx = pos[0] - boss_pos[0];
+    let wz = pos[2] - boss_pos[2];
+    let along = wx * ux + wz * uz;
+    let across = (wx * uz - wz * ux).abs();
+    along >= distance && along <= distance + depth && across <= width
+}
+
+fn spread_failing_role_ids(
+    participants: &[TrialParticipant],
+    marked_role_ids: &HashSet<i64>,
+    radius: f32,
+) -> HashSet<i64> {
+    let mut failing = HashSet::new();
+    for marked in participants
+        .iter()
+        .filter(|participant| marked_role_ids.contains(&participant.role_id))
+    {
+        for other in participants {
+            if other.role_id != marked.role_id && distance_xz(marked.pos, other.pos) <= radius {
+                failing.insert(marked.role_id);
+                failing.insert(other.role_id);
+            }
+        }
+    }
+    failing
+}
+
+fn valid_buff(data: &ro3_data::GameData, buff: i32) -> bool {
+    data.row("BuffConfig", i64::from(buff))
+        .is_some_and(|row| ro3_data::int(row, "_iBuffID") > 0)
 }
 
 pub(crate) fn exclude_trial_skills(
@@ -875,18 +1146,90 @@ mod tests {
         .unwrap();
     }
 
-    async fn trial_state() -> (LoopState, mpsc::Receiver<ro3_net::Outbound>, TestRoot, i64) {
+    fn npc_rows(boss: i32, triggers: &[i32]) -> serde_json::Value {
+        let mut rows = json!({
+            "7010001": {"_iID":7010001,"_iNPCType":2,"_kName":[1],"_iCamp":1,"_iInteractID":[8,9]}
+        });
+        rows[boss.to_string()] = json!({
+            "_iID": boss,
+            "_iNPCType": 1,
+            "_iNPCSubType": 3,
+            "_iLevel": 80,
+            "_iAttribute": 9002,
+            "_iAI": 20000001,
+            "_iCamp": 2,
+            "_iElement": 3,
+            "_iRace": 1,
+            "_iSize": 1,
+            "_iSpeed": 0,
+            "_kSkills": [600101]
+        });
+        for trigger in triggers {
+            rows[trigger.to_string()] = json!({
+                "_iID": trigger,
+                "_iNPCType": 4,
+                "_iLevel": 1,
+                "_iCamp": 1
+            });
+        }
+        rows
+    }
+
+    fn skill_rows(ids: &[i32]) -> serde_json::Value {
+        let mut rows = json!({
+            "600101": {"_iID":600101,"_iBasicType":1,"_iIsNormalAtk":1,"_iDmgType":1,"_iRangeType":1,"_iRelease":1,"_iDistanceMax":300,"_iSkillID":600101,"_iActionTime":500,"_iCD":1500,"_kDamageParam1":[100]}
+        });
+        for id in ids {
+            if *id > 0 {
+                rows[id.to_string()] = json!({
+                    "_iID": id,
+                    "_iBasicType": 1,
+                    "_iDmgType": 1,
+                    "_iRangeType": 1,
+                    "_iRelease": 1,
+                    "_iDistanceMax": 100,
+                    "_iSkillID": id,
+                    "_iActionTime": 500,
+                    "_iCD": 999999,
+                    "_iScriptShow": 1,
+                    "_iSkillEffectLevel": 0,
+                    "_kDamageParam1": [0]
+                });
+            }
+        }
+        rows
+    }
+
+    fn buff_rows(ids: &[i32]) -> serde_json::Value {
+        let mut rows = serde_json::Map::new();
+        for id in ids {
+            rows.insert(
+                id.to_string(),
+                json!({"_iID":id,"_iBuffID":id,"_iTime":30000,"_iStackType":0}),
+            );
+        }
+        serde_json::Value::Object(rows)
+    }
+
+    fn chat_rows(ids: &[i32]) -> serde_json::Value {
+        let mut rows = serde_json::Map::new();
+        for id in ids {
+            rows.insert(id.to_string(), json!({"_iID":id,"_iTime":4000}));
+        }
+        serde_json::Value::Object(rows)
+    }
+
+    async fn trial_state_for(
+        boss_npc: i32,
+        triggers: &[i32],
+        skills: &[i32],
+        buffs: &[i32],
+        chats: &[i32],
+        extra_points: &[(i64, [f32; 3])],
+    ) -> (LoopState, mpsc::Receiver<ro3_net::Outbound>, TestRoot, i64) {
         let (mut state, mut rx, cleanup) = dungeon_progress_state().await;
         let root = cleanup.0.clone();
-        write_json(
-            &root,
-            "NPCConfig.json",
-            json!({
-                "7010001": {"_iID":7010001,"_iNPCType":2,"_kName":[1],"_iCamp":1,"_iInteractID":[8,9]},
-                "14740100": {"_iID":14740100,"_iNPCType":1,"_iNPCSubType":3,"_iLevel":80,"_iAttribute":9002,"_iAI":20000001,"_iCamp":2,"_iElement":3,"_iRace":1,"_iSize":1,"_iSpeed":0,"_kSkills":[600101,14744200,14740500]},
-                "14740002": {"_iID":14740002,"_iNPCType":4,"_iLevel":1,"_iCamp":1}
-            }),
-        );
+        write_json(&root, "NPCConfig.json", npc_rows(boss_npc, triggers));
         write_json(
             &root,
             "AttriMonsterConfig.json",
@@ -897,30 +1240,9 @@ mod tests {
             "AIConfig.json",
             json!({"20000001":{"_iID":20000001,"_iRoamDis":0,"_iRoamTime":2000,"_iViewRange":800,"_iChaseDistance":1800}}),
         );
-        write_json(
-            &root,
-            "SkillConfig.json",
-            json!({
-                "600101": {"_iID":600101,"_iBasicType":1,"_iIsNormalAtk":1,"_iDmgType":1,"_iRangeType":1,"_iRelease":1,"_iDistanceMax":300,"_iSkillID":600101,"_iActionTime":500,"_iCD":1500,"_kDamageParam1":[100]},
-                "14744200": {"_iID":14744200,"_iBasicType":1,"_iDmgType":1,"_iRangeType":1,"_iRelease":1,"_iDistanceMax":100,"_iSkillID":14744200,"_iActionTime":14660,"_iCD":999999,"_iScriptShow":1,"_iSkillEffectLevel":0,"_kDamageParam1":[0]},
-                "14740500": {"_iID":14740500,"_iBasicType":1,"_iDmgType":1,"_iRangeType":1,"_iRelease":1,"_iDistanceMax":100,"_iSkillID":14740500,"_iActionTime":500,"_iCD":999999,"_iScriptShow":1,"_iSkillEffectLevel":0,"_kDamageParam1":[0]}
-            }),
-        );
-        write_json(
-            &root,
-            "BuffConfig.json",
-            json!({"14742501":{"_iID":14742501,"_iBuffID":14742501,"_iTime":30000,"_iStackType":0}}),
-        );
-        write_json(
-            &root,
-            "ChatConfig.json",
-            json!({
-                "4618":{"_iID":4618,"_iTime":4000},
-                "4611":{"_iID":4611,"_iTime":15000},
-                "4616":{"_iID":4616,"_iTime":4000},
-                "4615":{"_iID":4615,"_iTime":4000}
-            }),
-        );
+        write_json(&root, "SkillConfig.json", skill_rows(skills));
+        write_json(&root, "BuffConfig.json", buff_rows(buffs));
+        write_json(&root, "ChatConfig.json", chat_rows(chats));
         let map_path = root.join("data/sceneeditor/map_b.json");
         let mut map: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&map_path).unwrap()).unwrap();
@@ -931,6 +1253,12 @@ mod tests {
         for point in 601..=623 {
             map["m_kAllPoints"][point.to_string()] = json!({
                 "position": {"x":401.0 + ((point - 601) % 8) as f64 * 10.0,"y":0.0,"z":501.0 + ((point - 601) / 8) as f64 * 10.0},
+                "direction": 0.0
+            });
+        }
+        for (point, pos) in extra_points {
+            map["m_kAllPoints"][point.to_string()] = json!({
+                "position": {"x":pos[0],"y":pos[1],"z":pos[2]},
                 "direction": 0.0
             });
         }
@@ -946,6 +1274,7 @@ mod tests {
             role.row.scene_entry = SCENE;
             role.instance_id = INSTANCE;
             role.pos = [400.0, 0.0, 500.0];
+            role.face = 90.0;
             role.scene_loading = false;
             role.dead = false;
             role.hp = 1_000;
@@ -956,7 +1285,8 @@ mod tests {
         state.live_transports.insert(1);
         state.join_scene(1);
         let _ = chat_outputs(&mut rx);
-        let template = ro3_data::MonsterTemplate::resolve(state.world_data.data(), BOSS).unwrap();
+        let template =
+            ro3_data::MonsterTemplate::resolve(state.world_data.data(), boss_npc).unwrap();
         let boss = state.spawn_monster(
             SCENE,
             INSTANCE,
@@ -967,21 +1297,68 @@ mod tests {
                 y: 0.0,
                 z: 500.0,
                 face: 0.0,
-                config_id: BOSS,
+                config_id: boss_npc,
             },
             -1,
             0,
         );
         state.monsters.get_mut(&boss.uid).unwrap().target = Some(role_id);
-        state.start_raid_trials_for_boss(INSTANCE, SCENE, boss.uid, BOSS);
+        state.start_raid_trials_for_boss(INSTANCE, SCENE, boss.uid, boss_npc);
         state.sync_aoi(1, false);
         let _ = chat_outputs(&mut rx);
         (state, rx, cleanup, boss.uid)
     }
 
+    async fn trial_state() -> (LoopState, mpsc::Receiver<ro3_net::Outbound>, TestRoot, i64) {
+        trial_state_for(
+            BOSS,
+            &[CIRCLE],
+            &[SHOW, FAIL],
+            &[SUCCESS],
+            &[4618, 4611, 4616, 4615],
+            &[],
+        )
+        .await
+    }
+
+    async fn maya_state() -> (LoopState, mpsc::Receiver<ro3_net::Outbound>, TestRoot, i64) {
+        trial_state_for(4340005, &[4340015], &[4342301], &[4340301], &[], &[]).await
+    }
+
+    async fn osiris_state() -> (LoopState, mpsc::Receiver<ro3_net::Outbound>, TestRoot, i64) {
+        trial_state_for(4360004, &[4360008], &[4361701], &[], &[5004], &[]).await
+    }
+
+    async fn orc_hero_state() -> (LoopState, mpsc::Receiver<ro3_net::Outbound>, TestRoot, i64) {
+        trial_state_for(43100003, &[], &[4310901], &[4311601], &[], &[]).await
+    }
+
+    async fn baphomet_state() -> (LoopState, mpsc::Receiver<ro3_net::Outbound>, TestRoot, i64) {
+        trial_state_for(
+            4390000,
+            &[4390004],
+            &[4393301, 4392501],
+            &[],
+            &[4314472, 4314475],
+            &[
+                (29, [400.0, 0.0, 520.0]),
+                (30, [420.0, 0.0, 520.0]),
+                (31, [440.0, 0.0, 520.0]),
+                (32, [440.0, 0.0, 500.0]),
+                (33, [420.0, 0.0, 480.0]),
+                (34, [400.0, 0.0, 480.0]),
+            ],
+        )
+        .await
+    }
+
     fn start_at(state: &mut LoopState, now: u64) {
+        start_first_at(state, now, 25_000);
+    }
+
+    fn start_first_at(state: &mut LoopState, now: u64, first_ms: u64) {
         state.tick_raid_trials(now);
-        state.tick_raid_trials(now + 25_000);
+        state.tick_raid_trials(now.saturating_add(first_ms));
     }
 
     fn active_run(state: &LoopState) -> &TrialRun {
@@ -1025,13 +1402,45 @@ mod tests {
     }
 
     #[test]
-    fn catalog_loads_only_the_supported_nasha_slice_and_excludes_owned_skills() {
+    fn catalog_loads_the_supported_static_slices_and_excludes_owned_skills() {
+        let document: RaidDocument =
+            serde_json::from_str(include_str!("raid_trials.json")).unwrap();
+        for (key, script) in &document.raids {
+            for trial in &script.trials {
+                assert!(
+                    valid_trial(trial),
+                    "invalid supported trial {key}: {}",
+                    trial.name
+                );
+            }
+        }
         let catalog = RaidTrialCatalog::load();
-        for boss in [14740100, 14740000, 14740200] {
+        for (boss, expected) in [
+            (14740100, vec![("Dance test", "stand")]),
+            (4340005, vec![("Petrify Mist", "avoid")]),
+            (4360004, vec![("Astral Shift", "avoid")]),
+            (
+                4370000,
+                vec![
+                    ("Divine Light Purification", "shelter"),
+                    ("Marked", "spread"),
+                ],
+            ),
+            (43100003, vec![("Blade Deflection", "spread")]),
+            (
+                4390000,
+                vec![("Demonic Pillar", "shelter"), ("Pillar blast", "avoid")],
+            ),
+        ] {
             let script = catalog.for_boss(boss).unwrap();
-            assert_eq!(script.trials.len(), 1);
-            assert_eq!(script.trials[0].name, "Dance test");
-            assert_eq!(script.trials[0].rule, "stand");
+            assert_eq!(
+                script
+                    .trials
+                    .iter()
+                    .map(|trial| (trial.name.as_str(), trial.rule.as_str()))
+                    .collect::<Vec<_>>(),
+                expected
+            );
         }
         assert!(catalog.for_boss(14720026).is_none());
         assert_eq!(
@@ -1053,13 +1462,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![600101]
         );
+        assert_eq!(
+            RaidTrialCatalog::trial_skills(4340005),
+            HashSet::from([4342301])
+        );
+        assert_eq!(
+            RaidTrialCatalog::trial_skills(4390000),
+            HashSet::from([4393301, 4392501])
+        );
     }
 
     #[test]
     fn catalog_rejects_unsupported_rules_and_duplicate_bosses() {
         let mut document: RaidDocument =
             serde_json::from_str(include_str!("raid_trials.json")).unwrap();
-        document.raids.get_mut("nasha").unwrap().trials[0].rule = "avoid".into();
+        document.raids.get_mut("nasha").unwrap().trials[0].rule = "kill".into();
         assert!(RaidTrialCatalog::from_document(&document).is_none());
 
         let mut document: RaidDocument =
@@ -1067,6 +1484,56 @@ mod tests {
         let duplicate = document.raids["nasha"].clone();
         document.raids.insert("duplicate".into(), duplicate);
         assert!(RaidTrialCatalog::from_document(&document).is_none());
+    }
+
+    #[test]
+    fn shelter_geometry_matches_the_upstream_shadow() {
+        let boss = [400.0, 0.0, 500.0];
+        let cover = [400.0, 0.0, 520.0];
+        assert!(sheltered(boss, cover, [400.0, 0.0, 523.0], 2.0, 6.0));
+        assert!(sheltered(boss, cover, [402.0, 0.0, 523.0], 2.0, 6.0));
+        assert!(!sheltered(boss, cover, [402.1, 0.0, 523.0], 2.0, 6.0));
+        assert!(!sheltered(boss, cover, [400.0, 0.0, 510.0], 2.0, 6.0));
+        assert!(!sheltered(boss, cover, [400.0, 0.0, 527.0], 2.0, 6.0));
+        assert!(!sheltered(boss, boss, [400.0, 0.0, 501.0], 2.0, 6.0));
+    }
+
+    #[test]
+    fn spread_marks_nearby_players_once() {
+        let participants = vec![
+            TrialParticipant {
+                session_id: 1,
+                role_id: 11,
+                pos: [0.0, 0.0, 0.0],
+                face: 0.0,
+            },
+            TrialParticipant {
+                session_id: 2,
+                role_id: 12,
+                pos: [4.0, 0.0, 0.0],
+                face: 0.0,
+            },
+            TrialParticipant {
+                session_id: 3,
+                role_id: 13,
+                pos: [8.0, 0.0, 0.0],
+                face: 0.0,
+            },
+            TrialParticipant {
+                session_id: 4,
+                role_id: 14,
+                pos: [30.0, 0.0, 0.0],
+                face: 0.0,
+            },
+        ];
+        assert_eq!(
+            spread_failing_role_ids(&participants, &HashSet::from([11, 12]), 5.0),
+            HashSet::from([11, 12, 13])
+        );
+        assert_eq!(
+            spread_failing_role_ids(&participants, &HashSet::from([14]), 5.0),
+            HashSet::new()
+        );
     }
 
     #[tokio::test]
@@ -1183,6 +1650,214 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn petrify_mist_freezes_player_circles_and_repeats_after_the_window() {
+        let (mut state, mut rx, _cleanup, _) = maya_state().await;
+        start_first_at(&mut state, 1_000, 55_000);
+        let run = active_run(&state);
+        assert_eq!(run.trial.name, "Petrify Mist");
+        assert_eq!(run.actors.active().len(), 1);
+        let actor = run.actors.active()[0].clone();
+        assert_eq!(actor.npc(), 4340015);
+        assert_eq!(
+            run.actors.placement(actor.uid).unwrap().pos,
+            [400.0, 0.0, 500.0]
+        );
+        assert_eq!(run.actors.placement(actor.uid).unwrap().face, 90.0);
+        state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .pos = [420.0, 0.0, 500.0];
+        let _ = chat_outputs(&mut rx);
+        state.tick_raid_trials(60_000);
+        let role = state.sessions[&1].role.as_ref().unwrap();
+        assert_eq!(role.hp, 1_000);
+        assert!(!role.buffs.iter().any(|buff| buff.config_id == 4340301));
+        assert_eq!(state.raid_trials[&INSTANCE].next_due_ms, vec![130_000]);
+        assert!(!chat_outputs(&mut rx)
+            .iter()
+            .any(|(id, _)| *id == msg_id::SKILL_HIT));
+
+        state.tick_raid_trials(130_000);
+        let run = active_run(&state);
+        let actor = run.actors.active()[0].clone();
+        assert_eq!(
+            run.actors.placement(actor.uid).unwrap().pos,
+            [420.0, 0.0, 500.0]
+        );
+    }
+
+    #[tokio::test]
+    async fn petrify_mist_damages_and_petrifies_players_who_stay() {
+        let (mut state, mut rx, _cleanup, boss_uid) = maya_state().await;
+        start_first_at(&mut state, 1_000, 55_000);
+        let _ = chat_outputs(&mut rx);
+        state.tick_raid_trials(60_000);
+        let role = state.sessions[&1].role.as_ref().unwrap();
+        assert!(role.hp < 1_000);
+        assert!(role.buffs.iter().any(|buff| buff.config_id == 4340301));
+        assert!(state.raid_trials[&INSTANCE].active.is_none());
+        assert!(chat_outputs(&mut rx).iter().any(|(id, body)| {
+            *id == msg_id::SKILL_HIT
+                && SkillHitInfo::decode(body.as_slice())
+                    .map(|hit| {
+                        hit.src_id == boss_uid
+                            && hit.skill_id == 4342301
+                            && hit.dsts.iter().any(|dst| dst.damage == 300)
+                    })
+                    .unwrap_or(false)
+        }));
+    }
+
+    #[tokio::test]
+    async fn astral_shift_uses_frozen_player_circles_and_thirty_five_percent_damage() {
+        let (mut state, mut rx, _cleanup, boss_uid) = osiris_state().await;
+        start_first_at(&mut state, 1_000, 55_000);
+        let _ = chat_outputs(&mut rx);
+        state.tick_raid_trials(61_000);
+        let role = state.sessions[&1].role.as_ref().unwrap();
+        assert_eq!(role.hp, 650);
+        assert!(chat_outputs(&mut rx).iter().any(|(id, body)| {
+            *id == msg_id::SKILL_HIT
+                && SkillHitInfo::decode(body.as_slice())
+                    .map(|hit| {
+                        hit.src_id == boss_uid
+                            && hit.skill_id == 4361701
+                            && hit.dsts.iter().any(|dst| dst.damage == 350)
+                    })
+                    .unwrap_or(false)
+        }));
+    }
+
+    #[tokio::test]
+    async fn demonic_pillar_spares_players_in_a_pillar_shadow() {
+        let (mut state, mut rx, _cleanup, _) = baphomet_state().await;
+        start_first_at(&mut state, 1_000, 30_000);
+        state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .pos = [400.0, 0.0, 523.0];
+        let _ = chat_outputs(&mut rx);
+        state.tick_raid_trials(39_000);
+        assert_eq!(state.sessions[&1].role.as_ref().unwrap().hp, 1_000);
+        assert!(!chat_outputs(&mut rx)
+            .iter()
+            .any(|(id, _)| *id == msg_id::SKILL_HIT));
+    }
+
+    #[tokio::test]
+    async fn demonic_pillar_damages_exposed_players() {
+        let (mut state, mut rx, _cleanup, boss_uid) = baphomet_state().await;
+        start_first_at(&mut state, 1_000, 30_000);
+        state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .pos = [400.0, 0.0, 510.0];
+        let _ = chat_outputs(&mut rx);
+        state.tick_raid_trials(39_000);
+        assert_eq!(state.sessions[&1].role.as_ref().unwrap().hp, 500);
+        assert!(chat_outputs(&mut rx).iter().any(|(id, body)| {
+            *id == msg_id::SKILL_HIT
+                && SkillHitInfo::decode(body.as_slice())
+                    .map(|hit| {
+                        hit.src_id == boss_uid
+                            && hit.skill_id == 4393301
+                            && hit.dsts.iter().any(|dst| dst.damage == 500)
+                    })
+                    .unwrap_or(false)
+        }));
+    }
+
+    #[tokio::test]
+    async fn baphomet_trials_follow_due_order_and_the_quiet_gap() {
+        let (mut state, mut rx, _cleanup, boss_uid) = baphomet_state().await;
+        start_first_at(&mut state, 1_000, 30_000);
+        state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .pos = [400.0, 0.0, 523.0];
+        let _ = chat_outputs(&mut rx);
+        state.tick_raid_trials(39_000);
+        assert_eq!(
+            state.raid_trials[&INSTANCE].next_due_ms,
+            vec![109_000, 45_000]
+        );
+        assert_eq!(state.raid_trials[&INSTANCE].quiet_until_ms, 45_000);
+        state.tick_raid_trials(44_000);
+        assert!(state.raid_trials[&INSTANCE].active.is_none());
+        state.tick_raid_trials(45_000);
+        assert_eq!(active_run(&state).trial.name, "Pillar blast");
+        state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .pos = [400.0, 0.0, 520.0];
+        let _ = chat_outputs(&mut rx);
+        state.tick_raid_trials(50_000);
+        assert_eq!(state.sessions[&1].role.as_ref().unwrap().hp, 700);
+        assert_eq!(
+            state.raid_trials[&INSTANCE].next_due_ms,
+            vec![109_000, 120_000]
+        );
+        assert!(chat_outputs(&mut rx).iter().any(|(id, body)| {
+            *id == msg_id::SKILL_HIT
+                && SkillHitInfo::decode(body.as_slice())
+                    .map(|hit| {
+                        hit.src_id == boss_uid
+                            && hit.skill_id == 4392501
+                            && hit.dsts.iter().any(|dst| dst.damage == 300)
+                    })
+                    .unwrap_or(false)
+        }));
+    }
+
+    #[tokio::test]
+    async fn blade_deflection_marks_and_cleans_up_without_nearby_players() {
+        let (mut state, mut rx, _cleanup, _) = orc_hero_state().await;
+        start_first_at(&mut state, 1_000, 80_000);
+        let run = active_run(&state);
+        assert_eq!(run.trial.name, "Blade Deflection");
+        assert_eq!(run.marked_role_ids.len(), 1);
+        assert!(state.sessions[&1]
+            .role
+            .as_ref()
+            .unwrap()
+            .buffs
+            .iter()
+            .any(|buff| buff.config_id == 4311601));
+        let _ = chat_outputs(&mut rx);
+        state.tick_raid_trials(87_000);
+        let role = state.sessions[&1].role.as_ref().unwrap();
+        assert_eq!(
+            role.hp,
+            crate::property_value(&role.properties, attr::MAX_HP)
+        );
+        assert!(!role.buffs.iter().any(|buff| buff.config_id == 4311601));
+        assert_eq!(state.raid_trials[&INSTANCE].next_due_ms, vec![157_000]);
+        assert!(!chat_outputs(&mut rx)
+            .iter()
+            .any(|(id, _)| *id == msg_id::SKILL_HIT));
+    }
+
+    #[tokio::test]
     async fn disengage_cancels_without_a_verdict_and_reengagement_restarts_the_clock() {
         let (mut state, mut rx, _cleanup, boss_uid) = trial_state().await;
         start_at(&mut state, 1_000);
@@ -1208,7 +1883,7 @@ mod tests {
         state.tick_raid_trials(27_000);
         let runtime = &state.raid_trials[&INSTANCE];
         assert_eq!(runtime.engaged_at_ms, 27_000);
-        assert_eq!(runtime.next_due_ms, 52_000);
+        assert_eq!(runtime.next_due_ms, vec![52_000]);
     }
 
     #[tokio::test]

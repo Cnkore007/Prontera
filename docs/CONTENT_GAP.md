@@ -85,8 +85,8 @@
 - [x] 脚本化 cannon：解析 `cannon.interaction/fire` 与 `kPatrolList`，接入 CommonCannon 的 32702/32703/31102、远程目标与冷却校验、普通战斗伤害、飞船巡航、远程 AOI 和 dungeon var 10003 进度。1000501 已进入目录并通过实际准入与运行时测试。
 - [x] 脚本化 ride/drive 与续关：按上游 `RideRoute` 实现路线长度、插值、leg 与晚 tick 拐点；接入 alone 清 buff/新 UID 重显、150% speed、Vehicle 座位、3C、carry、换座、驾驶朝向、区域线段采样、下车延迟和 `continuesTo` 默认 3000 ms 续关。1000301 已进入目录并通过实际准入与运行时测试。
 - [x] 脚本化 companions：`1022001` 的友方 NPC 独立 AI、玩家优先索敌、伤害/击杀信用、Boss 范围命中、AOI 隔离、死亡不复活与步骤/实例清理已接入。
-- [x] raid trial 第一切片：Nasha `Dance test` 的多人副本 Boss 触发、25 秒计时、type-4 圈点、倒计时提示、Boss hold/show、成功 Perfect State、失败 35% 最大生命伤害、AOI 重同步与实例清理已接入。
-- [ ] 其余 raid trial 规则（avoid/kill/collect/shelter/spread/occupy/compose/charge/carry/guard/lure）与塔；未支持脚本不启用 trial，不退化为普通波次。逐场景状态、依赖与建议顺序见 [SCRIPTED_GAPS.md](SCRIPTED_GAPS.md)。
+- [x] raid trial 静态切片：6 个脚本、8 个 trial 覆盖 `stand`、`avoid`、`spread`、`shelter`，包含冻结玩家圈点、Boss 阴影、标记去重、重复调度、buff、失败百分比伤害、AOI 与实例清理。
+- [ ] 其余 raid trial 规则（kill/collect/occupy/compose/charge/carry/guard/lure）与塔；未支持脚本不启用 trial，不退化为普通波次。逐场景状态、依赖与建议顺序见 [SCRIPTED_GAPS.md](SCRIPTED_GAPS.md)。
 
 ### 公会基础
 

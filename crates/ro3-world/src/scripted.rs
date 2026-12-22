@@ -1227,11 +1227,41 @@ impl SceneActors {
         buff_serial: &mut i64,
         now: u64,
     ) -> Option<ActorSync> {
+        self.sync_runtime_with_placements(
+            wanted,
+            &HashMap::new(),
+            resolver,
+            world,
+            scene,
+            instance_id,
+            buff_serial,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_runtime_with_placements(
+        &mut self,
+        wanted: &[SceneActor],
+        placements: &HashMap<ActorId, ActorPlacement>,
+        resolver: &impl ActorResolver,
+        world: &mut impl SceneActorWorld,
+        scene: i64,
+        instance_id: i64,
+        buff_serial: &mut i64,
+        now: u64,
+    ) -> Option<ActorSync> {
         let resolved = validate_actors(wanted, resolver)?;
 
         let mut spec_placements = HashMap::with_capacity(resolved.len());
         for spec in &resolved {
-            let placement = resolver.placement(spec.id.point, spec.offset)?;
+            let placement = placements
+                .get(&spec.id)
+                .copied()
+                .or_else(|| resolver.placement(spec.id.point, spec.offset))?;
+            if !placement.pos.iter().all(|value| value.is_finite()) || !placement.face.is_finite() {
+                return None;
+            }
             spec_placements.insert(spec.id, placement);
         }
 
@@ -2375,14 +2405,33 @@ impl LoopState {
         actors: &mut SceneActors,
         wanted: &[SceneActor],
     ) -> Option<ActorSync> {
+        self.sync_scripted_actors_with_placements(
+            scene,
+            instance_id,
+            actors,
+            wanted,
+            &HashMap::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_scripted_actors_with_placements(
+        &mut self,
+        scene: i64,
+        instance_id: i64,
+        actors: &mut SceneActors,
+        wanted: &[SceneActor],
+        placements: &HashMap<ActorId, ActorPlacement>,
+    ) -> Option<ActorSync> {
         let world_data = self.world_data.clone();
         let resolver = LoopActorResolver {
             world_data: world_data.as_ref(),
             scene,
         };
         let mut serial = self.buff_serial;
-        let result = actors.sync_runtime(
+        let result = actors.sync_runtime_with_placements(
             wanted,
+            placements,
             &resolver,
             self,
             scene,

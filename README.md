@@ -27,7 +27,7 @@ HTTP 登录与运维接口 · MicroGate · GameGate · 权威世界循环 · SQL
 - **Ilmata / Guild Challenge**：公会管理、单场景战斗、Whale 跨场景迁移、鲸背战斗与 Melody 90% Harp/Lope。
 - **Bonus Time 与生活职业**：野外计时、奖励池、配方学习、锻造、称号与技能修正。
 - **脚本化副本 12/12 目录接入**：补齐 seek、shelter、slide/shuffle、guides、cannon、飞船巡航、远程 AOI、ride/drive、companions 与场景续关；1022001 已接入友方 NPC 战斗。
-- **Raid trial 第一切片**：Nasha `Dance test` 已接入多人副本 Boss 触发、计时圈点、Boss 演出、成功 buff、失败最大生命伤害与 AOI/实例清理；其余 raid trial 规则仍未移植。
+- **Raid trial 静态切片**：Nasha、Maya、Osiris、Pharaoh、Orc Hero 与 Baphomet 的 8 个静态 trial 已接入，覆盖 `stand`、`avoid`、`spread`、`shelter`、重复调度、标记 buff 与 AOI/实例清理；其余 10 个脚本、42 个 trial 仍未移植。
 - **新手首章闭环**：`101000 → 102016` 共 24 个任务，覆盖首次转职 `1000 → 1100`。
 - **Schema v58**：启动自动迁移；升级前请备份 `prontera.db`。详见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -116,10 +116,10 @@ RUST_LOG=info ./target/release/prontera-server --config prontera.toml
 - **经济与装备**：货币与掉落、道具使用/合成/分解、装备穿戴/鉴定/强化/精炼/制造/附魔、装备方案、卡牌镶嵌/升级/方案、NPC 商店与奖励盒。
 - **社交与公会**：地图/队伍/私聊/离线消息补发、五人队伍、好友、公会流程（创建/审批/邀请/权限/日志/科技/建筑/公会之家/召集/篝火/商队/黑市/联赛结算）、邮件与全员群发。
 - **生活与日常**：MVP 基础奖励与共享奖励池、七日签到与每日活跃、Bonus Time 野外计时/奖励池/怪物记录/快照、vigor 限制状态、生活职业切换/配方学习/锻造、生活称号与技能修正、活力药剂、魔法食物永久属性与季节重置、采集学习、RefreshInfo 采集节点/小游戏与每日计数同步。
-- **副本与活动**：OnePiece/Rift 公共地图石柱、轮次 tracker、队伍 ready check、私有 Boss 房间、超时/团灭与持久化奖励；Mock Battle 活动阶段/报名/取消与 5070 战绩资料壳；Ilmata/Guild Challenge 可用性、公会管理、权威单场景战斗/结算、个人阶段奖励与 103014 参与任务；Whale 跨场景迁移、70%/40% 逃脱与准备动作、Boss 血量保持、炮台/钩索登背、鲸背速射炮台、鲸背水母/阿尔玛吉亚嘴/飞艇召唤/精英脚本、鲸背云爆/追踪、Boss 单体/圆形/扇形/矩形普通轮转、show 定时多段伤害与自我/敌意增益、怪物召唤/自爆/清理与地面物/到期 blast、服务器地面预警与分段环带、Boss 冲锋/击退/勾拉、Melody 血量阶段守卫、90% Harp/Lope 与 Boss 条、阶段任务链与滑道/Lope；脚本化 companions 独立 AI、玩家优先索敌、伤害/击杀信用、Boss 范围命中与死亡不复活；Nasha raid trial 的计时圈点、Boss 演出、成功 buff 与失败最大生命伤害。
+- **副本与活动**：OnePiece/Rift 公共地图石柱、轮次 tracker、队伍 ready check、私有 Boss 房间、超时/团灭与持久化奖励；Mock Battle 活动阶段/报名/取消与 5070 战绩资料壳；Ilmata/Guild Challenge 可用性、公会管理、权威单场景战斗/结算、个人阶段奖励与 103014 参与任务；Whale 跨场景迁移、70%/40% 逃脱与准备动作、Boss 血量保持、炮台/钩索登背、鲸背速射炮台、鲸背水母/阿尔玛吉亚嘴/飞艇召唤/精英脚本、鲸背云爆/追踪、Boss 单体/圆形/扇形/矩形普通轮转、show 定时多段伤害与自我/敌意增益、怪物召唤/自爆/清理与地面物/到期 blast、服务器地面预警与分段环带、Boss 冲锋/击退/勾拉、Melody 血量阶段守卫、90% Harp/Lope 与 Boss 条、阶段任务链与滑道/Lope；脚本化 companions 独立 AI、玩家优先索敌、伤害/击杀信用、Boss 范围命中与死亡不复活；raid trial 静态 `stand`/`avoid`/`spread`/`shelter`、玩家脚下冻结圈点、阴影遮挡、标记去重、Boss 演出与失败最大生命伤害。
 - **社交与公会**：地图/队伍/私聊/离线消息补发、五人队伍与 10 槽队伍标记、好友、公会流程（创建/审批/邀请/权限/日志/科技/建筑/公会之家/召集/篝火/商队/黑市/联赛结算）、邮件与全员群发。
 - **生活与日常**：MVP 基础奖励与共享奖励池、野外 MVP 存活/复活倒计时简报、七日签到与每日活跃、Bonus Time 野外计时/奖励池/怪物记录/快照、vigor 限制状态、生活职业切换/配方学习/锻造、生活称号与技能修正、活力药剂、魔法食物永久属性与季节重置、采集学习、RefreshInfo 采集节点/小游戏与每日计数同步。
-- **副本与活动**：OnePiece/Rift 公共地图石柱、轮次 tracker、队伍 ready check、私有 Boss 房间、超时/团灭与持久化奖励；Mock Battle 活动阶段/报名/取消与 5070 战绩资料壳；Ilmata/Guild Challenge 可用性、公会管理、权威单场景战斗/结算、个人阶段奖励与 103014 参与任务；Whale 跨场景迁移、70%/40% 逃脱与准备动作、Boss 血量保持、炮台/钩索登背、鲸背速射炮台、鲸背水母/阿尔玛吉亚嘴/飞艇召唤/精英脚本、鲸背云爆/追踪、Boss 单体/圆形/扇形/矩形普通轮转、show 定时多段伤害与自我/敌意增益、怪物召唤/自爆/清理与地面物/到期 blast、服务器地面预警与分段环带、Boss 冲锋/击退/勾拉、Melody 血量阶段守卫、90% Harp/Lope 与 Boss 条、阶段任务链与滑道/Lope；脚本化 companions 独立 AI、玩家优先索敌、伤害/击杀信用、Boss 范围命中与死亡不复活；Nasha raid trial 的计时圈点、Boss 演出、成功 buff 与失败最大生命伤害。
+- **副本与活动**：OnePiece/Rift 公共地图石柱、轮次 tracker、队伍 ready check、私有 Boss 房间、超时/团灭与持久化奖励；Mock Battle 活动阶段/报名/取消与 5070 战绩资料壳；Ilmata/Guild Challenge 可用性、公会管理、权威单场景战斗/结算、个人阶段奖励与 103014 参与任务；Whale 跨场景迁移、70%/40% 逃脱与准备动作、Boss 血量保持、炮台/钩索登背、鲸背速射炮台、鲸背水母/阿尔玛吉亚嘴/飞艇召唤/精英脚本、鲸背云爆/追踪、Boss 单体/圆形/扇形/矩形普通轮转、show 定时多段伤害与自我/敌意增益、怪物召唤/自爆/清理与地面物/到期 blast、服务器地面预警与分段环带、Boss 冲锋/击退/勾拉、Melody 血量阶段守卫、90% Harp/Lope 与 Boss 条、阶段任务链与滑道/Lope；脚本化 companions 独立 AI、玩家优先索敌、伤害/击杀信用、Boss 范围命中与死亡不复活；raid trial 静态 `stand`/`avoid`/`spread`/`shelter`、玩家脚下冻结圈点、阴影遮挡、标记去重、Boss 演出与失败最大生命伤害。
 - **领土与战备**：区域层级与阶段时钟、持久归属、拍卖/自动竞价、战斗队列、据点占领、战争机器/载具/炮弹/残骸、赛季荣耀榜单与护送运行时。
 - **运维与工具**：SQLite WAL（`synchronous=FULL`）与提交后回复、`/prontera/status`、`/prontera/metrics`、`/prontera/online`、本地化覆盖层校验与导出工具（`l10n`）、无头测试客户端 `prontera-bot` 及 E2E 脚本集。
 
