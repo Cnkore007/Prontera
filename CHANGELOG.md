@@ -10,6 +10,7 @@
 - Dependabot configuration for Cargo and GitHub Actions dependencies, plus `cargo audit` in CI.
 - Security policy, private vulnerability reporting guidance, and Agent collaboration rules.
 - Copilot repository instructions and a pull request checklist for validation and security review.
+- Expanded `.gitignore` coverage for private keys, environment files, and SQLite databases.
 
 ### Changed
 
