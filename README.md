@@ -7,7 +7,7 @@
 [![Release](https://img.shields.io/github/v/release/Cnkore007/Prontera?style=flat-square)](https://github.com/Cnkore007/Prontera/releases)
 [![CI](https://github.com/Cnkore007/Prontera/actions/workflows/ci.yml/badge.svg)](https://github.com/Cnkore007/Prontera/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg?style=flat-square)](LICENSE)
-[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange?style=flat-square)](https://www.rust-lang.org/)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange?style=flat-square)](https://www.rust-lang.org/)
 [![Issues](https://img.shields.io/github/issues/Cnkore007/Prontera?style=flat-square)](https://github.com/Cnkore007/Prontera/issues)
 
 HTTP 登录与运维接口 · MicroGate · GameGate · 权威世界循环 · SQLite WAL · E2E Bot
@@ -49,7 +49,7 @@ flowchart LR
 
 ### 1. 环境要求
 
-- Rust `1.85` 或更高版本。
+- Rust `1.88` 或更高版本。
 - 可选：导出的客户端配置与导航数据目录（`game_data_dir`），布局为 `<dir>/config/*.json`、`<dir>/sceneeditor/*.json`、`<dir>/nav/*.bytes`。缺省时服务端仍可启动并运行基础功能。
 
 ### 2. 构建

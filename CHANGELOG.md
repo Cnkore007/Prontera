@@ -15,6 +15,7 @@
 
 - Restructured the README with release/CI badges, an architecture diagram, quick navigation, and clearer security and Agent guidance.
 - Upgraded the `rsa` crate from 0.9 to 0.10 to address RUSTSEC-2023-0071 / CVE-2023-49092.
+- Raised the minimum supported Rust version to 1.88 for the patched RSA dependency stack.
 
 ## [0.0.2] - 2026-12-22
 
