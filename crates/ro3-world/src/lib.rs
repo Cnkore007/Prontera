@@ -43,7 +43,7 @@ use ro3_proto::romsg::{
     CardSwitchPlanReq, CardSwitchPlanResp, CastSkillReq, CastSkillRsp, ChangeFaceReq,
     ChangeViewCfgReq, ChangeViewCfgResp, ClaimFirstPassAwardReq, ClaimFirstPassAwardResp,
     ClaimMailReq, ClaimMailRsp, ClientEnterRes, ClientRemoveBuffReq, ClientRemoveBuffRsp,
-    CommonActivityReq, CommonBigMask, DamageHitResult, DamageInfo, DbDailyActivityInfo,
+    CommonActivityReq, CommonBigMask, CustomData, DamageHitResult, DamageInfo, DbDailyActivityInfo,
     DbEquipInfoIncrement, DbEquipPlan, DbGrowthClassInfo, DbItemsInfo, DbItemsInfoIncrement,
     DbNewActivityInfo, DbPackInfo, DbSeasonTalent, DbSettingInfo, DbSettingInfoIncrement,
     DbSkillData, DbStageRewardInfo, DbStorageHoleInfo, DungeonBaseInfoNotify, DungeonEventNotify,
@@ -77,14 +77,15 @@ use ro3_proto::romsg::{
     RoleBaseInfoIncrement, SaveSettingReq, SaveSettingResp, SceneLoadedReq, SceneLoadedResp,
     SeasonTalentSetCurPlanReq, SeasonTalentSetCurPlanResp, SeasonTalentSetPlanNameReq,
     SeasonTalentSetPlanNameResp, SeasonTalentUpgradeReq, SeasonTalentUpgradeResp,
-    SelfInfoEndFrameNotify, ServerBasicInfo, SkillCdInfo, SkillCdNotify, SkillEndNotify,
-    SkillHitInfo, SkillInterruptedInfo, StageRewardGainReq, StageRewardGainResp, StartMatchNotify,
-    StartMatchReq, StartMatchResp, StorageholeChangeNameReq, StorageholeChangeNameResp,
-    StrengthenEquipmentReq, StrengthenEquipmentRsp, SwitchSceneLineResp, SwitchSceneReasonType,
-    SwitchSceneSourceType, SyncClientPlayerReviveInfoNtf, TaskInfo, TeamCreateReq, TeamCreateResp,
-    TeamMemberBattleInfo, TeamMemberBattleInfoChangeRes, TeamMemberDetailInfo,
-    TeamMemberOnlineState, TeamOperateNotify, TeamOperateReq, TeamOperateResp, TeamOperationType,
-    TeamType, UseInSkillInfo, UserLoginReconnectRsp, Vec3, WalkReq, WatchState,
+    SelfInfoEndFrameNotify, ServerBasicInfo, SkillCdInfo, SkillCdNotify, SkillEffectDisplayNotify,
+    SkillEndNotify, SkillHitInfo, SkillInterruptedInfo, SkillStartMoveNotify, StageRewardGainReq,
+    StageRewardGainResp, StartMatchNotify, StartMatchReq, StartMatchResp, StorageholeChangeNameReq,
+    StorageholeChangeNameResp, StrengthenEquipmentReq, StrengthenEquipmentRsp, SwitchSceneLineResp,
+    SwitchSceneReasonType, SwitchSceneSourceType, SyncClientPlayerReviveInfoNtf, TaskInfo,
+    TeamCreateReq, TeamCreateResp, TeamMemberBattleInfo, TeamMemberBattleInfoChangeRes,
+    TeamMemberDetailInfo, TeamMemberOnlineState, TeamOperateNotify, TeamOperateReq,
+    TeamOperateResp, TeamOperationType, TeamType, UseInSkillInfo, UserLoginReconnectRsp, Vec3,
+    WalkReq, WatchState,
 };
 use ro3_proto::romsg::{item_attr_value::Val as ItemAttrVal, EnchantAttr};
 use ro3_proto::romsg::{ImsdkUserSigRsp, JoinChatChannelReq, JoinChatChannelRsp};
@@ -98,6 +99,7 @@ pub mod assets;
 pub mod awards;
 pub mod boss_skills;
 pub mod cards;
+pub mod casual_battle;
 #[cfg(test)]
 mod character_tests;
 pub mod chat;
@@ -105,12 +107,19 @@ pub mod craft;
 pub mod dungeons;
 pub mod enchant;
 pub mod gate;
+pub mod gathering;
 pub mod guild_campfire;
-#[allow(dead_code)]
 pub mod guild_caravan;
+pub mod guild_challenge;
+pub mod guild_challenge_combat;
+mod guild_challenge_melody;
+#[cfg(test)]
+mod guild_challenge_tests;
+mod guild_challenge_whale;
+mod guild_challenge_whale_back;
+mod guild_challenge_whale_cannons;
 pub mod guild_home;
 pub mod guild_league;
-#[allow(dead_code)]
 pub mod guild_market;
 pub mod guilds;
 pub mod item_use;
@@ -118,6 +127,7 @@ pub mod jobs;
 pub mod league;
 pub mod life_forge;
 pub mod life_jobs;
+pub mod life_titles;
 pub mod mvp;
 pub mod npc;
 pub mod party;
@@ -126,6 +136,7 @@ pub mod reconnect;
 #[cfg(test)]
 mod reconnect_tests;
 pub mod rewards;
+pub mod rift;
 pub mod router;
 pub mod scripted;
 #[cfg(test)]
@@ -135,12 +146,10 @@ pub mod skills;
 pub mod talents;
 pub mod tasks;
 pub mod territory;
-#[allow(dead_code)]
 pub mod territory_escort;
-#[allow(dead_code)]
 pub mod territory_season;
+pub mod timed_battle;
 pub mod walk;
-#[allow(dead_code)]
 pub mod war_machines;
 pub mod war_projectiles;
 pub mod war_vehicles;
@@ -235,6 +244,8 @@ pub mod msg_id {
     pub const WALK: u32 = 31082;
     pub const USE_IN_SKILL: u32 = 31100;
     pub const SKILL_HIT: u32 = 31101;
+    pub const SKILL_START_MOVE: u32 = 31112;
+    pub const SKILL_EFFECT_DISPLAY_NOTIFY: u32 = 31119;
     /// A player's cast request and the server's `CastSkillRsp` reply.
     pub const USE_SKILL: u32 = 31102;
     /// Skill plans, learned levels, points and the six-slot bar.
@@ -1056,6 +1067,10 @@ struct MonsterUnit {
     returning: bool,
     /// Boss skill-table state resolved once at spawn. `None` is a cached non-Boss sentinel.
     boss_skills: Option<boss_skills::BossPhaseOpener>,
+    /// Normal self-centred damage rotation; unsupported effect adapters stay excluded.
+    boss_rotation: Option<boss_skills::BossRotation>,
+    /// Persistent entity custom data, including Melody's boss-bar marks.
+    custom_data: Vec<CustomData>,
     /// Basic MVP identity resolved from MVPConfig at spawn.
     mvp: Option<mvp::Marker>,
     /// The next swing is allowed from this time (300 ms after engaging, then once per swing).
@@ -1070,6 +1085,12 @@ struct MonsterUnit {
     detour: Detour,
     /// Swings whose hit has not landed yet (`MonsterAttackAsync`'s scheduled runtime).
     pending_hits: Vec<PendingHit>,
+    /// Normal Boss area hits waiting for their client show's attack point.
+    pending_boss_hits: Vec<PendingBossHit>,
+    /// Server-started Boss ground warnings waiting on the cast timeline.
+    pending_boss_warnings: Vec<PendingBossWarning>,
+    /// A scripted sky/prop unit: it takes damage but never runs ordinary AI.
+    scripted_idle: bool,
     /// The spawn group it came from (`-1`: none, so no replacement) and the point id it
     /// holds there (`MonsterUnit.Group`/`Home`).
     group_id: i32,
@@ -1087,6 +1108,110 @@ struct PendingHit {
     skill: i32,
     session_id: i64,
     at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MonsterDebuffMode {
+    None,
+    Boss,
+    Row,
+}
+
+/// A normal Boss damage hit waiting for the show's attack point.
+#[derive(Debug, Clone, Copy)]
+struct PendingBossHit {
+    skill: i32,
+    session_id: i64,
+    cast_serial: i64,
+    at_ms: u64,
+    first_hit: bool,
+    area: ro3_data::boss_skills::BossSkillArea,
+    target: i64,
+    center: [f32; 3],
+    radius: f32,
+    reach: f32,
+    width: f32,
+    angle: f64,
+    face: f32,
+    ring: Option<ro3_data::boss_skill_effects::BossHitRing>,
+}
+
+/// A server-started Boss ground warning waiting on the cast timeline.
+#[derive(Debug, Clone, Copy)]
+struct PendingBossWarning {
+    skill: i32,
+    cast_serial: i64,
+    at_ms: u64,
+    effect: i32,
+    target: i64,
+    pos: [f32; 3],
+    angle: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pending_boss_hit_at(
+    data: &ro3_data::GameData,
+    skill: &ro3_data::boss_skills::BossSkill,
+    session_id: i64,
+    cast_serial: i64,
+    at_ms: u64,
+    hit_index: usize,
+    first_hit: bool,
+    target: i64,
+    center: [f32; 3],
+    face: f32,
+) -> PendingBossHit {
+    let row = data.row("SkillConfig", skill.id);
+    let range = row
+        .map(|row| ro3_data::numbers(row, "_kRange"))
+        .unwrap_or_default();
+    let ring = skill.hit_rings.get(hit_index).copied();
+    PendingBossHit {
+        skill: skill.id as i32,
+        session_id,
+        cast_serial,
+        at_ms,
+        first_hit,
+        area: skill.area,
+        target,
+        center,
+        radius: ring.map_or(skill.radius_m, |ring| ring.outer.max(skill.radius_m)),
+        reach: skill.reach_m,
+        width: range
+            .get(1)
+            .copied()
+            .filter(|width| *width >= 100.0)
+            .map_or(3.0, |width| width as f32 / 100.0),
+        angle: range
+            .get(1)
+            .copied()
+            .filter(|angle| *angle > 0.0)
+            .unwrap_or(120.0),
+        face,
+        ring,
+    }
+}
+
+#[cfg(test)]
+fn pending_boss_hit(
+    data: &ro3_data::GameData,
+    skill: &ro3_data::boss_skills::BossSkill,
+    session_id: i64,
+    now: u64,
+    target: i64,
+    center: [f32; 3],
+    face: f32,
+) -> PendingBossHit {
+    let at_ms = now.saturating_add(
+        boss_skills::attack_points_ms(
+            data,
+            skill,
+            ro3_data::boss_skills::BossSkillOptions::default().max_hits_per_cast,
+        )[0],
+    );
+    pending_boss_hit_at(
+        data, skill, session_id, 0, at_ms, 0, true, target, center, face,
+    )
 }
 
 /// A player's cast in flight (`SkillCastingService`'s scheduled hit): the monster's HP
@@ -1742,6 +1867,7 @@ struct LoopState {
     guild_home_instances: HashMap<i64, i64>,
     guild_home_data: HashMap<i64, guild_home::GuildHomeInstance>,
     guild_campfires: guild_campfire::CampfireRuntime,
+    guild_challenge: guild_challenge::Runtime,
     guild_caravan: guild_caravan::CaravanRuntime,
     war_machines: war_machines::WarMachineRuntime,
     war_projectiles: war_projectiles::WarProjectileRuntime,
@@ -1796,6 +1922,9 @@ struct LoopState {
     monsters: HashMap<i64, MonsterUnit>,
     scene_monsters: HashMap<i64, HashSet<i64>>,
     instance_monsters: HashMap<i64, HashSet<i64>>,
+    /// Boss-owned NPC type-4 ground objects, outside ordinary monster AI.
+    boss_grounds: HashMap<u64, boss_skills::BossGround>,
+    boss_ground_serial: u64,
     instance_waves: HashMap<i64, usize>,
     instance_init: HashMap<i64, ro3_proto::romsg::MultiDungeonInitData>,
     dungeon_matches: HashMap<i64, DungeonMatch>,
@@ -1814,6 +1943,11 @@ struct LoopState {
     ejection_attempts: HashMap<i64, u8>,
     scripted_catalog: scripted::ScriptedCatalog,
     instance_scripts: HashMap<i64, InstanceScript>,
+    guild_challenge_actors: HashMap<i64, scripted::SceneActors>,
+    whale_back: HashMap<i64, guild_challenge_whale_back::WhaleBackRuntime>,
+    melody_runs: HashMap<i64, guild_challenge_melody::MelodyRun>,
+    melody_lope_air: HashMap<u64, u64>,
+    melody_lope_form: HashSet<u64>,
     scripted_mechanics: scripted::MechanicsRuntime,
     /// Scenes whose authored spawn groups have been deployed (once per process).
     spawned_scenes: HashSet<i64>,
@@ -1848,6 +1982,15 @@ struct LoopState {
     next_wild_afk_flush_ms: u64,
     life_jobs: HashMap<i64, life_jobs::Runtime>,
     life_forge: HashMap<i64, life_forge::Runtime>,
+    timed_battle: HashMap<i64, timed_battle::State>,
+    casual_battle: casual_battle::Runtime,
+    /// Role id -> last committed hostile hit, used by gathering and other combat gates.
+    last_combat_ms: HashMap<i64, u64>,
+    gathering: HashMap<i64, gathering::SceneGathering>,
+    gathering_pending: HashMap<u64, gathering::PendingGather>,
+    gathering_deadlines: HashMap<u64, gathering::Deadline>,
+    next_gathering_uid: i64,
+    rift: rift::Runtime,
     party_afk_seconds: HashMap<u64, i64>,
     routes: router::MessageRoutes,
     chat: chat::ChatState,
@@ -1885,6 +2028,7 @@ impl LoopState {
             guild_home_instances: HashMap::new(),
             guild_home_data: HashMap::new(),
             guild_campfires: guild_campfire::CampfireRuntime::default(),
+            guild_challenge: guild_challenge::Runtime::default(),
             guild_caravan: guild_caravan::CaravanRuntime::default(),
             war_machines: war_machines::WarMachineRuntime::default(),
             war_projectiles: war_projectiles::WarProjectileRuntime::default(),
@@ -1940,6 +2084,8 @@ impl LoopState {
             monsters: HashMap::new(),
             scene_monsters: HashMap::new(),
             instance_monsters: HashMap::new(),
+            boss_grounds: HashMap::new(),
+            boss_ground_serial: 0,
             instance_waves: HashMap::new(),
             instance_init: HashMap::new(),
             dungeon_matches: HashMap::new(),
@@ -1958,6 +2104,11 @@ impl LoopState {
             ejection_attempts: HashMap::new(),
             scripted_catalog: scripted::ScriptedCatalog::load(),
             instance_scripts: HashMap::new(),
+            guild_challenge_actors: HashMap::new(),
+            whale_back: HashMap::new(),
+            melody_runs: HashMap::new(),
+            melody_lope_air: HashMap::new(),
+            melody_lope_form: HashSet::new(),
             scripted_mechanics: scripted::MechanicsRuntime::default(),
             spawned_scenes: HashSet::new(),
             spawn_used: HashMap::new(),
@@ -1986,6 +2137,14 @@ impl LoopState {
             next_wild_afk_flush_ms: now_ms().saturating_add(30_000),
             life_jobs: HashMap::new(),
             life_forge: HashMap::new(),
+            timed_battle: HashMap::new(),
+            casual_battle: casual_battle::Runtime::default(),
+            last_combat_ms: HashMap::new(),
+            gathering: HashMap::new(),
+            gathering_pending: HashMap::new(),
+            gathering_deadlines: HashMap::new(),
+            next_gathering_uid: gathering::UID_BASE,
+            rift: rift::Runtime::default(),
             party_afk_seconds: HashMap::new(),
             routes: router::core_routes().expect("game message routes are unique"),
             metrics,
@@ -2343,6 +2502,7 @@ impl LoopState {
         }
         self.cancel_queued_dungeon_group(session_id, false);
         self.cancel_session_dungeon_match(session_id, false);
+        self.cancel_gathering(session_id, false);
         if let Err(error) = Box::pin(self.leave_wild_afk(session_id)).await {
             self.pending_role_cleanups.insert(session_id);
             return Err(error);
@@ -2382,6 +2542,8 @@ impl LoopState {
             );
             self.chat.unbind_role(role.row.id, session_id);
             self.role_owner.remove(&role.row.id);
+            self.last_combat_ms.remove(&role.row.id);
+            self.timed_battle.remove(&role.row.id);
             self.save_final_checkpoint(role.checkpoint).await;
             info!(role = role.row.id, name = %role.row.name, "role left the world");
         }
@@ -2495,18 +2657,58 @@ impl LoopState {
                     life_forge::SWITCH
                         | life_forge::START_FORGE
                         | life_forge::STUDY_RECIPE
+                        | life_forge::STUDY_COLLECTION
+                        | life_forge::STUDY_DROP
+                        | life_forge::CHECK_COLLECT
                         | life_forge::FORGE_TIME
                         | life_forge::HEALTH_ALL
                         | life_forge::HEALTH_ONE
+                        | life_titles::CHOOSE_TITLE
+                        | life_titles::REFRESH_TITLE
+                        | life_titles::UPGRADE_TITLE
+                        | life_titles::CHOOSE_TITLE_EX
+                        | life_titles::REFRESH_TITLE_EX
                 ) =>
             {
-                Box::pin(self.handle_life_forge_message(session_id, msg_id, &body)).await?
+                if matches!(
+                    msg_id,
+                    life_titles::CHOOSE_TITLE
+                        | life_titles::REFRESH_TITLE
+                        | life_titles::UPGRADE_TITLE
+                        | life_titles::CHOOSE_TITLE_EX
+                        | life_titles::REFRESH_TITLE_EX
+                ) {
+                    Box::pin(self.handle_life_title_message(session_id, msg_id, &body)).await?;
+                } else {
+                    Box::pin(self.handle_life_forge_message(session_id, msg_id, &body)).await?;
+                }
+            }
+            gathering::MINIGAME => {
+                let req = ro3_proto::romsg::FinishLifeJobGameReq::decode(&*body)
+                    .map_err(|_| "bad FinishLifeJobGameReq")?;
+                Box::pin(self.finish_gathering_minigame(session_id, req)).await;
+            }
+            casual_battle::SIGNUP => {
+                Box::pin(self.casual_battle_signup(session_id, &body)).await?;
             }
             msg_id::SCENE_LOADED => self.scene_loaded(session_id, &body).await,
+            rift::ROUND_INFO => {
+                Box::pin(self.one_piece_info(session_id, &body)).await?;
+            }
+            rift::CONFIRM_READY => {
+                Box::pin(self.confirm_rift_ready(session_id, &body)).await?;
+            }
+            rift::REMIND => {
+                self.remind_rift_ready(session_id, &body);
+            }
             msg_id::CHANGE_VIEW_CFG => self.change_view_cfg(session_id, &body),
             msg_id::CHANGE_FACE => self.change_face(session_id, &body),
             msg_id::NPC_INTERACTION => {
-                if self.campfire_manual_interaction_applies(session_id, &body) {
+                if self.gathering_interact(session_id, &body) {
+                    // Gathering claims its entire reserved UID namespace.
+                } else if self.rift_interact(session_id, &body) {
+                    // Rift owns its separate reserved UID namespace.
+                } else if self.campfire_manual_interaction_applies(session_id, &body) {
                     self.guild_campfire_manual_interact_at(
                         session_id,
                         &body,
@@ -2742,7 +2944,11 @@ impl LoopState {
             msg_id::DUNGEON_CLAIM_FIRST_PASS => {
                 self.claim_dungeon_first_pass(session_id, &body).await?
             }
-            msg_id::DUNGEON_CLIENT_EVENT => self.script_client_event(session_id, &body),
+            msg_id::DUNGEON_CLIENT_EVENT => {
+                if !Box::pin(self.guild_challenge_client_event(session_id, &body)).await? {
+                    self.script_client_event(session_id, &body);
+                }
+            }
             msg_id::DUNGEON_PLOT_ENDED | msg_id::DUNGEON_PLOT_ENDED_ALT => {
                 self.script_plot_ended(session_id, &body)
             }
@@ -2802,12 +3008,19 @@ impl LoopState {
                 self.guild_campfire_info(session_id, &body).await?
             }
             guild_campfire::MSG_GUILD_CAMPFIRE_PLAYER_INFO => {
-                self.guild_campfire_player_info(session_id, &body).await?
+                self.guild_campfire_player_info_at(session_id, &body, crate::now_secs() as i64)
+                    .await?
             }
             guild_campfire::MSG_GUILD_CAMPFIRE_ACCELERANT => {
                 self.guild_campfire_add_accelerant(session_id, &body)
                     .await?
             }
+            guild_challenge::SYNC => {
+                // Server-owned aggregate: an inbound sync cannot claim rewards or unlock stages.
+            }
+            guild_challenge::INFO => self.guild_challenge_info(session_id, &body).await?,
+            guild_challenge::OPEN => self.guild_challenge_open(session_id, &body).await?,
+            guild_challenge::CALL => self.guild_challenge_call(session_id, &body).await?,
             war_machines::MSG_GUILD_WARTIME_STORE_PREPAY => {
                 self.guild_wartime_store_prepay(session_id, &body).await?
             }
@@ -2828,7 +3041,9 @@ impl LoopState {
                 self.change_vehicle_seat(session_id, &body).await?
             }
             war_vehicles::MSG_USE_INTERACT_ACTION => {
-                if self.vehicle_action_applies(session_id).await? {
+                if self.guild_challenge_cannon_action(session_id) {
+                    // Whale CommonCannon leave button.
+                } else if self.vehicle_action_applies(session_id).await? {
                     self.use_vehicle_interact_action(session_id, &body).await?;
                 } else {
                     self.use_interact_action(session_id, &body).await?;
@@ -3111,6 +3326,16 @@ impl LoopState {
         if let Some(party) = &saved {
             change.team_id = party.team_id;
             change.after = saved.clone();
+        }
+        let rift_votes = self
+            .rift
+            .votes
+            .values()
+            .filter(|vote| vote.team.team_id == change.team_id)
+            .map(|vote| vote.id)
+            .collect::<Vec<_>>();
+        for vote_id in rift_votes {
+            self.cancel_rift_vote(vote_id, crate::party::ERROR_MEMBER_LEFT, 0);
         }
         self.cleanup_party_chat(&change);
         self.parties.apply(change);
@@ -3737,6 +3962,7 @@ impl LoopState {
             &equip_levels,
             &[],
             &[],
+            &[],
         );
         let hp = property_value(&properties, attr::HP);
         let sp = property_value(&properties, attr::SP);
@@ -3831,6 +4057,7 @@ impl LoopState {
         Box::pin(self.load_wild_afk_for_role(role.id)).await?;
         Box::pin(self.load_life_state_for_role(role.id)).await?;
         Box::pin(self.load_life_job_for_role(role.id)).await?;
+        Box::pin(self.load_timed_battle_for_role(role.id)).await?;
         let stage_rewards = match role.stage_rewards.as_deref() {
             Some(bytes) => DbStageRewardInfo::decode(bytes)
                 .map_err(|error| format!("invalid stage rewards: {error}"))?,
@@ -3913,6 +4140,7 @@ impl LoopState {
             session.role = Some(role_in_world);
             session.settings = Some(settings.clone());
         }
+        self.rebuild_player_properties(session_id);
         self.role_owner.insert(role.id, session_id);
         self.chat.bind_role(role.id, session_id);
         // Publish the selected role only after the world owner map accepts it.
@@ -4200,19 +4428,34 @@ impl LoopState {
                     self.world_data.map(role.scene).nav.clone()
                 }
             };
+            let sliding = self.guild_challenge_sliding(session_id);
             let Some(session) = self.sessions.get_mut(&session_id) else {
                 return;
             };
             let Some(role) = session.role.as_mut() else {
                 return;
             };
+            if let Some(carry) = role.allowance.carry {
+                let now_ms = now_ms();
+                if carry.predates(new_pos, now_ms) {
+                    return;
+                }
+                if carry.expired(now_ms) {
+                    role.allowance.carry = None;
+                }
+            }
             let previous = role.pos;
+            let speed_cm = if sliding {
+                role.speed_cm.max(1_200)
+            } else {
+                role.speed_cm
+            };
             let checked = if mode == WalkCheck::Off {
                 Ok(0.0)
             } else {
                 walk::check_walk(
                     nav.as_deref(),
-                    role.speed_cm,
+                    speed_cm,
                     &mut role.allowance,
                     previous,
                     new_pos,
@@ -4232,11 +4475,8 @@ impl LoopState {
                     );
                     // Report-only mode lets the walk through but spends what it would cost.
                     if mode == WalkCheck::Log && new_pos.iter().all(|value| value.is_finite()) {
-                        role.allowance.drain(
-                            now,
-                            walk::walk_speed(role.speed_cm),
-                            f64::from(spend),
-                        );
+                        role.allowance
+                            .drain(now, walk::walk_speed(speed_cm), f64::from(spend));
                         true
                     } else {
                         false
@@ -4300,6 +4540,7 @@ impl LoopState {
         }
         if accepted {
             self.script_player_moved(session_id);
+            self.gathering_player_moved(session_id);
         }
     }
 
@@ -4482,6 +4723,10 @@ impl LoopState {
                 },
             );
             self.sync_aoi(session_id, true);
+            self.send_one_piece_map(session_id);
+            if let Err(error) = Box::pin(self.deliver_timed_battle_obligations(session_id)).await {
+                warn!(session_id, %error, "timed-battle result replay failed");
+            }
             return;
         }
         // The client's ShowBattleUI listener lives in the freshly loaded scene, so the
@@ -4508,32 +4753,42 @@ impl LoopState {
             &SelfInfoEndFrameNotify::default(),
         );
         if instance_id != 0 {
-            let base = if let Some(base) = self.guild_home_base_info(row.scene_entry, instance_id) {
-                base
-            } else if let Some(base) = self.league_base_info(row.scene_entry, instance_id).await {
-                base
-            } else if let Some(base) = self.territory_base_info(row.scene_entry, instance_id).await
-            {
-                base
+            if self.guild_challenge_run_id(session_id).is_some() {
+                self.on_guild_challenge_scene_loaded(session_id);
+            } else if self.rift_run_id(session_id).is_some() {
+                self.on_rift_scene_loaded(session_id);
             } else {
-                let init_data = self.instance_init.get(&instance_id).cloned().map(|multi| {
-                    ro3_proto::romsg::DungeonInitData {
-                        multi_dungeon_init_data: Some(multi),
+                let base = if let Some(base) =
+                    self.guild_home_base_info(row.scene_entry, instance_id)
+                {
+                    base
+                } else if let Some(base) = self.league_base_info(row.scene_entry, instance_id).await
+                {
+                    base
+                } else if let Some(base) =
+                    self.territory_base_info(row.scene_entry, instance_id).await
+                {
+                    base
+                } else {
+                    let init_data = self.instance_init.get(&instance_id).cloned().map(|multi| {
+                        ro3_proto::romsg::DungeonInitData {
+                            multi_dungeon_init_data: Some(multi),
+                            ..Default::default()
+                        }
+                    });
+                    DungeonBaseInfoNotify {
+                        dungeon_entry: row.scene_entry,
+                        dungeon_id: instance_id,
+                        stage: 1,
+                        level: 1,
+                        init_data,
+                        change_type: ro3_proto::romsg::dungeon_base_info_notify::EChangeType::All
+                            as i32,
                         ..Default::default()
                     }
-                });
-                DungeonBaseInfoNotify {
-                    dungeon_entry: row.scene_entry,
-                    dungeon_id: instance_id,
-                    stage: 1,
-                    level: 1,
-                    init_data,
-                    change_type: ro3_proto::romsg::dungeon_base_info_notify::EChangeType::All
-                        as i32,
-                    ..Default::default()
-                }
-            };
-            self.send_game(session_id, msg_id::DUNGEON_BASE_INFO, &base);
+                };
+                self.send_game(session_id, msg_id::DUNGEON_BASE_INFO, &base);
+            }
         }
         if let Some(party) = self.parties.team_of(row.id).cloned() {
             self.send_party_all(session_id, &party);
@@ -4547,7 +4802,12 @@ impl LoopState {
         // Private instances do not share the public scene's authored monster groups.
         if instance_id == 0 {
             self.ensure_monsters_spawned(row.scene_entry);
+            self.ensure_gathering_scene(row.scene_entry);
             self.clear_dungeon_return(row.id).await;
+        } else if self.guild_challenge_run_id(session_id).is_some() {
+            // Guild Challenge owns its preparation, authored monsters and settlement.
+        } else if self.rift_run_id(session_id).is_some() {
+            // Rift owns its boss, timer and settlement.
         } else if self.instance_init.contains_key(&instance_id) {
             self.spawn_instance_boss(row.scene_entry, instance_id);
         } else if self.instance_scripts.contains_key(&instance_id) {
@@ -4564,6 +4824,9 @@ impl LoopState {
             self.spawn_instance_waves(row.scene_entry, instance_id);
         }
         self.join_scene(session_id);
+        if let Err(error) = Box::pin(self.deliver_timed_battle_obligations(session_id)).await {
+            warn!(session_id, %error, "timed-battle result replay failed");
+        }
         if let Err(error) = self
             .guild_campfire_resync_session_at(session_id, crate::now_secs() as i64)
             .await
@@ -5448,6 +5711,7 @@ impl LoopState {
     }
 
     fn script_player_moved(&mut self, session_id: u64) {
+        self.guild_challenge_player_moved(session_id);
         let Some((instance_id, role_id, pos)) = self
             .sessions
             .get(&session_id)
@@ -5616,17 +5880,17 @@ impl LoopState {
             };
         // Resolve once per spawn. `None` is the cached non-Boss sentinel, so the
         // per-tick path never rebuilds BossSkillSets for ordinary monsters.
-        let boss_skills = boss_skills::phase_opener_for(
-            ro3_data::boss_skills::BossSkillSets::new(
-                self.world_data.data(),
-                ro3_data::boss_skills::BossSkillOptions::default(),
-            )
-            .for_npc(
-                i64::from(template.npc_id),
-                i64::from(template.normal_attack),
-            ),
-            ro3_data::boss_skills::BossSkillOptions::default(),
-        );
+        let boss_options = ro3_data::boss_skills::BossSkillOptions::default();
+        let boss_book =
+            ro3_data::boss_skills::BossSkillSets::new(self.world_data.data(), boss_options)
+                .for_npc(
+                    i64::from(template.npc_id),
+                    i64::from(template.normal_attack),
+                );
+        let boss_skills = boss_skills::phase_opener_for(boss_book.clone(), boss_options);
+        let boss_rotation = boss_book.and_then(|book| {
+            boss_skills::BossRotation::new(book, boss_options, self.world_data.data())
+        });
         let spawn_y = self
             .world_data
             .map(scene)
@@ -5648,6 +5912,8 @@ impl LoopState {
             hatred: HatredRules::read(self.world_data.data()),
             returning: false,
             boss_skills,
+            boss_rotation,
+            custom_data: Vec::new(),
             mvp: mvp::marker(self.world_data.data(), template.npc_id),
             next_swing_ms: 0,
             busy_until_ms: 0,
@@ -5655,6 +5921,9 @@ impl LoopState {
             next_path_ms: 0,
             detour: Detour::default(),
             pending_hits: Vec::new(),
+            pending_boss_hits: Vec::new(),
+            pending_boss_warnings: Vec::new(),
+            scripted_idle: false,
             group_id,
             home_point_id: point.id,
             respawn_seconds,
@@ -5790,6 +6059,7 @@ impl LoopState {
         self.aoi.remove(&session_id);
         self.sync_aoi(session_id, false);
         self.send_name_boards(session_id);
+        self.send_one_piece_map(session_id);
         for peer in peers {
             self.sync_aoi(peer, false);
             self.send_name_boards(peer);
@@ -5808,7 +6078,23 @@ impl LoopState {
     }
 
     fn leave_scene(&mut self, session_id: u64, scene: i64, generation: u64, instance_id: i64) {
+        self.leave_scene_inner(session_id, scene, generation, instance_id, false);
+    }
+
+    fn leave_scene_inner(
+        &mut self,
+        session_id: u64,
+        scene: i64,
+        generation: u64,
+        instance_id: i64,
+        preserve_guild_challenge: bool,
+    ) {
+        self.rift_leave(session_id, instance_id);
+        if !preserve_guild_challenge {
+            self.guild_challenge_leave(session_id, instance_id);
+        }
         self.cancel_life_forge(session_id);
+        self.cancel_gathering(session_id, true);
         if let Some(session) = self.sessions.get(&session_id) {
             session.name_board_snapshot.borrow_mut().clear();
         }
@@ -5872,6 +6158,25 @@ impl LoopState {
     }
 
     fn cleanup_instance_monsters(&mut self, instance_id: i64) {
+        self.exit_guild_challenge_cannons_for_run(instance_id);
+        self.whale_back.remove(&instance_id);
+        if let Some(scene) = self
+            .guild_challenge
+            .runs
+            .get(&instance_id)
+            .map(|run| run.scene)
+        {
+            if let Some(mut actors) = self.guild_challenge_actors.remove(&instance_id) {
+                let world_data = self.world_data.clone();
+                let resolver = scripted::LoopActorResolver {
+                    world_data: world_data.as_ref(),
+                    scene,
+                };
+                actors.destroy_runtime(&resolver, self, scene, instance_id);
+            }
+        } else {
+            self.guild_challenge_actors.remove(&instance_id);
+        }
         let script_actors = self.instance_scripts.get_mut(&instance_id).map(|script| {
             let scene = script.scene.id;
             (scene, std::mem::take(&mut script.actors))
@@ -5906,6 +6211,8 @@ impl LoopState {
         self.instance_monsters.remove(&instance_id);
         self.monsters
             .retain(|_, unit| unit.instance_id != instance_id);
+        self.boss_grounds
+            .retain(|_, ground| ground.instance_id != instance_id);
         self.spawn_used
             .retain(|(_, instance, _), _| *instance != instance_id);
     }
@@ -5987,6 +6294,18 @@ impl LoopState {
                 pos: [npc.x, npc.y, npc.z],
             });
         }
+        candidates.extend(self.gathering_candidates(scene, instance_id));
+        candidates.extend(self.rift_candidates(scene, instance_id));
+        for ground in self
+            .boss_grounds
+            .values()
+            .filter(|ground| ground.scene == scene && ground.instance_id == instance_id)
+        {
+            candidates.push(aoi::Candidate {
+                entity: aoi::Entity::Npc(ground.uid as i64),
+                pos: ground.pos,
+            });
+        }
         if let Some(role) = self
             .sessions
             .get(&session_id)
@@ -6009,6 +6328,7 @@ impl LoopState {
             if let Some(script) = self.instance_scripts.get(&instance_id) {
                 candidates.extend(self.scripted_actor_candidates(scene, &script.actors));
             }
+            candidates.extend(self.guild_challenge_actor_candidates(scene, instance_id));
         }
 
         let previous = self.aoi.get(&session_id).cloned().unwrap_or_default();
@@ -6018,6 +6338,16 @@ impl LoopState {
             let mut bases = Vec::new();
             for entity in &selection.entered {
                 if instance_id != 0 {
+                    if let Some(actors) = self.guild_challenge_actors.get(&instance_id) {
+                        if let Some(actor) = scripted::actor_for_aoi_entity(actors, *entity) {
+                            if let Some(base) =
+                                self.scripted_actor_entity(scene, actors, actor, now)
+                            {
+                                bases.push(base);
+                            }
+                            continue;
+                        }
+                    }
                     if let Some(script) = self.instance_scripts.get(&instance_id) {
                         if let Some(actor) = scripted::actor_for_aoi_entity(&script.actors, *entity)
                         {
@@ -6066,6 +6396,18 @@ impl LoopState {
                         }
                     }
                     aoi::Entity::Npc(uid) => {
+                        if let Some(base) = self.boss_ground_entity(uid, now) {
+                            bases.push(base);
+                            continue;
+                        }
+                        if let Some(base) = self.gathering_entity(scene, uid, now) {
+                            bases.push(base);
+                            continue;
+                        }
+                        if let Some(base) = self.rift_entity(scene, uid, now) {
+                            bases.push(base);
+                            continue;
+                        }
                         if let Some(base) = self.territory_escort_cargo_entity(scene, uid, now) {
                             bases.push(base);
                             continue;
@@ -6839,6 +7181,9 @@ impl LoopState {
     async fn tick(&mut self) {
         self.settle_pending_tasks().await;
         self.tick_wild_afk(now_ms()).await;
+        self.tick_gathering().await;
+        Box::pin(self.tick_rift()).await;
+        self.tick_casual_battle();
         self.tick_dungeon_matches();
         self.tick_dungeon_deadlines();
         if self.config.guild_founding == GuildFoundingMode::Responders {
@@ -6848,6 +7193,12 @@ impl LoopState {
             self.complete_guild_buildings().await;
         }
         self.tick_guild_campfires().await;
+        if let Err(error) = Box::pin(self.tick_guild_challenge()).await {
+            warn!(%error, "guild challenge tick failed");
+        }
+        if let Err(error) = Box::pin(self.tick_guild_challenge_runs()).await {
+            warn!(%error, "guild challenge run tick failed");
+        }
         self.tick_guild_caravans().await;
         self.guild_market_tick(crate::now_ms() as i64).await;
         self.tick_war_machines().await;
@@ -6976,9 +7327,9 @@ impl LoopState {
             scene_entry: continuation.to_scene,
             ..Default::default()
         };
-        if let Err(error) = self
-            .enter_dungeon_inner(session_id, &request.encode_to_vec(), Some(members))
-            .await
+        if let Err(error) =
+            Box::pin(self.enter_dungeon_inner(session_id, &request.encode_to_vec(), Some(members)))
+                .await
         {
             warn!(
                 instance_id = continuation.instance_id,
@@ -7259,6 +7610,8 @@ impl LoopState {
                         role_id,
                         session_id,
                         1000002,
+                        true,
+                        MonsterDebuffMode::None,
                     );
                 }
             }
@@ -7355,14 +7708,47 @@ impl LoopState {
         // runtime, while reconnect and scene resync only read the current HP snapshot.
         let mut next_cast_serial = self.cast_serial;
         let mut opener_messages: Vec<(i64, i64, i64, [f32; 3], u32, UseInSkillInfo)> = Vec::new();
+        let mut boss_move_messages: Vec<(i64, i64, i64, boss_skills::BossMovePackets)> = Vec::new();
+        let mut resetting_bosses = Vec::new();
+        let mut due_boss_summons = Vec::new();
+        let mut due_boss_warnings = Vec::new();
+        let due_boss_grounds = self
+            .boss_grounds
+            .values()
+            .filter(|ground| ground.expires_ms <= now)
+            .copied()
+            .collect::<Vec<_>>();
         for unit in self.monsters.values_mut() {
-            if unit.life != MonsterLife::Alive || now < unit.busy_until_ms {
+            due_boss_warnings.extend(
+                unit.pending_boss_warnings
+                    .iter()
+                    .filter(|warning| warning.at_ms <= now)
+                    .map(|warning| (unit.uid, *warning)),
+            );
+            if let Some(rotation) = unit.boss_rotation.as_ref() {
+                due_boss_summons.extend(
+                    rotation
+                        .summons
+                        .iter()
+                        .filter(|summon| summon.expires_ms <= now)
+                        .map(|summon| (unit.uid, *summon)),
+                );
+            }
+            if unit.life != MonsterLife::Alive {
                 continue;
             }
             let Some(target_id) = unit.target else {
+                if let Some(rotation) = unit.boss_rotation.as_mut() {
+                    resetting_bosses.push(unit.uid);
+                    rotation.reset();
+                }
                 continue;
             };
             let Some(target) = players.get(&target_id).copied() else {
+                if let Some(rotation) = unit.boss_rotation.as_mut() {
+                    resetting_bosses.push(unit.uid);
+                    rotation.reset();
+                }
                 continue;
             };
             if target.instance_id != unit.instance_id
@@ -7376,36 +7762,241 @@ impl LoopState {
                     unit.scene,
                 )
             {
+                if let Some(rotation) = unit.boss_rotation.as_mut() {
+                    resetting_bosses.push(unit.uid);
+                    rotation.reset();
+                }
                 continue;
             }
-            let Some(opener) = unit.boss_skills.as_mut() else {
+            // Target loss disengages immediately, even while a cast is still busy.
+            if now < unit.busy_until_ms {
                 continue;
-            };
+            }
+            // Upstream refuses Boss skill selection while CastSkill is forbidden;
+            // pending events still age out through their own cast-serial checks.
+            if unit.control.forbidden & forbidden_mask(4) != 0 {
+                continue;
+            }
             let dx = unit.pos[0] - target.pos[0];
             let dz = unit.pos[2] - target.pos[2];
             let distance_m = (dx * dx + dz * dz).sqrt();
-            let Some(skill) = opener.poll(now as i64, unit.hp, unit.template.max_hp, distance_m)
+            let opener_skill = unit.boss_skills.as_mut().and_then(|opener| {
+                opener.poll(now as i64, unit.hp, unit.template.max_hp, distance_m)
+            });
+            if let Some(skill) = opener_skill {
+                let effect_level = self
+                    .world_data
+                    .data()
+                    .row("SkillConfig", skill.id)
+                    .map_or(0, |row| ro3_data::int(row, "_iSkillEffectLevel") as i32);
+                let effective_chant =
+                    boss_skills::effective_chant_ms(self.world_data.data(), unit, &skill, now);
+                if let Some(moved) = boss_skills::charge_boss(
+                    unit,
+                    &skill,
+                    target.pos,
+                    navs.get(&unit.scene).and_then(|nav| nav.as_deref()),
+                    now,
+                ) {
+                    boss_move_messages.push((unit.scene, unit.instance_id, unit.uid, moved));
+                }
+                let cast_face = boss_skills::cast_face(unit.pos, target.pos);
+                let chant_shift = effective_chant - skill.chant_ms.max(0);
+                unit.face = cast_face;
+                next_cast_serial = next_cast_serial.saturating_add(1);
+                let (message_id, info) = boss_skills::build_use_in_skill(
+                    boss_skills::OpenerWireInput {
+                        src_id: unit.uid,
+                        skill: &skill,
+                        target_id: if matches!(
+                            skill.area,
+                            ro3_data::boss_skills::BossSkillArea::Target
+                                | ro3_data::boss_skills::BossSkillArea::AroundTarget
+                        ) {
+                            target_id
+                        } else {
+                            0
+                        },
+                        target_pos: target.pos,
+                        face: cast_face,
+                        session_id: next_cast_serial,
+                        now_ms: now as i64,
+                        chant_ms: effective_chant,
+                    },
+                    effect_level,
+                );
+                let busy_ms = skill.busy_ms().saturating_add(chant_shift).max(0) as u64;
+                unit.busy_until_ms = unit.busy_until_ms.max(now.saturating_add(busy_ms));
+                unit.next_swing_ms = unit.next_swing_ms.max(unit.busy_until_ms);
+                let opener_hits = unit.boss_rotation.as_mut().and_then(|rotation| {
+                    if !rotation
+                        .runtime
+                        .book
+                        .skills
+                        .iter()
+                        .any(|candidate| candidate.id == skill.id)
+                    {
+                        return None;
+                    }
+                    rotation.note_opener(now as i64, unit.hp, unit.template.max_hp, skill.id);
+                    rotation.block_until(now as i64, busy_ms as i64, skill.public_cd_ms);
+                    Some((
+                        rotation.runtime.cast_serial,
+                        rotation.runtime.options.max_hits_per_cast,
+                    ))
+                });
+                if let Some((cast_serial, max_hits)) = opener_hits {
+                    Self::queue_boss_ground_warnings(
+                        unit,
+                        &skill,
+                        cast_serial,
+                        target_id,
+                        target.pos,
+                        cast_face,
+                        now,
+                        effective_chant,
+                    );
+                    let center = if skill.area == ro3_data::boss_skills::BossSkillArea::AroundTarget
+                    {
+                        target.pos
+                    } else {
+                        unit.pos
+                    };
+                    for (index, delay) in
+                        boss_skills::attack_points_ms(self.world_data.data(), &skill, max_hits)
+                            .into_iter()
+                            .enumerate()
+                    {
+                        unit.pending_boss_hits.push(pending_boss_hit_at(
+                            self.world_data.data(),
+                            &skill,
+                            next_cast_serial,
+                            cast_serial,
+                            now.saturating_add(delay).saturating_add_signed(chant_shift),
+                            index,
+                            index == 0,
+                            target_id,
+                            center,
+                            cast_face,
+                        ));
+                    }
+                }
+                opener_messages.push((
+                    unit.scene,
+                    unit.instance_id,
+                    unit.uid,
+                    unit.pos,
+                    message_id,
+                    info,
+                ));
+                continue;
+            }
+            let Some(max_hits) = unit
+                .boss_rotation
+                .as_ref()
+                .map(|rotation| rotation.runtime.options.max_hits_per_cast)
             else {
                 continue;
             };
+            let Some((cast, skill)) = unit.boss_rotation.as_mut().and_then(|rotation| {
+                let cast = rotation.poll(now as i64, unit.hp, unit.template.max_hp, distance_m)?;
+                let skill = rotation
+                    .runtime
+                    .book
+                    .skills
+                    .iter()
+                    .find(|skill| skill.id == cast.skill_id)?
+                    .clone();
+                Some((cast, skill))
+            }) else {
+                continue;
+            };
+            let effective_chant =
+                boss_skills::effective_chant_ms(self.world_data.data(), unit, &skill, now);
+            if let Some(moved) = boss_skills::charge_boss(
+                unit,
+                &skill,
+                target.pos,
+                navs.get(&unit.scene).and_then(|nav| nav.as_deref()),
+                now,
+            ) {
+                boss_move_messages.push((unit.scene, unit.instance_id, unit.uid, moved));
+            }
+            let chant_shift = effective_chant - skill.chant_ms.max(0);
+            let busy_ms = cast.busy_ms.saturating_add(chant_shift).max(0);
+            // `poll` recorded base-chant timing. Replace only the timing fields
+            // affected by the effective chant; readiness/cast identity stay intact.
+            let rotation = unit.boss_rotation.as_mut().unwrap();
+            rotation.runtime.busy_until_ms = (now as i64).saturating_add(busy_ms);
+            rotation.runtime.next_special_ms = (now as i64).saturating_add(
+                busy_ms
+                    .saturating_add(rotation.runtime.options.global_cooldown_ms)
+                    .max(skill.public_cd_ms),
+            );
             let effect_level = self
                 .world_data
                 .data()
                 .row("SkillConfig", skill.id)
                 .map_or(0, |row| ro3_data::int(row, "_iSkillEffectLevel") as i32);
+            let cast_face = boss_skills::cast_face(unit.pos, target.pos);
+            unit.face = cast_face;
             next_cast_serial = next_cast_serial.saturating_add(1);
+            Self::queue_boss_ground_warnings(
+                unit,
+                &skill,
+                cast.cast_serial,
+                target_id,
+                target.pos,
+                cast_face,
+                now,
+                effective_chant,
+            );
             let (message_id, info) = boss_skills::build_use_in_skill(
                 boss_skills::OpenerWireInput {
                     src_id: unit.uid,
                     skill: &skill,
-                    target_id,
+                    target_id: if matches!(
+                        skill.area,
+                        ro3_data::boss_skills::BossSkillArea::Target
+                            | ro3_data::boss_skills::BossSkillArea::AroundTarget
+                    ) {
+                        target_id
+                    } else {
+                        0
+                    },
                     target_pos: target.pos,
-                    face: unit.face,
+                    face: cast_face,
                     session_id: next_cast_serial,
                     now_ms: now as i64,
+                    chant_ms: effective_chant,
                 },
                 effect_level,
             );
+            unit.busy_until_ms = unit.busy_until_ms.max(now.saturating_add(busy_ms as u64));
+            unit.next_swing_ms = unit.next_swing_ms.max(unit.busy_until_ms);
+            let center = if skill.area == ro3_data::boss_skills::BossSkillArea::AroundTarget {
+                target.pos
+            } else {
+                unit.pos
+            };
+            for (index, delay) in
+                boss_skills::attack_points_ms(self.world_data.data(), &skill, max_hits)
+                    .into_iter()
+                    .enumerate()
+            {
+                unit.pending_boss_hits.push(pending_boss_hit_at(
+                    self.world_data.data(),
+                    &skill,
+                    next_cast_serial,
+                    cast.cast_serial,
+                    now.saturating_add(delay).saturating_add_signed(chant_shift),
+                    index,
+                    index == 0,
+                    target_id,
+                    center,
+                    cast_face,
+                ));
+            }
             opener_messages.push((
                 unit.scene,
                 unit.instance_id,
@@ -7416,6 +8007,41 @@ impl LoopState {
             ));
         }
         self.cast_serial = next_cast_serial;
+        for (scene, instance_id, uid, moved) in boss_move_messages {
+            if let Some(stop) = moved.stop {
+                self.broadcast_entity_at_instance(
+                    scene,
+                    instance_id,
+                    aoi::Entity::Monster(uid),
+                    moved.start,
+                    0,
+                    msg_id::MOVEMENT_CHANGE,
+                    &stop,
+                );
+            }
+            if let Some(skill_move) = moved.skill_move {
+                self.broadcast_entity_at_instance(
+                    scene,
+                    instance_id,
+                    aoi::Entity::Monster(uid),
+                    moved.pos,
+                    0,
+                    msg_id::SKILL_START_MOVE,
+                    &skill_move,
+                );
+            }
+            if let Some(movement) = moved.movement {
+                self.broadcast_entity_at_instance(
+                    scene,
+                    instance_id,
+                    aoi::Entity::Monster(uid),
+                    moved.pos,
+                    0,
+                    msg_id::MOVEMENT_CHANGE,
+                    &movement,
+                );
+            }
+        }
         for (scene, instance_id, uid, pos, message_id, info) in opener_messages {
             self.broadcast_entity_at_instance(
                 scene,
@@ -7427,10 +8053,18 @@ impl LoopState {
                 &info,
             );
         }
+        for boss_uid in resetting_bosses {
+            self.cleanup_boss_summons(boss_uid);
+            self.cleanup_boss_grounds(boss_uid);
+            if let Some(unit) = self.monsters.get_mut(&boss_uid) {
+                unit.pending_boss_warnings.clear();
+            }
+        }
 
         let mut movements: Vec<(i64, i64, i64, [f32; 3], MovementChangeNtf)> = Vec::new();
         let mut swings: Vec<(i64, SwingAction)> = Vec::new();
         let mut due_hits: Vec<(i64, MonsterTemplate, PendingHit)> = Vec::new();
+        let mut due_boss_hits: Vec<(i64, MonsterTemplate, PendingBossHit)> = Vec::new();
         let mut due_swings: Vec<PendingSwing> = Vec::new();
         self.pending_swings.retain(|swing| {
             if swing.at_ms <= now {
@@ -7454,19 +8088,34 @@ impl LoopState {
                 })
                 .collect();
             let nav = navs.get(&scene).and_then(|nav| nav.as_deref());
-            for action in tick_monster(unit, &unit_viewers, &players, nav, now) {
-                match action {
-                    MonsterAction::Movement(message) => {
-                        movements.push((scene, unit.instance_id, unit.uid, unit.pos, *message))
+            if !unit.scripted_idle {
+                for action in tick_monster(unit, &unit_viewers, &players, nav, now) {
+                    match action {
+                        MonsterAction::Movement(message) => {
+                            movements.push((scene, unit.instance_id, unit.uid, unit.pos, *message))
+                        }
+                        MonsterAction::Swing(swing) => swings.push((unit.uid, swing)),
                     }
-                    MonsterAction::Swing(swing) => swings.push((unit.uid, swing)),
                 }
             }
+            // Boss area origin/center and face are captured when the cast starts,
+            // matching upstream BossSkillHit; later movement does not move the area.
             if !unit.pending_hits.is_empty() {
                 let template = unit.template.clone();
                 unit.pending_hits.retain(|hit| {
                     if hit.at_ms <= now {
                         due_hits.push((unit.uid, template.clone(), *hit));
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            if !unit.pending_boss_hits.is_empty() {
+                let template = unit.template.clone();
+                unit.pending_boss_hits.retain(|hit| {
+                    if hit.at_ms <= now {
+                        due_boss_hits.push((unit.uid, template.clone(), *hit));
                         false
                     } else {
                         true
@@ -7488,13 +8137,59 @@ impl LoopState {
         for (uid, swing) in swings {
             self.start_monster_swing(uid, swing, now);
         }
-        // A player's hit lands before a monster's due swing reads the world, so a killing
-        // blow stops that monster's pending hit (cleared by `kill_monster`).
-        for swing in due_swings {
-            self.resolve_player_swing(swing, now).await;
+        // All scheduled combat work shares one chronological queue. A player kill due
+        // before a ground/summon expiry therefore removes that object before its blast.
+        enum DueEvent {
+            Warning(i64, PendingBossWarning),
+            PlayerSwing(PendingSwing),
+            MonsterHit(i64, MonsterTemplate, PendingHit),
+            BossHit(i64, MonsterTemplate, PendingBossHit),
+            Summon(i64, boss_skills::BossSummon),
+            Ground(boss_skills::BossGround),
         }
-        for (uid, template, hit) in due_hits {
-            self.resolve_monster_hit(uid, &template, hit);
+        let mut due_events = Vec::new();
+        due_events.extend(
+            due_boss_warnings
+                .into_iter()
+                .map(|(uid, warning)| (warning.at_ms, 0_u8, DueEvent::Warning(uid, warning))),
+        );
+        due_events.extend(
+            due_swings
+                .into_iter()
+                .map(|swing| (swing.at_ms, 1_u8, DueEvent::PlayerSwing(swing))),
+        );
+        due_events.extend(due_hits.into_iter().map(|(uid, template, hit)| {
+            (hit.at_ms, 2_u8, DueEvent::MonsterHit(uid, template, hit))
+        }));
+        due_events.extend(
+            due_boss_hits.into_iter().map(|(uid, template, hit)| {
+                (hit.at_ms, 3_u8, DueEvent::BossHit(uid, template, hit))
+            }),
+        );
+        due_events.extend(
+            due_boss_summons
+                .into_iter()
+                .map(|(uid, summon)| (summon.expires_ms, 4_u8, DueEvent::Summon(uid, summon))),
+        );
+        due_events.extend(
+            due_boss_grounds
+                .into_iter()
+                .map(|ground| (ground.expires_ms, 5_u8, DueEvent::Ground(ground))),
+        );
+        due_events.sort_by_key(|(at_ms, priority, _)| (*at_ms, *priority));
+        for (_, _, event) in due_events {
+            match event {
+                DueEvent::Warning(uid, warning) => self.send_boss_ground_warning(uid, warning),
+                DueEvent::PlayerSwing(swing) => self.resolve_player_swing(swing, now).await,
+                DueEvent::MonsterHit(uid, template, hit) => {
+                    self.resolve_monster_hit(uid, &template, hit)
+                }
+                DueEvent::BossHit(uid, template, hit) => {
+                    self.resolve_boss_area_hit(uid, &template, hit)
+                }
+                DueEvent::Summon(uid, summon) => self.expire_boss_summon(uid, summon, now),
+                DueEvent::Ground(ground) => self.expire_boss_ground(ground),
+            }
         }
         // Corpses leave and group spawn points refill (`MonsterService.KillAsync`'s
         // scheduled work).
@@ -7621,12 +8316,844 @@ impl LoopState {
             hit.target,
             hit.session_id,
             1000002,
+            true,
+            MonsterDebuffMode::None,
         );
+    }
+
+    /// Spawns one Boss summon wave around the caster and tracks its lifetime.
+    fn summon_boss_minions(
+        &mut self,
+        uid: i64,
+        skill: &ro3_data::boss_skills::BossSkill,
+        target: i64,
+    ) {
+        if skill.summon_npc <= 0 || skill.summon_count <= 0 {
+            return;
+        }
+        let Some(boss) = self.monsters.get(&uid).cloned() else {
+            return;
+        };
+        let target_valid = self.role_owner.get(&target).is_some_and(|session_id| {
+            self.sessions.get(session_id).is_some_and(|session| {
+                session.role.as_ref().is_some_and(|role| {
+                    !role.dead
+                        && !role.scene_loading
+                        && role.scene == boss.scene
+                        && role.instance_id == boss.instance_id
+                })
+            })
+        });
+        let live = self
+            .monsters
+            .iter()
+            .filter(|(_, unit)| unit.life == MonsterLife::Alive)
+            .map(|(uid, _)| *uid)
+            .collect::<std::collections::HashSet<_>>();
+        let live_summons = self
+            .monsters
+            .get_mut(&uid)
+            .and_then(|unit| unit.boss_rotation.as_mut())
+            .map(|rotation| {
+                rotation.summons.retain(|summon| live.contains(&summon.uid));
+                rotation.summons.len()
+            })
+            .unwrap_or(0);
+        if live_summons >= skill.summon_count.saturating_mul(3) as usize {
+            return;
+        }
+        let world_data = self.world_data.clone();
+        let data = world_data.data();
+        let Some(mut template) = ro3_data::MonsterTemplate::resolve(data, skill.summon_npc) else {
+            return;
+        };
+        if let (Some(own), Some(summoner)) = (
+            data.row("NPCConfig", i64::from(template.npc_id)),
+            data.row("NPCConfig", i64::from(boss.template.npc_id)),
+        ) {
+            let inherit = ro3_data::int(own, "_iAttriInheritID") != 0
+                && ro3_data::int(own, "_iAttribute") == 0;
+            let same_unvariated = ro3_data::int(summoner, "_iAttribute") == 0
+                && template.level == boss.template.level
+                && ro3_data::int(own, "_iAttributeVariated")
+                    == ro3_data::int(summoner, "_iAttributeVariated");
+            if inherit && !same_unvariated {
+                template.max_hp = template.max_hp.min(boss.template.max_hp);
+                template.atk = template.atk.min(boss.template.atk);
+                template.matk = template.matk.min(boss.template.matk);
+                template.def = template.def.min(boss.template.def);
+                template.mdef = template.mdef.min(boss.template.mdef);
+            }
+        }
+        if skill.summon_blast > 0 {
+            template.speed_cm = 0;
+            template.attack_range = 0.0;
+            template.roam_distance = 0.0;
+        }
+        let now = now_ms();
+        let mut rng = rand::thread_rng();
+        for _ in 0..skill.summon_count {
+            let angle = rng.gen_range(0.0..std::f64::consts::TAU);
+            let point = SpawnPoint {
+                id: 0,
+                x: boss.pos[0] + (angle.cos() * 3.0) as f32,
+                y: boss.pos[1],
+                z: boss.pos[2] + (angle.sin() * 3.0) as f32,
+                face: boss.face,
+                config_id: skill.summon_npc,
+            };
+            let minion =
+                self.spawn_monster(boss.scene, boss.instance_id, template.clone(), point, -1, 0);
+            let minion_uid = minion.uid;
+            if let Some(runtime) = self.whale_back.get_mut(&minion.instance_id) {
+                runtime.script_spawned.insert(minion_uid);
+            }
+            if let Some(unit) = self.monsters.get_mut(&minion_uid) {
+                if skill.summon_blast > 0 {
+                    unit.scripted_idle = true;
+                    unit.target = None;
+                } else if target_valid {
+                    engage(unit, target, now);
+                }
+            }
+            if skill.summon_blast > 0 {
+                self.cast_serial = self.cast_serial.saturating_add(1);
+                let row = data.row("SkillConfig", i64::from(skill.summon_blast));
+                let action_ms = row.map_or(0, |row| ro3_data::int(row, "_iActionTime")) as i32;
+                let high = row.is_some_and(|row| ro3_data::int(row, "_iSkillEffectLevel") > 0);
+                let info = UseInSkillInfo {
+                    src_id: minion_uid,
+                    skill_id: skill.summon_blast,
+                    target_pos: Some(Vec3 {
+                        x: minion.pos[0],
+                        y: minion.pos[1],
+                        z: minion.pos[2],
+                    }),
+                    face: minion.face,
+                    session_id: self.cast_serial,
+                    skill_ms: action_ms,
+                    start_time: now as i64,
+                    ..Default::default()
+                };
+                self.broadcast_monster(
+                    minion.scene,
+                    minion_uid,
+                    0,
+                    if high {
+                        msg_id::USE_IN_SKILL_HIGH
+                    } else {
+                        msg_id::USE_IN_SKILL
+                    },
+                    &info,
+                );
+            }
+            if let Some(unit) = self.monsters.get_mut(&uid) {
+                if let Some(rotation) = unit.boss_rotation.as_mut() {
+                    rotation.summons.push(boss_skills::BossSummon {
+                        uid: minion_uid,
+                        expires_ms: now.saturating_add(skill.summon_life_ms.max(1) as u64),
+                        blast: skill.summon_blast,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Removes every tracked summon immediately when its boss resets or leaves.
+    fn cleanup_boss_summons(&mut self, uid: i64) {
+        let summons = self
+            .monsters
+            .get_mut(&uid)
+            .and_then(|unit| unit.boss_rotation.as_mut())
+            .map(|rotation| std::mem::take(&mut rotation.summons))
+            .unwrap_or_default();
+        if summons.is_empty() {
+            return;
+        }
+        for summon in summons {
+            self.remove_boss_summon(summon.uid);
+        }
+        self.sync_all_aoi();
+    }
+
+    fn remove_boss_summon(&mut self, uid: i64) {
+        let Some(unit) = self.monsters.remove(&uid) else {
+            return;
+        };
+        if let Some(runtime) = self.whale_back.get_mut(&unit.instance_id) {
+            runtime.script_spawned.remove(&uid);
+        }
+        if unit.instance_id == 0 {
+            if let Some(set) = self.scene_monsters.get_mut(&unit.scene) {
+                set.remove(&uid);
+            }
+        } else if let Some(set) = self.instance_monsters.get_mut(&unit.instance_id) {
+            set.remove(&uid);
+        }
+    }
+
+    /// Places one boss-owned NPC type-4 ground object at the first hit's landing point.
+    fn place_boss_ground(
+        &mut self,
+        uid: i64,
+        skill: &ro3_data::boss_skills::BossSkill,
+        hit: &PendingBossHit,
+    ) {
+        if skill.ground_npc <= 0 || skill.ground_life_ms <= 0 {
+            return;
+        }
+        let Some(boss) = self
+            .monsters
+            .get(&uid)
+            .filter(|unit| unit.life == MonsterLife::Alive)
+            .cloned()
+        else {
+            return;
+        };
+        let on_target = matches!(
+            hit.area,
+            ro3_data::boss_skills::BossSkillArea::Target
+                | ro3_data::boss_skills::BossSkillArea::AroundTarget
+        ) && self.role_owner.get(&hit.target).is_some_and(|session_id| {
+            self.sessions.get(session_id).is_some_and(|session| {
+                session.role.as_ref().is_some_and(|role| {
+                    !role.dead
+                        && !role.scene_loading
+                        && role.scene == boss.scene
+                        && role.instance_id == boss.instance_id
+                })
+            })
+        });
+        let at = if on_target {
+            self.role_owner
+                .get(&hit.target)
+                .and_then(|session_id| self.sessions.get(session_id))
+                .and_then(|session| session.role.as_ref())
+                .map_or(hit.center, |role| role.pos)
+        } else {
+            hit.center
+        };
+        let now = now_ms();
+        self.boss_ground_serial = self.boss_ground_serial.saturating_add(1);
+        let ground_uid = ((1_u64 << 52) | (1_u64 << 47)).saturating_add(self.boss_ground_serial);
+        self.boss_grounds.insert(
+            ground_uid,
+            boss_skills::BossGround {
+                uid: ground_uid,
+                boss: uid,
+                scene: boss.scene,
+                instance_id: boss.instance_id,
+                npc: skill.ground_npc,
+                camp: boss.template.camp,
+                pos: at,
+                face: boss.face,
+                born_ms: now,
+                expires_ms: now.saturating_add(skill.ground_life_ms as u64),
+                blast: skill.ground_blast,
+            },
+        );
+        self.sync_all_aoi();
+    }
+
+    /// Removes every ground object immediately when its boss resets or leaves.
+    fn cleanup_boss_grounds(&mut self, uid: i64) {
+        let grounds = self
+            .boss_grounds
+            .iter()
+            .filter_map(|(ground_uid, ground)| (ground.boss == uid).then_some(*ground_uid))
+            .collect::<Vec<_>>();
+        if grounds.is_empty() {
+            return;
+        }
+        for ground_uid in grounds {
+            self.boss_grounds.remove(&ground_uid);
+        }
+        self.sync_all_aoi();
+    }
+
+    /// Ends one ground object's life, blasting around it first when authored.
+    fn expire_boss_ground(&mut self, ground: boss_skills::BossGround) {
+        let Some(ground) = self.boss_grounds.remove(&ground.uid) else {
+            return;
+        };
+        let boss_alive = self.monsters.get(&ground.boss).is_some_and(|unit| {
+            unit.life == MonsterLife::Alive
+                && unit.scene == ground.scene
+                && unit.instance_id == ground.instance_id
+        });
+        if ground.blast > 0 && boss_alive {
+            let Some(template) = self
+                .monsters
+                .get(&ground.boss)
+                .map(|unit| unit.template.clone())
+            else {
+                self.sync_all_aoi();
+                return;
+            };
+            let radius = self
+                .world_data
+                .data()
+                .row("SkillConfig", i64::from(ground.blast))
+                .map(|row| ro3_data::numbers(row, "_kRange"))
+                .and_then(|range| range.first().copied())
+                .filter(|radius| *radius >= 100.0)
+                .map_or(5.0, |radius| radius as f32 / 100.0);
+            let mut victims = self
+                .role_owner
+                .iter()
+                .filter_map(|(role_id, session_id)| {
+                    let role = self.sessions.get(session_id)?.role.as_ref()?;
+                    if role.dead
+                        || role.scene_loading
+                        || role.scene != ground.scene
+                        || role.instance_id != ground.instance_id
+                    {
+                        return None;
+                    }
+                    let distance = distance_xz(role.pos, ground.pos);
+                    (distance <= radius + 0.5).then_some((*role_id, distance))
+                })
+                .collect::<Vec<_>>();
+            victims.sort_by(|left, right| left.1.total_cmp(&right.1));
+            self.cast_serial = self.cast_serial.saturating_add(1);
+            let session_id = self.cast_serial;
+            for (role_id, _) in victims {
+                self.apply_monster_skill_hit_routed(
+                    ground.boss,
+                    &template,
+                    ground.blast,
+                    role_id,
+                    session_id,
+                    1000002,
+                    true,
+                    MonsterDebuffMode::Row,
+                    ground.uid as i64,
+                    true,
+                );
+            }
+        }
+        self.sync_all_aoi();
+    }
+
+    fn boss_ground_entity(&self, uid: i64, now: u64) -> Option<EntityBase> {
+        let ground = self.boss_grounds.get(&(uid as u64))?;
+        Some(EntityBase {
+            uuid: ground.uid,
+            entity_template_id: ground.npc as u64,
+            entity_type: 4,
+            entity_camp: i64::from(ground.camp),
+            state: EntityState::Alive as i32,
+            born_time_ms: ground.born_ms as i64,
+            face: ground.face,
+            owner: ground.boss,
+            ai_master_entity_id: ground.boss as u64,
+            notify_type: entity_base::NotifyType::All as i32,
+            movement_info: Some(MovementInfo {
+                pos: Some(Vec3 {
+                    x: ground.pos[0],
+                    y: ground.pos[1],
+                    z: ground.pos[2],
+                }),
+                face: ground.face,
+                server_time: now as i64,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
+    /// Ends one summon's life: its authored blast first, then the normal corpse path.
+    fn expire_boss_summon(&mut self, boss_uid: i64, summon: boss_skills::BossSummon, now: u64) {
+        if let Some(rotation) = self
+            .monsters
+            .get_mut(&boss_uid)
+            .and_then(|unit| unit.boss_rotation.as_mut())
+        {
+            rotation.summons.retain(|tracked| tracked.uid != summon.uid);
+        }
+        let Some(unit) = self.monsters.get(&summon.uid) else {
+            return;
+        };
+        if unit.life != MonsterLife::Alive {
+            return;
+        };
+        let template = unit.template.clone();
+        if summon.blast > 0 {
+            let data = self.world_data.data();
+            let radius = data
+                .row("SkillConfig", i64::from(summon.blast))
+                .map(|row| ro3_data::numbers(row, "_kRange"))
+                .and_then(|range| range.first().copied())
+                .filter(|radius| *radius >= 100.0)
+                .map_or(5.0, |radius| radius as f32 / 100.0);
+            let target_limit = data
+                .row("SkillConfig", i64::from(summon.blast))
+                .map(|row| ro3_data::int(row, "_iTargetMax").max(1) as usize)
+                .unwrap_or(1);
+            let mut victims = self
+                .role_owner
+                .iter()
+                .filter_map(|(role_id, session_id)| {
+                    let role = self.sessions.get(session_id)?.role.as_ref()?;
+                    if role.dead
+                        || role.scene_loading
+                        || role.scene != unit.scene
+                        || role.instance_id != unit.instance_id
+                    {
+                        return None;
+                    }
+                    let distance = distance_xz(role.pos, unit.pos);
+                    (distance <= radius + 0.5).then_some((*role_id, distance))
+                })
+                .collect::<Vec<_>>();
+            victims.sort_by(|left, right| left.1.total_cmp(&right.1));
+            victims.truncate(target_limit);
+            self.cast_serial = self.cast_serial.saturating_add(1);
+            let session_id = self.cast_serial;
+            for (role_id, _) in victims {
+                self.apply_monster_skill_hit_routed(
+                    summon.uid,
+                    &template,
+                    summon.blast,
+                    role_id,
+                    session_id,
+                    1000002,
+                    true,
+                    MonsterDebuffMode::Row,
+                    summon.uid,
+                    true,
+                );
+            }
+        }
+        self.kill_monster(summon.uid, now);
+    }
+
+    /// Applies a Boss row's self buffs once, on the first scheduled hit.
+    fn apply_boss_self_buffs(&mut self, uid: i64, skill: &ro3_data::boss_skills::BossSkill) {
+        if skill.self_buffs.is_empty() {
+            return;
+        }
+        let Some(unit) = self.monsters.get(&uid) else {
+            return;
+        };
+        let data = self.world_data.data();
+        let now = now_ms();
+        let periodic_source = Some(PeriodicSource {
+            uid,
+            atk: unit.combat.atk,
+            matk: unit.combat.matk,
+            level: unit.template.level,
+            element: unit.template.element,
+        });
+        let mut changes = Vec::new();
+        let mut rng = rand::thread_rng();
+        let Some(unit) = self.monsters.get_mut(&uid) else {
+            return;
+        };
+        for buff in &skill.self_buffs {
+            if buff.duration_ms <= 0
+                || !(0.0..=10_000.0).contains(&buff.chance)
+                || !rng.gen_bool(buff.chance / 10_000.0)
+            {
+                continue;
+            }
+            changes.push(add_buff(
+                &mut unit.buffs,
+                data,
+                BuffPlacement {
+                    config_id: buff.id,
+                    duration_ms: buff.duration_ms,
+                    source_id: uid,
+                    shield_per_pile: 0,
+                    periodic_source,
+                },
+                &mut self.buff_serial,
+                now,
+            ));
+        }
+        let removed = changes
+            .iter()
+            .flat_map(|change| change.removed.iter().copied())
+            .collect::<Vec<_>>();
+        self.publish_monster_buff_removed(uid, &removed);
+        for change in &changes {
+            if let Some(buff) = &change.added {
+                self.publish_monster_buff_added(uid, buff);
+            }
+        }
+        if !changes.is_empty() {
+            self.refresh_monster_buffs(uid);
+        }
+    }
+
+    /// Queues the server-started warnings for one Boss cast at their show offsets.
+    #[allow(clippy::too_many_arguments)]
+    fn queue_boss_ground_warnings(
+        unit: &mut MonsterUnit,
+        skill: &ro3_data::boss_skills::BossSkill,
+        cast_serial: i64,
+        target_id: i64,
+        target_pos: [f32; 3],
+        face: f32,
+        now: u64,
+        effective_chant_ms: i64,
+    ) {
+        if skill.ground_warnings.is_empty() {
+            return;
+        }
+        let chant_shift = effective_chant_ms - skill.chant_ms.max(0);
+        let at = if matches!(
+            skill.area,
+            ro3_data::boss_skills::BossSkillArea::Target
+                | ro3_data::boss_skills::BossSkillArea::AroundTarget
+        ) {
+            target_pos
+        } else {
+            unit.pos
+        };
+        unit.pending_boss_warnings
+            .extend(
+                skill
+                    .ground_warnings
+                    .iter()
+                    .map(|warning| PendingBossWarning {
+                        skill: skill.id as i32,
+                        cast_serial,
+                        at_ms: now.saturating_add(
+                            warning.start_ms.saturating_add(chant_shift).max(0) as u64,
+                        ),
+                        effect: warning.effect,
+                        target: target_id,
+                        pos: at,
+                        angle: (face + warning.yaw_deg).rem_euclid(360.0),
+                    }),
+            );
+    }
+
+    /// Sends one due server-started ground warning if its cast is still current.
+    fn send_boss_ground_warning(&mut self, uid: i64, warning: PendingBossWarning) {
+        let removed = self.monsters.get_mut(&uid).is_some_and(|unit| {
+            unit.pending_boss_warnings
+                .iter()
+                .position(|pending| {
+                    pending.skill == warning.skill
+                        && pending.cast_serial == warning.cast_serial
+                        && pending.at_ms == warning.at_ms
+                        && pending.effect == warning.effect
+                })
+                .is_some_and(|index| {
+                    unit.pending_boss_warnings.remove(index);
+                    true
+                })
+        });
+        if !removed || !self.boss_cast_current(uid, warning.cast_serial) {
+            return;
+        }
+        let Some(unit) = self.monsters.get(&uid) else {
+            return;
+        };
+        let info = SkillEffectDisplayNotify {
+            source_id: uid,
+            master_id: uid,
+            target_id: warning.target,
+            effect_id: warning.effect,
+            target_pos: Some(Vec3 {
+                x: warning.pos[0],
+                y: warning.pos[1],
+                z: warning.pos[2],
+            }),
+            effect_type: 6,
+            angle: warning.angle,
+            skill_id: i64::from(warning.skill),
+            ..Default::default()
+        };
+        self.broadcast_entity_at_instance(
+            unit.scene,
+            unit.instance_id,
+            aoi::Entity::Monster(uid),
+            unit.pos,
+            0,
+            msg_id::SKILL_EFFECT_DISPLAY_NOTIFY,
+            &info,
+        );
+    }
+
+    /// A pending Boss hit still belongs to the live, unsilenced rotation.
+    fn boss_cast_current(&self, uid: i64, cast_serial: i64) -> bool {
+        self.monsters.get(&uid).is_some_and(|unit| {
+            unit.life == MonsterLife::Alive
+                && unit.hp > 0
+                && unit.control.forbidden & forbidden_mask(4) == 0
+                && unit
+                    .boss_rotation
+                    .as_ref()
+                    .is_some_and(|rotation| rotation.runtime.cast_serial == cast_serial)
+        })
+    }
+
+    /// Knock back or pull one player struck by a Boss skill, publishing the same
+    /// 31112/MoveType 2 and authoritative stop used by upstream `KnockPlayerAsync`.
+    fn push_boss_player(
+        &mut self,
+        boss_uid: i64,
+        skill: &ro3_data::boss_skills::BossSkill,
+        role_id: i64,
+        now: u64,
+    ) {
+        if skill.push_effect == 0 {
+            return;
+        }
+        let Some(boss) = self.monsters.get(&boss_uid) else {
+            return;
+        };
+        let boss_pos = boss.pos;
+        let scene = boss.scene;
+        let instance_id = boss.instance_id;
+        let Some(session_id) = self.role_owner.get(&role_id).copied() else {
+            return;
+        };
+        let Some(role) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+        else {
+            return;
+        };
+        if role.dead
+            || role.scene_loading
+            || role.scene != scene
+            || role.instance_id != instance_id
+            || resists_displacement(self.world_data.data(), &role.buffs, now)
+        {
+            return;
+        }
+        let start = role.pos;
+        let face = role.face;
+        let dx = start[0] - boss_pos[0];
+        let dz = start[2] - boss_pos[2];
+        let length = (dx * dx + dz * dz).sqrt();
+        let distance = skill.push_distance;
+        if length < 0.001 || distance < 0.0 && length <= -distance {
+            return;
+        }
+        let go = if distance >= 0.0 {
+            distance
+        } else {
+            -(length + distance)
+        };
+        let nav = self.world_data.map(scene).nav.clone();
+        let end =
+            boss_skills::walkable_end(nav.as_deref(), start, dx / length * go, dz / length * go);
+        {
+            let role = self
+                .sessions
+                .get_mut(&session_id)
+                .and_then(|session| session.role.as_mut())
+                .unwrap();
+            role.pos = end;
+            role.allowance.carry = Some(walk::SkillCarry::new(start, end, now, skill.push_ms));
+            mark_checkpoint_dirty(role);
+        }
+        self.gathering_player_moved(session_id);
+        let skill_move = SkillStartMoveNotify {
+            entity_id: role_id as u64,
+            start_pos: Some(Vec3 {
+                x: start[0],
+                y: start[1],
+                z: start[2],
+            }),
+            end_pos: Some(Vec3 {
+                x: end[0],
+                y: end[1],
+                z: end[2],
+            }),
+            effect_id: skill.push_effect,
+            skill_config_id: skill.id as i32,
+            start_timestamp_ms: now as i64,
+            move_type: 2,
+            face,
+            move_time_ms: skill.push_ms.max(1),
+        };
+        self.send_game(session_id, msg_id::SKILL_START_MOVE, &skill_move);
+        self.broadcast_entity_at_instance(
+            scene,
+            instance_id,
+            aoi::Entity::Role(role_id),
+            end,
+            session_id,
+            msg_id::SKILL_START_MOVE,
+            &skill_move,
+        );
+        let transition = if crate::distance_xz(start, end) > 10.0 {
+            MovementTransitionType::MoveTransForceTeleport
+        } else {
+            MovementTransitionType::MoveTransNormal
+        };
+        self.broadcast_entity_at_instance(
+            scene,
+            instance_id,
+            aoi::Entity::Role(role_id),
+            end,
+            session_id,
+            msg_id::MOVEMENT_CHANGE,
+            &movement_at(role_id, end, face, transition),
+        );
+    }
+
+    /// Lands a normal Boss single-target or area skill at its show's attack point.
+    fn resolve_boss_area_hit(&mut self, uid: i64, template: &MonsterTemplate, hit: PendingBossHit) {
+        if !self.boss_cast_current(uid, hit.cast_serial) {
+            return;
+        }
+        let Some(unit) = self
+            .monsters
+            .get(&uid)
+            .filter(|unit| unit.life == MonsterLife::Alive)
+        else {
+            return;
+        };
+        let Some(boss_skill) = unit
+            .boss_rotation
+            .as_ref()
+            .and_then(|rotation| {
+                rotation
+                    .runtime
+                    .book
+                    .skills
+                    .iter()
+                    .find(|skill| skill.id == i64::from(hit.skill))
+            })
+            .cloned()
+            .or_else(|| {
+                ro3_data::boss_skills::BossSkillSets::new(
+                    self.world_data.data(),
+                    Default::default(),
+                )
+                .script_skill(i64::from(hit.skill))
+            })
+        else {
+            return;
+        };
+        let scene = unit.scene;
+        let instance_id = unit.instance_id;
+        let boss_pos = unit.pos;
+        if hit.first_hit {
+            self.apply_boss_self_buffs(uid, &boss_skill);
+        }
+        if boss_skill.summon_npc > 0 {
+            if hit.first_hit {
+                self.summon_boss_minions(uid, &boss_skill, hit.target);
+            }
+            return;
+        }
+        if boss_skill.ground_npc > 0 && hit.first_hit {
+            self.place_boss_ground(uid, &boss_skill, &hit);
+        }
+        if !boss_skill.hits_players {
+            return;
+        }
+        if hit.area == ro3_data::boss_skills::BossSkillArea::Target {
+            let present = self.role_owner.get(&hit.target).is_some_and(|session_id| {
+                self.sessions.get(session_id).is_some_and(|session| {
+                    session.role.as_ref().is_some_and(|role| {
+                        !role.dead
+                            && !role.scene_loading
+                            && role.scene == scene
+                            && role.instance_id == instance_id
+                            && crate::distance_xz(role.pos, boss_pos) <= hit.reach + 2.0
+                    })
+                })
+            });
+            if present {
+                self.apply_monster_skill_hit(
+                    uid,
+                    template,
+                    hit.skill,
+                    hit.target,
+                    hit.session_id,
+                    1000002,
+                    boss_skill.damages,
+                    MonsterDebuffMode::Boss,
+                );
+                if self.boss_cast_current(uid, hit.cast_serial) {
+                    self.push_boss_player(uid, &boss_skill, hit.target, crate::now_ms());
+                }
+            }
+            return;
+        }
+        if !hit.radius.is_finite() || hit.radius <= 0.0 {
+            return;
+        }
+        let target_limit = self
+            .world_data
+            .data()
+            .row("SkillConfig", i64::from(hit.skill))
+            .map(|row| ro3_data::int(row, "_iTargetMax").max(1) as usize)
+            .unwrap_or(1);
+        let mut victims = self
+            .role_owner
+            .iter()
+            .filter_map(|(role_id, session_id)| {
+                let role = self.sessions.get(session_id)?.role.as_ref()?;
+                let present = !role.dead
+                    && !role.scene_loading
+                    && role.scene == scene
+                    && role.instance_id == instance_id;
+                let distance = crate::distance_xz(role.pos, hit.center);
+                let (forward, side) = facing_offset(
+                    role.pos[0] - hit.center[0],
+                    role.pos[2] - hit.center[2],
+                    hit.face,
+                );
+                let inside = match hit.area {
+                    ro3_data::boss_skills::BossSkillArea::AroundSelf
+                    | ro3_data::boss_skills::BossSkillArea::AroundTarget => {
+                        if let Some(ring) = hit.ring {
+                            distance >= ring.inner - 0.1 && distance <= ring.outer + 0.1
+                        } else {
+                            distance <= hit.radius + 0.1
+                        }
+                    }
+                    ro3_data::boss_skills::BossSkillArea::Fan => {
+                        distance <= hit.radius + 0.1
+                            && (distance < 0.5
+                                || (f64::from(side.abs())).atan2(f64::from(forward))
+                                    <= hit.angle.to_radians() / 2.0)
+                    }
+                    ro3_data::boss_skills::BossSkillArea::Rect => {
+                        forward >= -0.5
+                            && forward <= hit.radius + 0.1
+                            && side.abs() <= hit.width / 2.0 + 0.1
+                    }
+                    ro3_data::boss_skills::BossSkillArea::Target => false,
+                };
+                (present && inside).then_some((*role_id, distance))
+            })
+            .collect::<Vec<_>>();
+        victims.sort_by(|left, right| left.1.total_cmp(&right.1));
+        victims.truncate(target_limit);
+        for (role_id, _) in victims {
+            self.apply_monster_skill_hit(
+                uid,
+                template,
+                hit.skill,
+                role_id,
+                hit.session_id,
+                1000002,
+                boss_skill.damages,
+                MonsterDebuffMode::Boss,
+            );
+            if !self.boss_cast_current(uid, hit.cast_serial) {
+                break;
+            }
+            self.push_boss_player(uid, &boss_skill, role_id, crate::now_ms());
+        }
     }
 
     /// Commits one monster-skill hit without the normal attack's range check.
     /// Scripted multi-target mechanics call this once per exposed player, matching
     /// upstream `MonsterSkillHitAsync`'s per-target 31101/HP/death publication.
+    #[allow(clippy::too_many_arguments)]
     fn apply_monster_skill_hit(
         &mut self,
         uid: i64,
@@ -7635,12 +9162,44 @@ impl LoopState {
         target_role_id: i64,
         session_id: i64,
         show_point: i32,
+        damages: bool,
+        debuffs: MonsterDebuffMode,
     ) {
-        let Some(unit) = self
-            .monsters
-            .get(&uid)
-            .filter(|unit| unit.life == MonsterLife::Alive)
-        else {
+        self.apply_monster_skill_hit_routed(
+            uid,
+            template,
+            skill_id,
+            target_role_id,
+            session_id,
+            show_point,
+            damages,
+            debuffs,
+            uid,
+            false,
+        );
+    }
+
+    /// Same hit with an explicit packet source and victim-viewer routing for ground
+    /// objects, whose `31101` source is the object rather than the damaging boss.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_monster_skill_hit_routed(
+        &mut self,
+        uid: i64,
+        template: &MonsterTemplate,
+        skill_id: i32,
+        target_role_id: i64,
+        session_id: i64,
+        show_point: i32,
+        damages: bool,
+        debuffs: MonsterDebuffMode,
+        source_id: i64,
+        target_viewers: bool,
+    ) {
+        let Some(unit) = self.monsters.get(&uid).filter(|unit| {
+            unit.life == MonsterLife::Alive
+                && unit.hp > 0
+                && unit.control.forbidden & forbidden_mask(4) == 0
+        }) else {
             return;
         };
         let scene = unit.scene;
@@ -7659,6 +9218,9 @@ impl LoopState {
         {
             return;
         }
+        if self.guild_challenge_melody_evades(uid, target_session, skill_id, crate::now_ms()) {
+            return;
+        }
         let data = self.world_data.data();
         let (combat, template) = match self.monsters.get(&uid) {
             Some(unit) => (unit.combat, unit.template.clone()),
@@ -7669,14 +9231,18 @@ impl LoopState {
             .map(|row| HitSkill::from_row(row, template.element, 0, &HashMap::new()));
         let defender = defender_stats(&role.properties);
         let correction = skill.map_or(0.0, |skill| element_factor(data, skill.element, 1));
-        let (damage, result) = monster_combat_hit_damage(
-            &combat,
-            &template,
-            skill,
-            &defender,
-            HitRolls::roll(),
-            correction,
-        );
+        let (damage, result) = if damages {
+            monster_combat_hit_damage(
+                &combat,
+                &template,
+                skill,
+                &defender,
+                HitRolls::roll(),
+                correction,
+            )
+        } else {
+            (0, DamageHitResult::Normal)
+        };
         let magic = skill.is_some_and(|skill| skill.magic);
         let hp_before = role.hp;
         let was_dead = role.dead;
@@ -7703,7 +9269,9 @@ impl LoopState {
             }
             set_property(&mut role.properties, attr::HP, hp);
         }
+        self.last_combat_ms.insert(target_role_id, now_ms());
         if dead {
+            self.cancel_gathering(target_session, true);
             if let Some(state) = self.wild_afk.get_mut(&target_role_id) {
                 state.suspend_at_transition(now_ms());
             }
@@ -7715,7 +9283,7 @@ impl LoopState {
             self.refresh_player_control(target_session);
         }
         let hit_info = SkillHitInfo {
-            src_id: uid,
+            src_id: source_id,
             skill_id,
             show_point,
             session_id,
@@ -7731,12 +9299,179 @@ impl LoopState {
             }],
             ..Default::default()
         };
-        self.broadcast_monster(scene, uid, 0, msg_id::SKILL_HIT, &hit_info);
+        if target_viewers {
+            self.broadcast_role(scene, target_role_id, 0, msg_id::SKILL_HIT, &hit_info);
+        } else {
+            self.broadcast_monster(scene, uid, 0, msg_id::SKILL_HIT, &hit_info);
+        }
         self.publish_hp_sp(target_session);
         if dead {
             self.publish_life_state(target_session, true);
             self.send_revive_info(target_session, true);
             info!(role = target_role_id, "player died");
+        } else {
+            match debuffs {
+                MonsterDebuffMode::None => {}
+                MonsterDebuffMode::Boss => {
+                    self.apply_boss_hostile_buffs(target_session, uid, skill_id)
+                }
+                MonsterDebuffMode::Row => {
+                    self.apply_monster_row_hostile_buffs(target_session, uid, skill_id)
+                }
+            }
+        }
+    }
+
+    /// Applies a Boss row's positive-duration, non-beneficial `_kBuff2` tuples to
+    /// one surviving player, including resistance and incoming control decay.
+    fn apply_boss_hostile_buffs(&mut self, target_session: u64, uid: i64, skill_id: i32) {
+        let Some(buffs) = self
+            .monsters
+            .get(&uid)
+            .and_then(|unit| unit.boss_rotation.as_ref())
+            .and_then(|rotation| {
+                rotation
+                    .runtime
+                    .book
+                    .skills
+                    .iter()
+                    .find(|skill| skill.id == i64::from(skill_id))
+            })
+            .map(|skill| skill.hostile_buffs.clone())
+        else {
+            return;
+        };
+        self.apply_monster_hostile_buffs(target_session, uid, &buffs);
+    }
+
+    fn apply_monster_row_hostile_buffs(&mut self, target_session: u64, uid: i64, skill_id: i32) {
+        let Some(row) = self
+            .world_data
+            .data()
+            .row("SkillConfig", i64::from(skill_id))
+        else {
+            return;
+        };
+        let buffs = hostile_tuples(row)
+            .into_iter()
+            .filter(|(id, _, duration)| {
+                *duration > 0
+                    && self
+                        .world_data
+                        .data()
+                        .row("BuffConfig", i64::from(*id))
+                        .is_some_and(|buff| ro3_data::int(buff, "_iType") != 1)
+            })
+            .map(
+                |(id, chance, duration_ms)| ro3_data::boss_skills::BossSkillBuff {
+                    id,
+                    chance,
+                    duration_ms,
+                },
+            )
+            .collect::<Vec<_>>();
+        self.apply_monster_hostile_buffs(target_session, uid, &buffs);
+    }
+
+    fn apply_monster_hostile_buffs(
+        &mut self,
+        target_session: u64,
+        uid: i64,
+        buffs: &[ro3_data::boss_skills::BossSkillBuff],
+    ) {
+        let Some(unit) = self.monsters.get(&uid) else {
+            return;
+        };
+        let Some(role) = self
+            .sessions
+            .get(&target_session)
+            .and_then(|session| session.role.as_ref())
+        else {
+            return;
+        };
+        if role.dead || role.scene_loading {
+            return;
+        }
+        let data = self.world_data.data();
+        let now = now_ms();
+        let caster_sheet = monster_stat_sheet(data, unit, now);
+        let target_sheet = self.role_sheet(target_session);
+        let Some(target_sheet) = target_sheet else {
+            return;
+        };
+        let target_id = role.row.id;
+        let scene = role.scene;
+        let mut changes = Vec::new();
+        for buff in buffs {
+            if buff.duration_ms <= 0 {
+                continue;
+            }
+            let Some(buff_row) = data.row("BuffConfig", i64::from(buff.id)) else {
+                continue;
+            };
+            let Some((id, mut duration)) = hostile_buff_roll(
+                data,
+                buff.id,
+                buff.chance,
+                buff.duration_ms,
+                &caster_sheet,
+                &target_sheet,
+            ) else {
+                continue;
+            };
+            let Some(role) = self
+                .sessions
+                .get(&target_session)
+                .and_then(|session| session.role.as_ref())
+            else {
+                break;
+            };
+            let Some(decayed) = incoming_player_buff_duration(
+                data,
+                (target_id, uid, scene),
+                buff_row,
+                duration,
+                now,
+                &role.buffs,
+                &mut self.control_decay,
+            ) else {
+                continue;
+            };
+            duration = decayed;
+            let Some(role) = self
+                .sessions
+                .get_mut(&target_session)
+                .and_then(|session| session.role.as_mut())
+            else {
+                break;
+            };
+            changes.push(add_buff(
+                &mut role.buffs,
+                data,
+                BuffPlacement {
+                    config_id: id,
+                    duration_ms: duration,
+                    source_id: uid,
+                    shield_per_pile: 0,
+                    periodic_source: None,
+                },
+                &mut self.buff_serial,
+                now,
+            ));
+        }
+        let removed = changes
+            .iter()
+            .flat_map(|change| change.removed.iter().copied())
+            .collect::<Vec<_>>();
+        self.publish_buff_removed(target_session, &removed);
+        for change in &changes {
+            if let Some(buff) = &change.added {
+                self.publish_buff_added(target_session, buff);
+            }
+        }
+        if !changes.is_empty() {
+            self.rebuild_player_properties(target_session);
+            self.publish_player_stats(target_session, false);
         }
     }
 
@@ -7953,9 +9688,15 @@ impl LoopState {
     /// chants, per-group cooldowns, lineup and auto-attack share the combat path; learned
     /// active skills are admitted through the persisted five-plan skill book.
     fn cast_skill(&mut self, session_id: u64, body: &[u8]) {
-        let Ok(req) = CastSkillReq::decode(body) else {
+        let Ok(mut req) = CastSkillReq::decode(body) else {
             return;
         };
+        if let Some(skill) = self.guild_challenge_cast_skill(session_id, req.skill_id) {
+            req.skill_id = skill;
+        }
+        if self.guild_challenge_cannon_fire(session_id, req.skill_id, req.target_id) {
+            return;
+        }
         let Some(role) = self
             .sessions
             .get(&session_id)
@@ -7991,7 +9732,11 @@ impl LoopState {
             return refuse(self, 3032);
         }
         let normal = ro3_data::int(row, "_iIsNormalAtk") == 1;
-        if !normal && data.has_table("SkillTreeConfig") && !self.skill_index.is_empty() {
+        if !normal
+            && !self.guild_challenge_lope_damage(session_id, req.skill_id)
+            && data.has_table("SkillTreeConfig")
+            && !self.skill_index.is_empty()
+        {
             let granted = cards::skill_grants(data, role.row.career, &role.items);
             if skills::learned_row_level(
                 &self.skill_index,
@@ -8227,6 +9972,7 @@ impl LoopState {
         }
         let mut extras = equipment_and_card_attributes(data, role.row.career, &role.items);
         extras.extend(role.talent_attributes.iter().copied());
+        extras.extend(self.life_food_attributes(role.row.id));
         extras.extend(buff_attributes(data, &role.buffs));
         if let Some(attrs) = self.guild_tech_role_attrs.get(&role.row.id) {
             extras.extend(attrs.iter().copied());
@@ -8653,7 +10399,8 @@ impl LoopState {
         let properties = role.properties.clone();
         let level = role.row.level;
         let scene_entry = role.row.scene_entry;
-        let data = self.world_data.data();
+        let data = self.world_data.data().clone();
+        let data = data.as_ref();
         let holy_cross_weapon = role.items.iter().any(|item| {
             matches!(item.grid, 1 | 2)
                 && data
@@ -8675,6 +10422,13 @@ impl LoopState {
             && role.control.forbidden & forbidden_mask(5) != 0
         {
             return;
+        }
+        if guild_challenge_whale::is_lope_skill(swing.skill) {
+            self.melody_lope_air
+                .insert(session_id, now.saturating_add(900));
+            if swing.skill == guild_challenge_whale::LOPE_JUMP {
+                self.grant_whale_double_jump(session_id);
+            }
         }
         // The cast's own area (`_kRange` circle or fan), or the single monster it locked.
         let range = (ro3_data::int(&row, "_iDistanceMax") as f32 / 100.0).max(0.0);
@@ -8727,7 +10481,9 @@ impl LoopState {
                     && unit.instance_id == instance_id
             }) {
                 let template = unit.template.clone();
-                if !data.skill_relation_for_race(&row, false, false, template.race) {
+                if !self.guild_challenge_rapid_fire_damage(session_id, swing.skill)
+                    && !data.skill_relation_for_race(&row, false, false, template.race)
+                {
                     continue;
                 }
                 let branch = if swing.heal {
@@ -8754,6 +10510,11 @@ impl LoopState {
                 let correction = element_factor(data, skill.element, template.element);
                 let (damage, result) =
                     strike_damage(&attacker, skill, &defender, HitRolls::roll(), correction);
+                let damage = if guild_challenge_whale::is_lope_skill(swing.skill) {
+                    0
+                } else {
+                    self.guild_challenge_damage(instance_id, uid, damage)
+                };
                 let hp = (unit.hp - damage).max(0);
                 hits.push((uid, damage, result, hp, template));
                 continue;
@@ -8880,16 +10641,18 @@ impl LoopState {
                 self.record_territory_stat(instance_id, swing.role, 0, damage);
             }
             if hp == 0 {
-                // The reward's roll and durable commit run after this tick, once the death
-                // packets are out (`RewardService.PrepareKilledAsync`).
-                self.pending_kill_rewards.push(PendingKill {
-                    role: swing.role,
-                    monster_uid: uid,
-                    npc_id: template.npc_id,
-                    monster_level: template.level,
-                    scene_entry,
-                    mvp: self.monsters.get(&uid).and_then(|unit| unit.mvp),
-                });
+                // Reward settlement runs after the death packets are out. Script-spawned
+                // Whaleback units are mechanics, not stage kills or reward obligations.
+                if !self.guild_challenge_whale_back_script_spawned(instance_id, uid) {
+                    self.pending_kill_rewards.push(PendingKill {
+                        role: swing.role,
+                        monster_uid: uid,
+                        npc_id: template.npc_id,
+                        monster_level: template.level,
+                        scene_entry,
+                        mvp: self.monsters.get(&uid).and_then(|unit| unit.mvp),
+                    });
+                }
                 self.kill_monster(uid, now);
                 continue;
             }
@@ -8912,6 +10675,7 @@ impl LoopState {
             // A hostile row's `_kBuff2` lands only on a monster that survived the hit.
             self.apply_hostile_buffs(session_id, uid, &row);
         }
+        self.guild_challenge_damage_committed(instance_id);
         if !committed_cart_hits.is_empty() {
             for hit in &committed_cart_hits {
                 if hit.tier_changed {
@@ -9163,16 +10927,38 @@ impl LoopState {
     /// viewer, the corpse gone after `_iBodyRemainTime`, a group replacement after its
     /// respawn time. Reward settlement (exp, drops) is not ported yet.
     fn kill_monster(&mut self, uid: i64, now: u64) {
+        if self
+            .monsters
+            .get(&uid)
+            .and_then(|unit| unit.boss_rotation.as_ref())
+            .is_some_and(|rotation| !rotation.summons.is_empty())
+        {
+            self.cleanup_boss_summons(uid);
+        }
         let Some(unit) = self.monsters.get(&uid) else {
             return;
         };
         if unit.life != MonsterLife::Alive {
             return;
         }
+        let unit_instance_id = unit.instance_id;
+        let unit_scene = unit.scene;
+        if self.guild_challenge_blocks_death(unit_instance_id, uid) {
+            let protected_hp =
+                unit.hp - self.guild_challenge_damage(unit_instance_id, uid, i64::MAX);
+            if protected_hp > 0 {
+                let change = monster_hp_change(uid, protected_hp);
+                self.monsters.get_mut(&uid).unwrap().hp = protected_hp;
+                self.broadcast_monster(unit_scene, uid, 0, msg_id::AOI_ATTR_CHANGE, &change);
+                self.guild_challenge_damage_committed(unit_instance_id);
+                return;
+            }
+        }
         let scene = unit.scene;
         let unit_instance_id = unit.instance_id;
         let template = unit.template.clone();
         let removed: Vec<i64> = unit.buffs.iter().map(|buff| buff.guid).collect();
+        self.cleanup_boss_grounds(uid);
         let stop = {
             let Some(unit) = self.monsters.get_mut(&uid) else {
                 return;
@@ -9185,6 +10971,7 @@ impl LoopState {
             } else {
                 None
             };
+            unit.pending_boss_warnings.clear();
             unit.hp = 0;
             unit.life = MonsterLife::Dead {
                 remove_at_ms: now + u64::from(template.body_remain_ms) + 200,
@@ -9192,6 +10979,7 @@ impl LoopState {
             unit.target = None;
             unit.returning = false;
             unit.pending_hits.clear();
+            unit.pending_boss_hits.clear();
             unit.buffs.clear();
             unit.combat = MonsterCombat::from_template(&unit.template);
             unit.control = UnitControl::default();
@@ -9217,6 +11005,8 @@ impl LoopState {
             &monster_state_change(uid, &template, true),
         );
         info!(monster = uid, npc = template.npc_id, "monster killed");
+        self.queue_rift_kill(unit_instance_id, uid, now);
+        self.queue_guild_challenge_kill(unit_instance_id);
         self.advance_instance_wave(unit_instance_id);
         self.advance_script_instance(unit_instance_id);
     }
@@ -9287,6 +11077,7 @@ impl LoopState {
             return Ok(());
         };
         let data = self.world_data.data().clone();
+        let role_id = role.row.id;
         let now = now_ms();
         let now_secs_value = now_secs() as i64;
         let mut reply = ItemUseResp {
@@ -9305,6 +11096,10 @@ impl LoopState {
         let mut box_progress = None;
         let mut box_base_exp = 0;
         let mut box_levelled = false;
+        let mut life_state = None;
+        let mut next_job = None;
+        let mut used_life_item = false;
+        let mut used_life_food = false;
         let mut cooldowns: (i64, i64) = (0, 0);
         if result == 0 {
             let item = role
@@ -9326,7 +11121,58 @@ impl LoopState {
                 self.config.utc_offset_seconds,
             );
             let count = i64::from(req.item_count);
-            if result == 0 && awards::is_award_box(&data, row) {
+            let life_effect = life_forge::life_item_effect(row);
+            if result == 0 && life_effect.is_some() {
+                used_life_item = true;
+                let prepared = self
+                    .life_forge
+                    .get(&role.row.id)
+                    .zip(self.life_jobs.get(&role.row.id))
+                    .ok_or(ERROR_FEATURE_UNAVAILABLE)
+                    .and_then(|(job, life)| match life_effect.expect("checked above") {
+                        life_forge::LifeItemEffect::Vigor(base) => {
+                            life_forge::prepare_vigor_potion(
+                                &data,
+                                role,
+                                &job.job,
+                                &life.state,
+                                row,
+                                base,
+                                count,
+                                now_secs_value,
+                                self.config.utc_offset_seconds,
+                                self.config.server_open_time_secs,
+                            )
+                            .map(|next| (next, None))
+                        }
+                        life_forge::LifeItemEffect::Food(effect_entry) => {
+                            life_forge::prepare_life_food(
+                                &data,
+                                role,
+                                &job.job,
+                                &life.state,
+                                row,
+                                i64::from(item.entry),
+                                effect_entry,
+                                count,
+                                now_secs_value,
+                                self.config.utc_offset_seconds,
+                                self.config.server_open_time_secs,
+                            )
+                            .map(|(job, life)| (life, Some(job)))
+                        }
+                    });
+                match prepared {
+                    Ok((next_life, next_food_job)) => {
+                        life_state = Some(next_life);
+                        if let Some(job) = next_food_job {
+                            next_job = Some(job);
+                            used_life_food = true;
+                        }
+                    }
+                    Err(code) => result = code,
+                }
+            } else if result == 0 && awards::is_award_box(&data, row) {
                 match item_box_grants(
                     &data,
                     row,
@@ -9338,7 +11184,7 @@ impl LoopState {
                     Ok(grants) => box_grants = Some(grants),
                     Err(code) => result = code,
                 }
-            } else {
+            } else if result == 0 {
                 match item_effects(&data, row, count, max_hp, max_sp, role.hp, role.sp) {
                     Ok(effects) => {
                         recovery = (effects.hp, effects.sp);
@@ -9495,17 +11341,56 @@ impl LoopState {
                             progress.job_exp,
                         )
                     });
-                    let saved = self
-                        .roles
-                        .save_item_use(
-                            role.row.id,
-                            items.clone(),
-                            currency.clone(),
-                            next_use_times.encode_to_vec(),
-                            progress,
-                            task_update,
-                        )
-                        .await;
+                    let life_bytes = life_state.as_ref().map(life_forge::next_life_bytes);
+                    let job_bytes = next_job.as_ref().map(|job| job.encode_to_vec());
+                    let saved = if let (Some(bytes), Some(job_bytes)) = (&life_bytes, &job_bytes) {
+                        self.roles
+                            .save_item_use_with_life_job(
+                                role.row.id,
+                                items.clone(),
+                                currency.clone(),
+                                next_use_times.encode_to_vec(),
+                                progress,
+                                task_update,
+                                ro3_db::LifeStateUpdate {
+                                    expected: self.life_jobs[&role.row.id].persisted.clone(),
+                                    restrict: bytes.0.clone(),
+                                    runtime: bytes.1.clone(),
+                                },
+                                ro3_db::LifeJobUpdate {
+                                    expected: self.life_forge[&role.row.id].persisted.clone(),
+                                    next: job_bytes.clone(),
+                                },
+                            )
+                            .await
+                    } else if let Some(bytes) = &life_bytes {
+                        self.roles
+                            .save_item_use_with_life(
+                                role.row.id,
+                                items.clone(),
+                                currency.clone(),
+                                next_use_times.encode_to_vec(),
+                                progress,
+                                task_update,
+                                ro3_db::LifeStateUpdate {
+                                    expected: self.life_jobs[&role.row.id].persisted.clone(),
+                                    restrict: bytes.0.clone(),
+                                    runtime: bytes.1.clone(),
+                                },
+                            )
+                            .await
+                    } else {
+                        self.roles
+                            .save_item_use(
+                                role.row.id,
+                                items.clone(),
+                                currency.clone(),
+                                next_use_times.encode_to_vec(),
+                                progress,
+                                task_update,
+                            )
+                            .await
+                    };
                     if let Err(error) = saved {
                         warn!(role = role.row.id, %error, "item use save failed");
                         result = ERROR_PARAMETER;
@@ -9542,6 +11427,18 @@ impl LoopState {
                                 role.item_group_cds.insert(group, share_end as u64);
                             }
                         }
+                        if let (Some(next), Some(bytes)) = (life_state, life_bytes) {
+                            if let Some(runtime) = self.life_jobs.get_mut(&role_id) {
+                                runtime.state = next;
+                                runtime.persisted = Some(bytes);
+                            }
+                        }
+                        if let (Some(job), Some(bytes)) = (next_job, job_bytes) {
+                            if let Some(runtime) = self.life_forge.get_mut(&role_id) {
+                                runtime.job = job;
+                                runtime.persisted = Some(bytes);
+                            }
+                        }
                         if !task_infos.is_empty() {
                             self.send_task_increment(session_id, task_infos, Vec::new());
                         }
@@ -9560,6 +11457,13 @@ impl LoopState {
             return Ok(());
         }
         self.send_items_sync(session_id).await;
+        if used_life_item {
+            self.send_life_sync(session_id);
+        }
+        if used_life_food {
+            self.send_life_job_sync(session_id);
+            self.refresh_life_food_stats(session_id).await;
+        }
         if let Some(notice) = box_notice {
             self.send_game(session_id, msg_id::GET_REWARD, &notice);
         }
@@ -9607,6 +11511,10 @@ impl LoopState {
             return;
         };
         if role.instance_id != 0 {
+            if let Some(response) = self.guild_challenge_actor_interaction(session_id, &req) {
+                self.send_game(session_id, msg_id::NPC_INTERACTION, &response);
+                return;
+            }
             let interaction = self
                 .instance_scripts
                 .get(&role.instance_id)
@@ -9792,9 +11700,11 @@ impl LoopState {
             };
             role.pos = pos;
             role.face = point.face;
+            role.allowance.carry = None;
             mark_checkpoint_dirty(role);
             (role.row.id, role.scene)
         };
+        self.gathering_player_moved(session_id);
         self.send_game(
             session_id,
             msg_id::MOVEMENT_CHANGE,
@@ -9853,7 +11763,21 @@ impl LoopState {
             state.suspend_at_transition(now_ms());
         }
         self.cancel_role_hymns(role_id);
-        self.leave_scene(session_id, old_scene, old_generation, old_instance_id);
+        let preserve_guild_challenge = instance_id != 0
+            && old_instance_id == instance_id
+            && self.guild_challenge.runs_by_session.get(&session_id) == Some(&instance_id)
+            && self
+                .guild_challenge
+                .runs
+                .get(&instance_id)
+                .is_some_and(|run| run.whale.is_some_and(|whale| whale.moving));
+        self.leave_scene_inner(
+            session_id,
+            old_scene,
+            old_generation,
+            old_instance_id,
+            preserve_guild_challenge,
+        );
         let scene_generation = if instance_id == 0 {
             self.scene_generation(scene)
         } else {
@@ -12820,6 +14744,22 @@ impl LoopState {
         if EntityReliveReq::decode(body).is_err() {
             return;
         }
+        if self.in_rift_fight(session_id) || self.in_guild_challenge_fight(session_id) {
+            self.send_game(
+                session_id,
+                msg_id::REVIVE,
+                &EntityReliveAck {
+                    result: 566,
+                    entity_id: self
+                        .sessions
+                        .get(&session_id)
+                        .and_then(|session| session.role.as_ref())
+                        .map_or(0, |role| role.row.id as u64),
+                    ..Default::default()
+                },
+            );
+            return;
+        }
         let Some(role) = self
             .sessions
             .get(&session_id)
@@ -12921,12 +14861,22 @@ impl LoopState {
         self.tasks_login_sync(session_id).await;
         Box::pin(self.refresh_progression_activity(session_id)).await;
         self.send_life_job_sync(session_id);
+        self.send_timed_battle_sync(session_id, true);
+        self.send_casual_profile_sync(session_id);
         self.send_life_health(session_id, None, 0);
         self.recover_dungeon_settlements(session_id).await;
         self.recover_territory_rewards(session_id).await;
         self.guild_caravan_login_pending(session_id).await;
         self.send_dungeon_sync(session_id).await;
         self.send_guild_sync(session_id).await;
+        if let Err(error) = self.guild_challenge_login(session_id).await {
+            warn!(session_id, %error, "guild challenge login sync failed");
+            self.send_game(
+                session_id,
+                guild_challenge::SYNC,
+                &guild_challenge::empty_sync(),
+            );
+        }
         if let Err(error) = self
             .guild_campfire_restore_session_buffs_at(session_id, crate::now_secs() as i64)
             .await
@@ -13548,6 +15498,9 @@ impl LoopState {
 
     async fn cancel_dungeon_match(&mut self, session_id: u64, body: &[u8]) -> Result<(), String> {
         let req = CancelMatchReq::decode(body).map_err(|_| "bad CancelMatchReq")?;
+        if req.match_entry_id == casual_battle::ACTIVITY_ID {
+            return self.cancel_casual_signup(session_id, &req).await;
+        }
         let valid = req.operate_id == 0
             && (self
                 .dungeon_match_by_session
@@ -13582,7 +15535,7 @@ impl LoopState {
     }
 
     async fn enter_dungeon(&mut self, session_id: u64, body: &[u8]) -> Result<(), String> {
-        self.enter_dungeon_inner(session_id, body, None).await
+        Box::pin(self.enter_dungeon_inner(session_id, body, None)).await
     }
 
     /// `DungeonCatalog.Resolve`: ordinary kind 1/2 accepts mode 6/24, plus reconstructed
@@ -13695,6 +15648,12 @@ impl LoopState {
         forced_members: Option<Vec<(u64, i64)>>,
     ) -> Result<(), String> {
         let req = EnterDungeonReq::decode(body).map_err(|_| "bad EnterDungeonReq")?;
+        if Box::pin(self.try_enter_guild_challenge(session_id, &req)).await? {
+            return Ok(());
+        }
+        if forced_members.is_none() && Box::pin(self.try_enter_onepiece(session_id, &req)).await? {
+            return Ok(());
+        }
         let Some(snapshot) = self.dungeon_role_snapshot(session_id) else {
             return Ok(());
         };
@@ -15286,6 +17245,14 @@ impl LoopState {
                 self.send_life_job_sync(session_id);
                 true
             }
+            5038 => {
+                self.send_timed_battle_sync(session_id, false);
+                true
+            }
+            casual_battle::PROFILE_SYNC => {
+                self.send_casual_profile_sync(session_id);
+                true
+            }
             _ => false,
         }
     }
@@ -15381,6 +17348,12 @@ impl LoopState {
     /// change, clamping current HP/SP to the new maxima and refreshing the walk speed.
     fn rebuild_player_properties(&mut self, session_id: u64) {
         let data = self.world_data.data();
+        let food_attributes = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+            .map(|role| self.life_food_attributes(role.row.id))
+            .unwrap_or_default();
         let Some(role) = self
             .sessions
             .get_mut(&session_id)
@@ -15395,6 +17368,7 @@ impl LoopState {
             &role.buffs,
             &role.equip_levels,
             &role.talent_attributes,
+            &food_attributes,
             self.guild_tech_role_attrs
                 .get(&role.row.id)
                 .map_or(&[][..], Vec::as_slice),
@@ -15417,6 +17391,13 @@ impl LoopState {
         }
         role.speed_cm = speed_cm;
         role.properties = properties;
+    }
+
+    /// Life magic food changes permanent attributes rather than timed buffs.
+    async fn refresh_life_food_stats(&mut self, session_id: u64) {
+        self.rebuild_player_properties(session_id);
+        self.publish_player_stats(session_id, true);
+        self.publish_power(session_id, false).await;
     }
 
     /// Ends any Lock-skill walk hold owned by this session and republishes the Walk bit.
@@ -15684,6 +17665,7 @@ impl LoopState {
         let role = self.sessions.get(&session_id)?.role.as_ref()?;
         let mut extras = equipment_and_card_attributes(data, role.row.career, &role.items);
         extras.extend(role.talent_attributes.iter().copied());
+        extras.extend(self.life_food_attributes(role.row.id));
         extras.extend(buff_attributes(data, &role.buffs));
         if let Some(attrs) = self.guild_tech_role_attrs.get(&role.row.id) {
             extras.extend(attrs.iter().copied());
@@ -16513,6 +18495,11 @@ impl LoopState {
     /// (`BuffService.ClearOnSceneAsync`). Other buffs keep their remaining lifetime.
     fn clear_player_scene_buffs(&mut self, session_id: u64) {
         self.end_cast_walk_hold(session_id);
+        // Scene departure clears the Lope button row. The director reconciles
+        // dispels/expiry on its next tick; departure also drops the cached form
+        // and airtime immediately so a later scene load can publish them afresh.
+        self.melody_lope_form.remove(&session_id);
+        self.melody_lope_air.remove(&session_id);
         if let Some((role_id, scene)) = self
             .sessions
             .get(&session_id)
@@ -17297,6 +19284,9 @@ impl LoopState {
         if dead && !was_dead {
             self.record_territory_stat(instance_id, role_id, 4, 1);
         }
+        if !heal {
+            self.last_combat_ms.insert(role_id, now_ms());
+        }
         let hit = SkillHitInfo {
             src_id: source_id,
             skill_id: 0,
@@ -17371,6 +19361,7 @@ impl LoopState {
             .map_or(0, |role| role.instance_id);
         let template = unit.template.clone();
         let now = now_ms();
+        let amount = self.guild_challenge_damage(instance_id, uid, amount);
         let hp = unit.hp.saturating_sub(amount);
         if amount > 0 {
             self.record_territory_stat(instance_id, source.uid, 0, amount);
@@ -17393,14 +19384,16 @@ impl LoopState {
         };
         self.broadcast_monster(scene, source.uid, 0, msg_id::SKILL_HIT, &hit);
         if hp == 0 {
-            self.pending_kill_rewards.push(PendingKill {
-                role: source.uid,
-                monster_uid: uid,
-                npc_id: template.npc_id,
-                monster_level: template.level,
-                scene_entry,
-                mvp: self.monsters.get(&uid).and_then(|unit| unit.mvp),
-            });
+            if !self.guild_challenge_whale_back_script_spawned(instance_id, uid) {
+                self.pending_kill_rewards.push(PendingKill {
+                    role: source.uid,
+                    monster_uid: uid,
+                    npc_id: template.npc_id,
+                    monster_level: template.level,
+                    scene_entry,
+                    mvp: self.monsters.get(&uid).and_then(|unit| unit.mvp),
+                });
+            }
             self.kill_monster(uid, now);
             return;
         }
@@ -17415,6 +19408,7 @@ impl LoopState {
             &monster_hp_change(uid, hp),
         );
         self.add_hatred(uid, source.uid, amount, now);
+        self.guild_challenge_damage_committed(instance_id);
         if amount > 0 {
             self.break_monster_hit_controls(uid);
         }
@@ -18074,7 +20068,7 @@ impl LoopState {
     }
 
     fn send_progression_activity_sync(&mut self, session_id: u64) {
-        let Some((daily, stage, growth)) = self
+        let Some((mut daily, stage, growth)) = self
             .sessions
             .get(&session_id)
             .and_then(|session| session.role.as_ref())
@@ -18089,6 +20083,25 @@ impl LoopState {
             return;
         };
         if self.world_data.data().has_table("DailyActivityConfig") {
+            let now = now_secs() as i64;
+            let windows = casual_battle::segments(
+                self.world_data.data().as_ref(),
+                now,
+                self.config.utc_offset_seconds,
+                self.config.server_open_time_secs as i64,
+            );
+            casual_battle::project_daily(&mut daily, &windows, now);
+            guild_challenge::project_daily(
+                &mut daily,
+                guild_campfire::current_or_next_window_within(
+                    self.world_data.data().as_ref(),
+                    guild_challenge::ACTIVITY_ID,
+                    self.config.utc_offset_seconds,
+                    self.config.server_open_time_secs as i64,
+                    now,
+                    14,
+                ),
+            );
             let version = self.next_sync_version(session_id, msg_id::DAILY_ACTIVITY_SYNC);
             self.send_game(
                 session_id,
@@ -19567,6 +21580,7 @@ impl LoopState {
             return;
         };
         let eligible = self.eligible_for_grace(session_id);
+        self.cancel_gathering(session_id, false);
         if !eligible {
             let checkpoint = self
                 .sessions
@@ -19597,13 +21611,14 @@ impl LoopState {
             session.channel.close();
         }
         if eligible {
-            let (scene, role_id) = self
+            let (scene, role_id, instance_id) = self
                 .sessions
                 .get(&session_id)
                 .and_then(|session| session.role.as_ref())
-                .map(|role| (role.scene, role.row.id))
+                .map(|role| (role.scene, role.row.id, role.instance_id))
                 .expect("eligible role");
             self.cancel_role_casts(session_id, role_id, scene);
+            self.guild_challenge_disconnect(session_id, instance_id);
             if let Some(ticket) = self.reconnect.by_session_mut(session_id) {
                 ticket.resync = None;
                 let until =
@@ -19648,6 +21663,7 @@ impl LoopState {
         session_id: u64,
         retire_reason: Option<i32>,
     ) -> Result<(), String> {
+        self.cancel_gathering(session_id, false);
         let Some(session) = self.sessions.get(&session_id) else {
             self.pending_session_cleanups.remove(&session_id);
             self.pending_role_cleanups.remove(&session_id);
@@ -19740,6 +21756,7 @@ impl LoopState {
             );
             self.chat.unbind_role(role.row.id, session_id);
             self.role_owner.remove(&role.row.id);
+            self.last_combat_ms.remove(&role.row.id);
             if let Some(role_id) = active_role {
                 let social =
                     ro3_micro::social::shared_state(self.roles.db().clone(), self.roles.clone());
@@ -20443,7 +22460,9 @@ async fn run_loop(
                             let _ = reply.send(Ok(()));
                             continue;
                         };
-                        let result = state.handle(session_id, msg_id, body).await;
+                        // `handle` owns a large debug future; keep it off the
+                        // game-loop thread's bounded stack in every profile.
+                        let result = Box::pin(state.handle(session_id, msg_id, body)).await;
                         if result.is_ok() {
                             if let Some(measurement) = measurement.as_ref() {
                                 measurement.complete();
@@ -21800,6 +23819,7 @@ fn monster_entity(unit: &MonsterUnit, now: u64) -> EntityBase {
             stagger_mask: unit.control.stagger,
         });
     }
+    entity.custom_datas = unit.custom_data.clone();
     entity
 }
 
@@ -22367,6 +24387,26 @@ fn forbidden_mask(ordinal: i64) -> u64 {
         27 => 67_108_864,
         _ => 0,
     }
+}
+
+/// `BuffService.HoldsDisplacementImmunity`: Endure (19), control immunity
+/// (20), all-negative immunity (22), Eddga's card group and King's Grace shares.
+fn resists_displacement(data: &ro3_data::GameData, buffs: &[ActiveBuff], now: u64) -> bool {
+    buffs
+        .iter()
+        .filter(|buff| buff.expire_ms > now)
+        .any(|buff| {
+            matches!(
+                buff.config_id / 100,
+                20_523 | 11_614 | 111_614 | 11_615 | 111_615
+            ) || data
+                .row("BuffConfig", i64::from(buff.config_id))
+                .is_some_and(|row| {
+                    ro3_data::numbers(row, "_kBuffCategory")
+                        .iter()
+                        .any(|category| matches!(*category, 19.0 | 20.0 | 22.0))
+                })
+        })
 }
 
 /// The status, forbidden-action and stagger masks of live unit buffs, plus the AI flags.
@@ -23974,7 +26014,8 @@ fn item_use_check(
     let Some(row) = data.row("ItemConfig", i64::from(item.entry)) else {
         return ERROR_ITEM_NO_CONFIG;
     };
-    if req.item_count > 1 && ro3_data::int(row, "_iGroupUse") == 0 {
+    if req.item_count > 1 && ro3_data::int(row, "_iGroupUse") == 0 && !life_forge::is_life_item(row)
+    {
         return ERROR_PARAMETER;
     }
     if role.dead {
@@ -24755,7 +26796,7 @@ fn combine_exchange(
 }
 
 /// Pays bag/currency costs on copies, leaving the live state untouched on any shortage.
-fn pay_exchange_costs(
+pub(crate) fn pay_exchange_costs(
     data: &ro3_data::GameData,
     items: &[ItemRow],
     currency: &[(i32, i64)],
@@ -25598,6 +27639,7 @@ fn self_entity(
 /// self ids plus every member attribute the sheet carries, with HP/SP at their current
 /// (full) values and the base level. Without an `AttributeConfig` export the fallback list
 /// of `RoleSessionService.SelfEntity` keeps the client's HP/SP bars usable.
+#[allow(clippy::too_many_arguments)]
 fn player_properties(
     data: &ro3_data::GameData,
     role: &RoleRow,
@@ -25605,6 +27647,7 @@ fn player_properties(
     buffs: &[ActiveBuff],
     levels: &ro3_db::EquipLevels,
     talent_attributes: &[(i64, f64)],
+    life_food_attributes: &[(i64, f64)],
     guild_tech_attributes: &[(i64, f64)],
 ) -> Vec<AoIProperty> {
     if !data.has_table("AttributeConfig") {
@@ -25632,6 +27675,7 @@ fn player_properties(
     }
     let mut extras = equipment_and_card_attributes(data, role.career, items);
     extras.extend(talent_attributes.iter().copied());
+    extras.extend(life_food_attributes.iter().copied());
     extras.extend(guild_tech_attributes.iter().copied());
     extras.extend(buff_attributes(data, buffs));
     let progression = equipment_progression_attributes(data, items, levels);
@@ -35896,6 +37940,7 @@ mod tests {
             &ro3_db::EquipLevels::default(),
             &[],
             &[],
+            &[],
         );
         let value = |idx: i32| {
             properties
@@ -35995,6 +38040,9 @@ mod tests {
             next_path_ms: 0,
             detour: Detour::default(),
             pending_hits: Vec::new(),
+            pending_boss_hits: Vec::new(),
+            pending_boss_warnings: Vec::new(),
+            scripted_idle: false,
             group_id: 9,
             home_point_id: 1,
             respawn_seconds: 7,
@@ -36003,6 +38051,8 @@ mod tests {
             born_time_ms: 1234,
             buffs: Vec::new(),
             boss_skills: None,
+            boss_rotation: None,
+            custom_data: Vec::new(),
             mvp: None,
             combat: MonsterCombat::from_template(&template),
             control: UnitControl::default(),

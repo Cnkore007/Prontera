@@ -14,6 +14,8 @@ pub const RESTRICT_SYNC: u32 = 5018;
 pub const VIGOR_ID: i32 = 1004;
 pub const VIGOR_USES_ID: i32 = 1005;
 pub const VIGOR_CURRENCY_ID: i32 = 407;
+/// The exported client season currently served by Prontera's life-content filter.
+pub const LIFE_PLAY_BOOK: i64 = 101;
 pub const ERROR_LIFE_CONFIG: i32 = 6606;
 pub const ERROR_LIFE_VIGOR: i32 = 6611;
 pub const ERROR_LIFE_REQUIREMENTS: i32 = 6618;
@@ -25,6 +27,9 @@ pub struct LifeRuntime {
     pub energy_day: i64,
     pub energy_spent: i64,
     pub potion_day: i64,
+    /// Last reconciled life-content playbook; zero means never reconciled.
+    #[serde(default)]
+    pub food_book: i64,
     /// Preserve fields written by other life-job services or newer servers.
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -116,6 +121,7 @@ impl LifeState {
             runtime: LifeRuntime {
                 energy_day: day,
                 potion_day: day,
+                food_book: LIFE_PLAY_BOOK,
                 ..Default::default()
             },
         }
@@ -283,6 +289,7 @@ impl crate::LoopState {
         if changed {
             self.persist_life_state(role_id, Some(bytes)).await?;
         }
+        self.reconcile_life_vigor_limit(role_id).await?;
         Ok(())
     }
 

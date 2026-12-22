@@ -1,0 +1,62 @@
+# 项目进度核对
+
+更新时间：2026-12-22。核对对象为 `fix/ro3emu-parity` 当前工作区，HEAD 为 `54e3820`。
+
+本文件是当前进度快照；各切片的实现细节和审计历史保留在 `PARITY_UPDATE_*.md`、`CONTENT_GAP.md` 与 `SCRIPTED_GAPS.md` 中。
+
+## 结论
+
+- 工作区包含大量尚未提交的 parity 功能改动。本轮只做整理、清理和验证，没有提交、重置或覆盖这些改动。
+- 当前数据库 Schema 为 **v58**，工作区包含 12 个 crate，输出 `prontera-server` 与 `prontera-bot`。
+- 基础服务端链路、生活职业、Rift 权威运行时、Mock Battle 可用性壳、Guild Challenge/Whale/Melody 子集和 Boss 轮转均有自动化测试覆盖。
+- “已实现”仅表示当前服务端与加密协议路径形成闭环，不等于完整上游 parity 或真实客户端显示兼容。
+
+## 系统进度
+
+| 系统 | 当前状态 | 主要边界 |
+| --- | --- | --- |
+| 账号、场景、导航、战斗、经济、社交、公会、领土 | 已实现当前支持子集 | 完整任务、攻城、阵营与复杂运营内容仍未完成 |
+| 生活职业、锻造、采集、称号、活力药剂、魔法食物 | 已实现 | Type 35 因缺少 recipe 20054 保持排除，与上游一致 |
+| OnePiece / Rift | 权威公共地图与私有房间已实现 | 三客户端加密 Boss/奖励 E2E 仍待补 |
+| Mock Battle / Leisure Forty | 非可玩可用性壳 | 战场生成、PvP/PvE 计分、虚拟队伍、Madogear 与奖励未实现 |
+| Ilmata / Guild Challenge | 管理、单场景战斗、Whale 迁移与 Melody 90% Harp 已实现 | Melody 15% 末段、Shadow/Almagia、Water Wall/Vortex/Movement、ChaosCourt、剧情/大厅与拍卖分红未完成 |
+| Boss 技能 | 普通轮转、show 时间轴、增益、召唤、地面物、预警、环带与位移子集已实现 | 仍使用 `HitEffect` 回退，完整 EffectData 表现未移植 |
+| 脚本化副本 | 12 个重建场景中 9 个进入目录 | 1022001 在 companion 准入阶段关闭；guides、cannon、companions、ride/drive 与续关仍待补 |
+| 本地化与客户端数据 | 脚手架、校验和只读审计已完成 | 仓库不包含官方素材、导出数据、密钥或运行数据库 |
+
+更细的待办见 [CONTENT_GAP.md](CONTENT_GAP.md) 与 [SCRIPTED_GAPS.md](SCRIPTED_GAPS.md)。
+
+## 本轮验证
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test --workspace` | 1085 passed，0 failed |
+| `cargo test --workspace --release` | 1085 passed，0 failed |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过，零警告 |
+| `cargo fmt --all -- --check` | 通过 |
+| `bash -n scripts/*.sh` | 通过 |
+| Markdown 本地链接与 `git diff --check` | 通过 |
+| `bash scripts/e2e.sh` | 通过，25 条 kill receipts |
+
+测试主要使用合成配置与加密协议机器人；真实客户端的完整显示和玩法兼容性仍需单独验证。
+
+## 本轮清理
+
+- 删除未使用的 IPv6 占位函数、市场/护送/战争机器旧适配器及无用常量。
+- 将仅供测试使用的 caravan、war machine 和 campfire protobuf 辅助函数标记为 `#[cfg(test)]`，不再进入生产编译。
+- 移除模块级和函数级失效的 `dead_code` 抑制；清理后严格 Clippy 保持零警告。
+- 修正 README、路线图和 parity 文档中的 Schema 版本、失效链接、过期任务描述与断裂项目符号。
+
+本轮没有修改数据库 Schema、协议字段或玩法规则。
+
+## 后续优先
+
+1. 补 Rift 三客户端加密 Boss/奖励 E2E，验证多人 readiness、私有房间、结算与重启补发。
+2. 完成 Mock Battle 战场生成与计分，或继续明确维持非可玩壳。
+3. 按 `SCRIPTED_GAPS.md` 的 guides → cannon → companions → ride/drive 顺序推进脚本副本。
+4. 继续 Guild Challenge 的 Melody 15% 末段与 ChaosCourt，再补剧情/大厅和拍卖分红。
+
+## 结构债
+
+- `crates/ro3-world/src/lib.rs` 仍约 4.4 万行，`crates/ro3-bot/src/main.rs` 约 1.1 万行，后续可按世界状态、协议路由和测试夹具逐步拆分。
+- 本轮为避免大规模行为回归，没有进行跨模块重构；当前清理仅删除确认无调用项的代码和测试专用生产编译代码。

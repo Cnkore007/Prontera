@@ -38,8 +38,8 @@ pub use economy::{
     append_economy_receipt, append_economy_receipt_in, EconomyAppend, EconomyCommit, EconomyReceipt,
 };
 pub use guild::{
-    ExpiredFounding, GuildApplicationRow, GuildBuildingRow, GuildFoundingRow, GuildLogParam,
-    GuildLogRow, GuildMemberRow, GuildRow, GuildStore, HelperDecision,
+    ExpiredFounding, GuildApplicationRow, GuildBuildingRow, GuildChallengeUpdate, GuildFoundingRow,
+    GuildLogParam, GuildLogRow, GuildMemberRow, GuildRow, GuildStore, HelperDecision,
 };
 pub use guild_campfire::GuildCampfireStore;
 pub use guild_caravan::{GuildCaravanMemberRow, GuildCaravanStore, GuildCaravanVersionRow};
@@ -52,8 +52,10 @@ pub use league::{
 pub use party::{PartyMember, PartyRow, PartyStore, PARTY_CAPACITY};
 pub use roles::{
     DungeonJournalRow, DungeonSettlementPayload, EquipCraftInfo, EquipLevels, EquipPlan,
-    ItemEnchantment, ItemRow, LifeJobUpdate, LifeStateUpdate, MvpInfo, MvpInfoUpdate, NewRole,
-    RoleRow, RoleStore, Spawn, WildAfkUpdate,
+    GuildChallengeAttemptRecord, GuildChallengeGood, GuildChallengeRoleReward,
+    GuildChallengeRoleUpdate, GuildChallengeSettlement, ItemEnchantment, ItemRow, LifeJobUpdate,
+    LifeStateUpdate, MvpInfo, MvpInfoUpdate, NewRole, OnePieceSettlement, RoleRow, RoleStore,
+    Spawn, TimedBattleAward, TimedBattleObligationRow, TimedBattleUpdate, WildAfkUpdate,
 };
 pub use social::{FriendStore, MailboxStore, PrivateChatStore, PRIVATE_CHAT_RETENTION_SECONDS};
 pub use territory::{
@@ -68,7 +70,7 @@ pub use territory_season::{
 pub use war_machines::WarMachineStore;
 
 /// Schema version written to `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i32 = 55;
+pub const SCHEMA_VERSION: i32 = 58;
 
 /// Minimum auto-assigned player role ID.
 ///
@@ -305,10 +307,140 @@ fn restrict_db_files(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn validate_guild_challenge_schema(tx: &Transaction<'_>) -> Result<(), DbError> {
+    let columns: Vec<(String, String, i32)> = tx
+        .prepare("SELECT name, type, pk FROM pragma_table_info('guild_challenge') ORDER BY cid")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if columns
+        .iter()
+        .map(|(name, kind, pk)| (name.as_str(), kind.to_ascii_uppercase(), *pk))
+        .collect::<Vec<_>>()
+        != vec![
+            ("guild_id", "INTEGER".to_owned(), 1),
+            ("payload", "BLOB".to_owned(), 0),
+        ]
+    {
+        return Err(DbError::SchemaMigration(
+            "guild_challenge has an unexpected schema".into(),
+        ));
+    }
+    let foreign_keys: Vec<(String, String, String, String)> = tx
+        .prepare(
+            "SELECT \"table\", \"from\", \"to\", on_delete FROM pragma_foreign_key_list('guild_challenge')",
+        )?
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let expected = vec![(
+        "guild".to_owned(),
+        "guild_id".to_owned(),
+        "id".to_owned(),
+        "CASCADE".to_owned(),
+    )];
+    if foreign_keys != expected {
+        return Err(DbError::SchemaMigration(
+            "guild_challenge must have only guild(guild_id) -> guild(id) ON DELETE CASCADE".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_guild_challenge_reward_schema(tx: &Transaction<'_>) -> Result<(), DbError> {
+    let expected = [
+        (
+            "role_guild_challenge",
+            vec![("role_id", "INTEGER", 1), ("payload", "BLOB", 0)],
+        ),
+        (
+            "guild_challenge_attempt",
+            vec![
+                ("attempt_id", "TEXT", 1),
+                ("guild_id", "INTEGER", 0),
+                ("season", "INTEGER", 0),
+                ("cycle", "INTEGER", 0),
+                ("difficulty", "INTEGER", 0),
+                ("stage", "INTEGER", 0),
+                ("won", "INTEGER", 0),
+                ("payload", "BLOB", 0),
+            ],
+        ),
+    ];
+    for (table, expected) in expected {
+        let mut statement =
+            tx.prepare("SELECT name, type, pk FROM pragma_table_info(?1) ORDER BY cid")?;
+        let columns = statement
+            .query_map([table], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i32>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let actual = columns
+            .iter()
+            .map(|(name, kind, pk)| (name.as_str(), kind.to_ascii_uppercase(), *pk))
+            .collect::<Vec<_>>();
+        let expected = expected
+            .into_iter()
+            .map(|(name, kind, pk)| (name, kind.to_string(), pk))
+            .collect::<Vec<_>>();
+        if actual != expected {
+            return Err(DbError::SchemaMigration(format!(
+                "{table} has an unexpected schema"
+            )));
+        }
+    }
+    let attempt_foreign_keys: i32 = tx.query_row(
+        "SELECT COUNT(*) FROM pragma_foreign_key_list('guild_challenge_attempt')",
+        [],
+        |row| row.get(0),
+    )?;
+    if attempt_foreign_keys != 0 {
+        return Err(DbError::SchemaMigration(
+            "guild_challenge_attempt must not cascade with guild or role deletion".into(),
+        ));
+    }
+    let foreign_keys: i32 = tx.query_row(
+        "SELECT COUNT(*) FROM pragma_foreign_key_list('role_guild_challenge')",
+        [],
+        |row| row.get(0),
+    )?;
+    let foreign_key: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT \"table\", \"from\", \"to\" FROM pragma_foreign_key_list('role_guild_challenge')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if foreign_keys != 1
+        || foreign_key
+            .as_ref()
+            .map(|(table, from, to)| (table.as_str(), from.as_str(), to.as_str()))
+            != Some(("role", "role_id", "id"))
+    {
+        return Err(DbError::SchemaMigration(
+            "role_guild_challenge must reference role(role_id) -> role(id)".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_content_state_schema(
     tx: &Transaction<'_>,
     include_life_job: bool,
+    include_timed_battle: bool,
+    include_guild_challenge: bool,
+    include_guild_challenge_rewards: bool,
 ) -> Result<(), DbError> {
+    if include_guild_challenge_rewards {
+        validate_guild_challenge_reward_schema(tx)?;
+    }
+    if include_guild_challenge {
+        validate_guild_challenge_schema(tx)?;
+    }
     let mut tables = vec![
         (
             "role_wild_afk",
@@ -327,6 +459,26 @@ fn validate_content_state_schema(
         tables.push((
             "role_life_job",
             vec![("role_id", "INTEGER", 1), ("payload", "BLOB", 0)],
+        ));
+    }
+    if include_timed_battle {
+        tables.push((
+            "role_timed_battle",
+            vec![("role_id", "INTEGER", 1), ("payload", "BLOB", 0)],
+        ));
+        tables.push((
+            "timed_battle_obligation",
+            vec![
+                ("source_key", "TEXT", 1),
+                ("match_id", "INTEGER", 0),
+                ("entry", "INTEGER", 0),
+                ("role_id", "INTEGER", 0),
+                ("grants", "BLOB", 0),
+                ("costs", "BLOB", 0),
+                ("next_state", "BLOB", 0),
+                ("result", "BLOB", 0),
+                ("delivered", "INTEGER", 0),
+            ],
         ));
     }
     for (table, expected) in tables {
@@ -361,7 +513,7 @@ fn validate_content_state_schema(
             .collect::<Vec<_>>();
         if actual != expected {
             return Err(DbError::SchemaMigration(format!(
-                "{table} has an unexpected v55 schema"
+                "{table} has an unexpected content-state schema"
             )));
         }
         let foreign_key_count: i32 = tx.query_row(
@@ -407,7 +559,13 @@ fn migrate(conn: &mut Connection) -> Result<(), DbError> {
     }
     if version >= 54 {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        validate_content_state_schema(&tx, version >= 55)?;
+        validate_content_state_schema(
+            &tx,
+            version >= 55,
+            version >= 56,
+            version >= 57,
+            version >= 58,
+        )?;
         if version == SCHEMA_VERSION {
             return Ok(());
         }
@@ -1456,7 +1614,56 @@ fn migrate(conn: &mut Connection) -> Result<(), DbError> {
             );",
         )?;
     }
-    validate_content_state_schema(&tx, true)?;
+    if version < 56 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS role_timed_battle(
+                role_id INTEGER PRIMARY KEY REFERENCES role(id) ON DELETE CASCADE,
+                payload BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS timed_battle_obligation (
+                source_key TEXT PRIMARY KEY,
+                match_id INTEGER NOT NULL,
+                entry INTEGER NOT NULL,
+                role_id INTEGER NOT NULL REFERENCES role(id) ON DELETE CASCADE,
+                grants BLOB NOT NULL,
+                costs BLOB NOT NULL,
+                next_state BLOB NOT NULL,
+                result BLOB NOT NULL,
+                delivered INTEGER NOT NULL DEFAULT 0 CHECK(delivered IN (0,1))
+            );
+            CREATE INDEX IF NOT EXISTS timed_battle_pending_role
+                ON timed_battle_obligation(role_id, delivered);",
+        )?;
+    }
+    if version < 57 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS guild_challenge(
+                guild_id INTEGER PRIMARY KEY REFERENCES guild(id) ON DELETE CASCADE,
+                payload BLOB NOT NULL
+            );",
+        )?;
+    }
+    if version < 58 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS role_guild_challenge(
+                role_id INTEGER PRIMARY KEY REFERENCES role(id) ON DELETE CASCADE,
+                payload BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS guild_challenge_attempt(
+                attempt_id TEXT PRIMARY KEY,
+                guild_id INTEGER NOT NULL,
+                season INTEGER NOT NULL,
+                cycle INTEGER NOT NULL,
+                difficulty INTEGER NOT NULL,
+                stage INTEGER NOT NULL,
+                won INTEGER NOT NULL CHECK(won IN (0,1)),
+                payload BLOB NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS guild_challenge_attempt_guild
+                ON guild_challenge_attempt(guild_id, season, cycle, difficulty, stage);",
+        )?;
+    }
+    validate_content_state_schema(&tx, true, true, true, true)?;
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     tx.commit()?;
     Ok(())

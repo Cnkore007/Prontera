@@ -72,6 +72,7 @@ async fn fixture() -> Fixture {
         &Default::default(),
         &[],
         &[],
+        &[],
     );
     let hp = property_value(&properties, attr::HP).max(1);
     let sp = property_value(&properties, attr::SP).max(0);

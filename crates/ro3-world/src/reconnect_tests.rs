@@ -4157,6 +4157,8 @@ async fn reconnect_baseline_resets_stale_entities_and_always_syncs_empty_buffs()
         },
         returning: false,
         boss_skills: None,
+        boss_rotation: None,
+        custom_data: Vec::new(),
         mvp: None,
         next_swing_ms: 0,
         busy_until_ms: 0,
@@ -4164,6 +4166,9 @@ async fn reconnect_baseline_resets_stale_entities_and_always_syncs_empty_buffs()
         next_path_ms: 0,
         detour: Detour::default(),
         pending_hits: Vec::new(),
+        pending_boss_hits: Vec::new(),
+        pending_boss_warnings: Vec::new(),
+        scripted_idle: false,
         group_id: 9,
         home_point_id: 1,
         respawn_seconds: 7,
@@ -4916,15 +4921,12 @@ async fn role_detach_and_reselection_do_not_replay_stale_interrupted_cast() {
         .unwrap()
         .unwrap();
     assert!(fixture.state.sessions[&7].self_pending);
-    fixture
-        .state
-        .handle(7, msg_id::LOGOUT, Bytes::new())
+    Box::pin(fixture.state.handle(7, msg_id::LOGOUT, Bytes::new()))
         .await
         .unwrap();
     assert!(fixture.state.sessions[&7].interrupted_casts.is_empty());
-    fixture
-        .state
-        .handle(
+    Box::pin(
+        fixture.state.handle(
             7,
             msg_id::LOGIN_ROLE_SELECT,
             AccountLoginSelectRoleReq {
@@ -4935,12 +4937,12 @@ async fn role_detach_and_reselection_do_not_replay_stale_interrupted_cast() {
             }
             .encode_to_vec()
             .into(),
-        )
-        .await
-        .unwrap();
-    fixture
-        .state
-        .handle(
+        ),
+    )
+    .await
+    .unwrap();
+    Box::pin(
+        fixture.state.handle(
             7,
             msg_id::SCENE_LOADED,
             SceneLoadedReq {
@@ -4954,9 +4956,10 @@ async fn role_detach_and_reselection_do_not_replay_stale_interrupted_cast() {
             }
             .encode_to_vec()
             .into(),
-        )
-        .await
-        .unwrap();
+        ),
+    )
+    .await
+    .unwrap();
     let context = fixture.state.connections[&99].context;
     fixture
         .state

@@ -461,6 +461,7 @@ impl CaravanMemberState {
     }
 
     /// Upstream `PublishAsync`: the guild red dot means every slot is loaded and unclaimed.
+    #[cfg(test)]
     pub(crate) fn all_submitted(&self) -> bool {
         !self.is_award_got
             && !self.skus.is_empty()
@@ -634,6 +635,7 @@ impl CaravanRuntime {
         &self.rollover_awards
     }
 
+    #[cfg(test)]
     pub(crate) fn drain_rollover_awards(&mut self) -> Vec<RolloverAward> {
         std::mem::take(&mut self.rollover_awards)
     }
@@ -2654,6 +2656,7 @@ impl LoopState {
     }
 
     /// Drains recorded 05:00 rollover mail obligations that could not be delivered.
+    #[cfg(test)]
     pub(crate) fn drain_guild_caravan_rollover_awards(&mut self) -> Vec<RolloverAward> {
         self.guild_caravan.drain_rollover_awards()
     }

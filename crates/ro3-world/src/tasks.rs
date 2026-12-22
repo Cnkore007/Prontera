@@ -64,6 +64,9 @@ const TARGET_CLIENT_INTERACT: i64 = 103046;
 const TARGET_PYD_DOWNLOAD: i64 = 106701;
 const TARGET_AFK_TIME: i64 = 106901;
 const TARGET_RESTRICT_USE: i64 = 106906;
+const TARGET_ONEPIECE_COUNT: i64 = 103049;
+const TARGET_VAULT_JOIN: i64 = 106907;
+const TARGET_GVE_JOIN: i64 = 103014;
 const TARGET_CONNECT_AFK: i64 = 106014;
 const ACTION_CONSUME_ITEM: i64 = 20;
 const ERROR_TASK_MISSING: i32 = 100;
@@ -100,6 +103,52 @@ use ro3_data::tasks::{TaskDef, TaskIndex};
 #[cfg(test)]
 fn task_defs(data: &ro3_data::GameData) -> HashMap<i64, TaskDef> {
     TaskIndex::new(data).defs
+}
+
+fn dungeon_target(target: &[i64]) -> bool {
+    match target {
+        [kind, required] if *required > 0 => {
+            matches!(*kind, 200000 | 200001 | 200003 | 210003 | 210005)
+        }
+        [kind, _, required] if *required > 0 => *kind == 210004,
+        _ => false,
+    }
+}
+
+/// Scene-editor dungeon tasks in prerequisite order, matching the live tracker chain.
+fn dungeon_task_chain(
+    data: &ro3_data::GameData,
+    defs: &HashMap<i64, TaskDef>,
+    scene: i64,
+) -> Vec<TaskDef> {
+    let mut left = data
+        .table("TaskConfig")
+        .values()
+        .filter(|row| {
+            let kind = int(row, "_iTaskType");
+            let son = int(row, "_iTaskSonType");
+            int(row, "_iDungeonID") == scene && (kind == 4 || (kind == 24 && matches!(son, 2 | 3)))
+        })
+        .filter_map(|row| defs.get(&int(row, "_iTaskID")).cloned())
+        .filter(|def| {
+            !def.targets.is_empty() && def.targets.iter().all(|target| dungeon_target(target))
+        })
+        .collect::<Vec<_>>();
+    left.sort_by_key(|def| def.id);
+    let mut chain = Vec::new();
+    while !left.is_empty() {
+        let position = left
+            .iter()
+            .position(|def| {
+                def.pre.iter().all(|pre| {
+                    chain.iter().any(|done: &TaskDef| done.id == *pre)
+                        || left.iter().all(|other| other.id != *pre)
+                })
+            })
+            .unwrap_or(0);
+        chain.push(left.remove(position));
+    }
+    chain
 }
 
 // 0 is a client/no-op slot; -1 is malformed or unknown.
@@ -207,6 +256,9 @@ fn supported_target(target: &[i64]) -> bool {
                 | TARGET_AFK_TIME
                 | TARGET_RESTRICT_USE
                 | TARGET_CONNECT_AFK
+                | TARGET_ONEPIECE_COUNT
+                | TARGET_VAULT_JOIN
+                | TARGET_GVE_JOIN
         )
     )
 }
@@ -240,6 +292,46 @@ pub(crate) fn advance_kill_targets(
         let mut advanced = false;
         for (index, target) in def.targets.iter().enumerate() {
             if index >= info.complete_num.len() || !kill_target_matches(target, npc_id, scene) {
+                continue;
+            }
+            let needed = required(target);
+            if needed <= 0 || info.complete_num[index] >= needed {
+                continue;
+            }
+            info.complete_num[index] = (info.complete_num[index] + 1).min(needed);
+            advanced = true;
+        }
+        if advanced {
+            if !def.targets.is_empty()
+                && def.targets.iter().all(|target| supported_target(target))
+                && def.targets.iter().enumerate().all(|(index, target)| {
+                    info.complete_num.get(index).copied().unwrap_or(0) >= required(target)
+                })
+            {
+                info.status = TASK_FINISH;
+            }
+            changed.push(info.clone());
+        }
+    }
+    changed
+}
+
+pub(crate) fn advance_guild_challenge_participation(
+    book: &mut DbTaskInfo,
+    defs: &HashMap<i64, TaskDef>,
+) -> Vec<TaskInfo> {
+    let mut changed = Vec::new();
+    for info in book.infos.values_mut() {
+        if info.status != TASK_RUNNING {
+            continue;
+        }
+        let Some(def) = defs.get(&info.task_id) else {
+            continue;
+        };
+        let mut advanced = false;
+        for (index, target) in def.targets.iter().enumerate() {
+            if index >= info.complete_num.len() || target.len() != 2 || target[0] != TARGET_GVE_JOIN
+            {
                 continue;
             }
             let needed = required(target);
@@ -346,6 +438,62 @@ pub(crate) fn advance_use_targets(
                     info.complete_num.get(index).copied().unwrap_or(0) >= required(target)
                 })
             {
+                info.status = TASK_FINISH;
+            }
+            changed.push(info.clone());
+        }
+    }
+    changed
+}
+
+fn onepiece_needed(data: &ro3_data::GameData, target: &[i64]) -> i64 {
+    match target.first().copied() {
+        Some(TARGET_ONEPIECE_COUNT) if target.len() >= 4 && target[1] == 200 => data
+            .row("RestrictConfig", target[3])
+            .map(|row| int(row, "_iMaxRestrictNum"))
+            .unwrap_or(0),
+        Some(TARGET_VAULT_JOIN) => target.get(1).copied().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Upstream `StageOnePieceReward`: one cleared Rift advances both the daily
+/// activity count and the party-vault join objective.
+pub(crate) fn advance_onepiece_targets(
+    book: &mut DbTaskInfo,
+    defs: &HashMap<i64, TaskDef>,
+    data: &ro3_data::GameData,
+) -> Vec<TaskInfo> {
+    let mut changed = Vec::new();
+    for info in book.infos.values_mut() {
+        if info.status != TASK_RUNNING {
+            continue;
+        }
+        let Some(def) = defs.get(&info.task_id) else {
+            continue;
+        };
+        let mut advanced = false;
+        for (index, target) in def.targets.iter().enumerate() {
+            let needed = onepiece_needed(data, target);
+            if needed <= 0 || index >= info.complete_num.len() || info.complete_num[index] >= needed
+            {
+                continue;
+            }
+            info.complete_num[index] += 1;
+            advanced = true;
+        }
+        if advanced {
+            let complete = !def.targets.is_empty()
+                && def.targets.iter().enumerate().all(|(index, target)| {
+                    let needed = onepiece_needed(data, target);
+                    let current = info.complete_num.get(index).copied().unwrap_or(0);
+                    if needed > 0 {
+                        current >= needed
+                    } else {
+                        supported_target(target) && current >= required(target)
+                    }
+                });
+            if complete {
                 info.status = TASK_FINISH;
             }
             changed.push(info.clone());
@@ -1115,7 +1263,7 @@ impl LoopState {
             .unwrap_or_default()
     }
 
-    fn store_task(&mut self, session_id: u64, book: DbTaskInfo, raw: Option<Vec<u8>>) {
+    pub(crate) fn store_task(&mut self, session_id: u64, book: DbTaskInfo, raw: Option<Vec<u8>>) {
         if let Some(role) = self
             .sessions
             .get_mut(&session_id)
@@ -1435,7 +1583,80 @@ impl LoopState {
         }
     }
 
-    fn send_task_full(&mut self, session_id: u64, book: DbTaskInfo) {
+    pub(crate) fn dungeon_run_task(&self, session_id: u64) -> Option<TaskInfo> {
+        let run_id = self.guild_challenge_run_id(session_id)?;
+        let run = self.guild_challenge.runs.get(&run_id)?;
+        if run.settled {
+            return None;
+        }
+        let role = self.sessions.get(&session_id)?.role.as_ref()?;
+        if role.instance_id != run_id || role.scene != run.scene {
+            return None;
+        }
+        let whale = run.whale?;
+        let passed = if role.scene == whale.head {
+            whale.passed
+        } else {
+            0
+        };
+        let passed = usize::try_from(passed).unwrap_or(0);
+        let chain = dungeon_task_chain(self.world_data.data(), &self.task_index.defs, role.scene);
+        for (index, def) in chain.iter().enumerate() {
+            let counts = def
+                .targets
+                .iter()
+                .map(|target| {
+                    let required = target.last().copied().unwrap_or(0);
+                    let count = if index < passed {
+                        required
+                    } else if index == passed
+                        && target.first() == Some(&200003)
+                        && role.scene == whale.head
+                    {
+                        i64::from(whale.weak).clamp(0, required)
+                    } else {
+                        0
+                    };
+                    count
+                })
+                .collect::<Vec<_>>();
+            if counts
+                .iter()
+                .zip(&def.targets)
+                .all(|(count, target)| count == target.last().unwrap_or(&0))
+            {
+                continue;
+            }
+            return Some(TaskInfo {
+                task_id: def.id,
+                status: TASK_RUNNING,
+                complete_num: counts,
+                ..Default::default()
+            });
+        }
+        None
+    }
+
+    pub(crate) fn sync_dungeon_task(&mut self, session_id: u64) {
+        if let Some((book, _)) = self.task_entry(session_id) {
+            self.send_task_full(session_id, book);
+        }
+    }
+
+    pub(crate) fn sync_guild_challenge_dungeon_tasks(&mut self, run_id: i64) {
+        let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() else {
+            return;
+        };
+        let recipients = self.guild_challenge_room_members(&run);
+        for session_id in recipients {
+            self.sync_dungeon_task(session_id);
+        }
+    }
+
+    fn send_task_full(&mut self, session_id: u64, mut book: DbTaskInfo) {
+        if let Some(extra) = self.dungeon_run_task(session_id) {
+            book.infos.insert(extra.task_id, extra);
+        }
         let version = self.next_sync_version(session_id, TASK_INFO_SYNC);
         let increment = DbTaskInfoIncrement {
             version,
@@ -2515,8 +2736,11 @@ mod tests {
                     face: 0.0,
                 },
             )]),
+            monster_points: Default::default(),
             off_ground_points: Vec::new(),
             spawn_groups: Vec::new(),
+            scene_groups: Default::default(),
+            gathering_points: Vec::new(),
             regions: HashMap::new(),
         }
     }

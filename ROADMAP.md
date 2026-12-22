@@ -1,9 +1,11 @@
 # Prontera 路线图
 
+当前进度与验证结果见 [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)。
+
 ## v0.0.1（已完成）
 
 - 完成 `Prontera` 独立服务端仓库整理，统一二进制、配置、数据库与 HTTP 路由命名（`prontera-server` / `prontera-bot` / `prontera.toml` / `prontera.db` / `/prontera/*`）。
-- HTTP 登录与运维面、MicroGate、GameGate、单线程权威世界模拟循环与 SQLite WAL（Schema v51）完整链路。
+- HTTP 登录与运维面、MicroGate、GameGate、单线程权威世界模拟循环与 SQLite WAL（当前 Schema v58）完整链路。
 - 玩家角色 ID 自增下限隔离（`100_000_001`）、怪物刷怪导航高度吸附与重连任务快照增量同步。
 - 本地化展示覆盖层加载、占位符校验与 `l10n` 工具链。
 

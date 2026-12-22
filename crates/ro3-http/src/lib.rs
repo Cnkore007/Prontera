@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -415,9 +415,6 @@ pub fn not_found() -> Response {
 pub fn test_peer() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50000)
 }
-
-#[allow(dead_code)]
-fn unused_v6(_: Ipv6Addr) {}
 
 #[cfg(test)]
 mod tests {

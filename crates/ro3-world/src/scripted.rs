@@ -44,12 +44,13 @@ pub fn is_scene_actor_uid(uid: u64) -> bool {
     (SCENE_ACTOR_UID_BASE..SCENE_ACTOR_UID_LIMIT).contains(&uid)
 }
 
-/// The two `NPCConfig._iNPCType` values upstream allows a scene actor to use:
-/// 1 is a monster unit, 2 is an NPC. Any other type fails closed.
+/// The `NPCConfig._iNPCType` values used by scripted scene actors: 1 is a
+/// monster unit, 2 an NPC, and 10 a bullet/prop unit such as Whaleback clouds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActorKind {
     Monster,
     Npc,
+    Prop,
 }
 
 impl ActorKind {
@@ -57,15 +58,17 @@ impl ActorKind {
         match npc_type {
             1 => Some(Self::Monster),
             2 => Some(Self::Npc),
+            10 => Some(Self::Prop),
             _ => None,
         }
     }
 
-    /// Entity type the client receives: `UT_Monster` 1 or `UT_Npc` 2.
+    /// Entity type the client receives (`UT_Monster` 1, `UT_Npc` 2, bullet 10).
     pub fn entity_type(self) -> i32 {
         match self {
             Self::Monster => 1,
             Self::Npc => 2,
+            Self::Prop => 10,
         }
     }
 }
@@ -660,7 +663,7 @@ pub fn actor_entity_profile(
                 speed_cm: template.speed_cm,
             })
         }
-        ActorKind::Npc => {
+        ActorKind::Npc | ActorKind::Prop => {
             let row = data.row("NPCConfig", i64::from(actor.npc()))?;
             Some(ActorEntityProfile {
                 name: data.display_text_of(row, "_kName"),
@@ -748,7 +751,7 @@ pub fn actor_entity_snapshot(
             buff_data,
             ..Default::default()
         },
-        ActorKind::Npc => {
+        ActorKind::Npc | ActorKind::Prop => {
             let npc = WorldNpc {
                 uid: actor.uid as i64,
                 scene: 0,
@@ -764,6 +767,7 @@ pub fn actor_entity_snapshot(
                 entry: Value::Null,
             };
             let mut entity = crate::npc_entity(&npc);
+            entity.entity_type = actor.kind.entity_type();
             if let Some(movement) = entity.movement_info.as_mut() {
                 movement.server_time = now as i64;
             }
@@ -779,7 +783,7 @@ pub fn actor_entity_snapshot(
 pub fn actor_aoi_entity(actor: &SceneActorInstance) -> aoi::Entity {
     match actor.kind {
         ActorKind::Monster => aoi::Entity::Monster(actor.uid as i64),
-        ActorKind::Npc => aoi::Entity::Npc(actor.uid as i64),
+        ActorKind::Npc | ActorKind::Prop => aoi::Entity::Npc(actor.uid as i64),
     }
 }
 
@@ -1982,7 +1986,7 @@ impl SceneActorWorld for LoopState {
                     Some(actor_aoi_entity(actor)),
                 );
             }
-            ActorKind::Npc => {
+            ActorKind::Npc | ActorKind::Prop => {
                 let Some(profile) = actor_entity_profile(self.world_data.data().as_ref(), actor)
                 else {
                     return;
@@ -2070,7 +2074,7 @@ impl SceneActorWorld for LoopState {
                 }
                 self.refresh_monster_buffs(uid);
             }
-            ActorKind::Npc => {
+            ActorKind::Npc | ActorKind::Prop => {
                 if !delta.removed_guids.is_empty() {
                     self.broadcast_scene_at_instance(
                         scene,
@@ -2120,7 +2124,6 @@ impl SceneActorWorld for LoopState {
     }
 }
 
-#[allow(dead_code)]
 impl LoopState {
     fn actor_viewers(&self, scene: i64, instance_id: i64, pos: [f32; 3], radius: f32) -> Vec<u64> {
         self.scenes
@@ -2324,7 +2327,7 @@ impl LoopState {
                 .get(&(actor.uid as i64))
                 .filter(|unit| unit.scene == scene)
                 .map(|unit| crate::monster_entity(unit, now)),
-            ActorKind::Npc => {
+            ActorKind::Npc | ActorKind::Prop => {
                 let profile = actor_entity_profile(self.world_data.data().as_ref(), actor)?;
                 actors.entity_snapshot(actor, &profile, now)
             }
@@ -2348,7 +2351,8 @@ impl LoopState {
                 // Monster actors already live in `LoopState::monsters` (and
                 // therefore the normal AOI candidate sweep); only NPC actors
                 // (or a monster missing from the unit map) need an extra entry.
-                actor.kind == ActorKind::Npc || !self.monsters.contains_key(&(actor.uid as i64))
+                matches!(actor.kind, ActorKind::Npc | ActorKind::Prop)
+                    || !self.monsters.contains_key(&(actor.uid as i64))
             })
             .filter_map(|actor| {
                 let placement = actors.placement(actor.uid).or_else(|| {
@@ -2643,7 +2647,7 @@ impl LoopState {
             .clone();
         match actor.kind {
             ActorKind::Monster if !self.monsters.contains_key(&(actor.uid as i64)) => None,
-            ActorKind::Npc => {
+            ActorKind::Npc | ActorKind::Prop => {
                 let resolver = LoopActorResolver {
                     world_data: self.world_data.as_ref(),
                     scene,
@@ -5317,6 +5321,7 @@ mod tests {
         assert_eq!(ActorKind::from_npc_type(7), None);
         assert_eq!(ActorKind::from_npc_type(1).unwrap().entity_type(), 1);
         assert_eq!(ActorKind::from_npc_type(2).unwrap().entity_type(), 2);
+        assert_eq!(ActorKind::from_npc_type(10).unwrap().entity_type(), 10);
 
         let world = test_world();
         let unknown_npc_type = actor(30, 1, &[]);
