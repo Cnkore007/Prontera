@@ -1544,6 +1544,7 @@ impl WorldHandle {
         let state_limiter = limiter.clone();
         std::thread::Builder::new()
             .name("ro3-game-loop".into())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
