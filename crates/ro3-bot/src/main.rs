@@ -74,7 +74,7 @@ use ro3_proto::tencent_im::{
     SendTextChatMessageResponse,
 };
 use rsa::pkcs1::DecodeRsaPublicKey;
-use rsa::{Oaep, RsaPublicKey};
+use rsa::PublicKey;
 use sha1::Sha1;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -576,7 +576,7 @@ async fn main() -> Result<()> {
     let token = sdk_login(base, &args.identity, &args.credential, timeout).await?;
     info!("login ok");
     let pem = http_get(base, "/prontera/gate-key.pem", timeout).await?;
-    let public_key = RsaPublicKey::from_pkcs1_pem(&pem).context("gate public key")?;
+    let public_key = PublicKey::from_pkcs1_pem(&pem).context("gate public key")?;
     let serverlist = http_get(base, "/serverlist/v2/168/serverlist.json", timeout).await?;
     if !serverlist.starts_with("RO3_RECOVERY_JSON:") {
         bail!("server list is missing its recovery prefix");
@@ -3482,7 +3482,7 @@ impl Wire {
         Ok(Some((index, body)))
     }
 
-    async fn send_encrypted_handshake(&mut self, public_key: &RsaPublicKey) -> Result<()> {
+    async fn send_encrypted_handshake(&mut self, public_key: &PublicKey) -> Result<()> {
         let (received, token) = self.recv().await?;
         if received != 10 {
             bail!("expected EncryptToken (10), got {received}");
@@ -3495,9 +3495,8 @@ impl Wire {
             token,
             tail_padding: vec![0; 8],
         };
-        let mut rng = rand::thread_rng();
         let ciphertext = public_key
-            .encrypt(&mut rng, Oaep::new::<Sha1>(), &envelope.encode_to_vec())
+            .oaep_encrypt::<Sha1>(&envelope.encode_to_vec())
             .map_err(|error| anyhow!("RSA encrypt: {error}"))?;
         self.send(
             2,
@@ -3581,7 +3580,7 @@ impl Wire {
     }
 }
 
-async fn handshake(wire: &mut Wire, public_key: &RsaPublicKey) -> Result<()> {
+async fn handshake(wire: &mut Wire, public_key: &PublicKey) -> Result<()> {
     wire.send(1, &[]).await?;
     wire.send_encrypted_handshake(public_key).await
 }
@@ -4889,7 +4888,7 @@ async fn guild_home_e2e(
     game: &mut Wire,
     scene: i64,
     pending: &[(u32, Vec<u8>)],
-    public_key: &RsaPublicKey,
+    public_key: &PublicKey,
     timeout: Duration,
 ) -> Result<()> {
     ensure!(
@@ -5188,7 +5187,7 @@ async fn guild_home_e2e(
 async fn guild_e2e(
     args: &Args,
     game: &mut Wire,
-    public_key: &RsaPublicKey,
+    public_key: &PublicKey,
     timeout: Duration,
 ) -> Result<()> {
     let peer_token = sdk_login(
@@ -5520,7 +5519,7 @@ async fn party_dungeon_e2e(
     game: &mut Wire,
     role: &RoleSummary,
     credentials: &GateCredentials,
-    public_key: &RsaPublicKey,
+    public_key: &PublicKey,
     timeout: Duration,
 ) -> Result<()> {
     let peer_token = sdk_login(
@@ -5821,7 +5820,7 @@ async fn party_e2e(
     game: &mut Wire,
     role: &RoleSummary,
     credentials: &GateCredentials,
-    public_key: &RsaPublicKey,
+    public_key: &PublicKey,
     timeout: Duration,
 ) -> Result<()> {
     let peer_token = sdk_login(
