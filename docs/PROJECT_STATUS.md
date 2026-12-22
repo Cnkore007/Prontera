@@ -1,6 +1,6 @@
 # 项目进度核对
 
-更新时间：2026-12-22。核对对象为 `fix/ro3emu-parity`，当前提交为 `9790750`，已推送至 `origin/fix/ro3emu-parity`。
+更新时间：2026-12-22。发布版本为 `v0.0.2`，核对对象为 `main`；scripts guides/cannon 与首章任务增量已纳入发布。
 
 本文件是当前进度快照；各切片的实现细节和审计历史保留在 `PARITY_UPDATE_*.md`、`CONTENT_GAP.md` 与 `SCRIPTED_GAPS.md` 中。
 
@@ -8,9 +8,12 @@
 
 ## 结论
 
-- parity 功能改动与整理结果已提交并推送；本轮没有重置或覆盖既有功能改动。
+- parity 功能改动与发布整理已合并到本地 `main`；本轮没有重置或覆盖既有功能改动。
 - 当前数据库 Schema 为 **v58**，工作区包含 12 个 crate，输出 `prontera-server` 与 `prontera-bot`。
 - 基础服务端链路、生活职业、Rift 权威运行时、Mock Battle 可用性壳、Guild Challenge/Whale/Melody 子集和 Boss 轮转均有自动化测试覆盖。
+- 脚本化 guides 路线已接入，`1000401 Maya's nest` 进入目录并通过实际准入测试。
+- 脚本化 cannon 已接入，`1000501 Airship` 进入目录；登炮、离炮、开火、飞船巡航、远程 AOI 与 10003 击杀进度均有自动化覆盖。
+- 首章 `101000 → 102016` 的 24 个任务已形成服务端闭环并测试到首次转职；真实导出首章审计零错误，但仍有 3 个客户端追踪点和 2 个任务材料来源缺口，未宣称真实客户端完整跑通。
 - “已实现”仅表示当前服务端与加密协议路径形成闭环，不等于完整上游 parity 或真实客户端显示兼容。
 
 ## 系统进度
@@ -18,12 +21,13 @@
 | 系统 | 当前状态 | 主要边界 |
 | --- | --- | --- |
 | 账号、场景、导航、战斗、经济、社交、公会、领土 | 已实现当前支持子集 | 完整任务、攻城、阵营与复杂运营内容仍未完成 |
+| 新手首章 | 24 个任务服务端链已跑通到一转 | 真实导出缺 3 个追踪点与 2 个任务材料来源 |
 | 生活职业、锻造、采集、称号、活力药剂、魔法食物 | 已实现 | Type 35 因缺少 recipe 20054 保持排除，与上游一致 |
 | OnePiece / Rift | 权威公共地图与私有房间已实现 | 三客户端加密 Boss/奖励 E2E 仍待补 |
 | Mock Battle / Leisure Forty | 非可玩可用性壳 | 战场生成、PvP/PvE 计分、虚拟队伍、Madogear 与奖励未实现 |
 | Ilmata / Guild Challenge | 管理、单场景战斗、Whale 迁移与 Melody 90% Harp 已实现 | Melody 30% Opening Movement、声刃、水墙/漩涡、15% 末段、Shadow/Almagia、ChaosCourt、剧情/大厅与拍卖分红未完成 |
 | Boss 技能 | 普通轮转、show 时间轴、增益、召唤、地面物、预警、环带与位移子集已实现 | 仍使用 `HitEffect` 回退，完整 EffectData 表现未移植 |
-| 脚本化副本 | 12 个重建场景中 9 个进入目录 | 1022001 在 companion 准入阶段关闭；guides、cannon、companions、ride/drive 与续关仍待补 |
+| 脚本化副本 | 12 个重建场景中 11 个进入目录；guides、cannon、飞船巡航与远程 AOI 已实现 | 1022001 在 companion 准入阶段关闭；1000301 仍等待 ride/drive 与续关 |
 | 本地化与客户端数据 | 脚手架、校验和只读审计已完成 | 仓库不包含官方素材、导出数据、密钥或运行数据库 |
 
 更细的待办见 [CONTENT_GAP.md](CONTENT_GAP.md) 与 [SCRIPTED_GAPS.md](SCRIPTED_GAPS.md)。
@@ -32,33 +36,46 @@
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --workspace` | 1085 passed，0 failed |
-| `cargo test --workspace --release` | 1085 passed，0 failed |
+| `cargo test --workspace` | 1099 passed，0 failed |
+| `cargo test --workspace --release` | 1099 passed，0 failed |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过，零警告 |
 | `cargo fmt --all -- --check` | 通过 |
 | `bash -n scripts/*.sh` | 通过 |
 | Markdown 本地链接与 `git diff --check` | 通过 |
-| `bash scripts/e2e.sh` | 通过，25 条 kill receipts |
+| `bash scripts/e2e.sh` | 通过，25 条 kill receipts；包含重启与崩溃恢复 |
 
 测试主要使用合成配置与加密协议机器人；真实客户端的完整显示和玩法兼容性仍需单独验证。
 
-## 本轮清理
+## 本轮追平
+
+- 按上游 `SceneEditorGuides` 解析 `m_kGuidePoints`，提供路线 ID 与有效点列。
+- 按上游 `GuideWays` 在 30401/30404 同步 dungeon var 10021，步骤切换更新路线，通关发送空列表。
+- `1000401` 已解锁；`1000301` 的 guides 前置条件已就绪，仍等待 ride/drive 与续关。
+- 按上游 `SceneEditorGuides.Patrols` 解析 `kPatrolList`，飞船从路线首点生成并按模板速度巡航。
+- 按上游 `RaidTrialsService.Cannon` 接入 CommonCannon：32702 UpperCannon、32703 QuitStatus、31102 技能授权、远程目标与冷却校验及普通战斗伤害。
+- 飞船保留远程 AOI 可见性，击杀通过 dungeon var 10003 更新 `[已击杀, 总数]`；步骤推进、死亡、离场、断线和实例清理会释放炮座与巡航状态。
+- `1000501` 已解锁；guides/cannon 新增 9 个自动化测试，覆盖数据解析、严格规则、远程 AOI、Maya/Airship 实际准入、炮座协议与飞船进度。
+- 首章任务补齐根任务退役前置、type 18 自动接受、装备品质目标、提交材料原子扣除与严格后代职业转职判定；场景 `m_kTaskPoints` 并入地图点集和任务 NPC 距离校验。
+- 对导出中缺失几何的主线客户端剧情对话使用严格身份回退；审计区分客户端/服务器动作，UI 追踪动作与追踪点缺失仅保留告警，不再误判服务端不支持。
+
+## 上一轮清理
 
 - 删除未使用的 IPv6 占位函数、市场/护送/战争机器旧适配器及无用常量。
 - 将仅供测试使用的 caravan、war machine 和 campfire protobuf 辅助函数标记为 `#[cfg(test)]`，不再进入生产编译。
 - 移除模块级和函数级失效的 `dead_code` 抑制；清理后严格 Clippy 保持零警告。
 - 修正 README、路线图和 parity 文档中的 Schema 版本、失效链接、过期任务描述与断裂项目符号。
 
-本轮没有修改数据库 Schema、协议字段或玩法规则。
+本轮 guides/cannon 与首章任务增量没有修改数据库 Schema 或协议字段。
 
 按上游 113 个领域 Service 根等权统计，Prontera 当前为 18 个主路径覆盖、48 个部分覆盖、47 个缺失，粗粒度功能覆盖率约 37.2%。该指标只表示功能清单广度，不代表代码质量或客户端兼容率。
 
 ## 后续优先
 
-1. 补 Rift 三客户端加密 Boss/奖励 E2E，验证多人 readiness、私有房间、结算与重启补发。
-2. 完成 Mock Battle 战场生成与计分，或继续明确维持非可玩壳。
-3. 按 `SCRIPTED_GAPS.md` 的 guides → cannon → companions → ride/drive 顺序推进脚本副本。
-4. 对齐 Guild Challenge 最新增量：Melody 30% Opening Movement、声刃、水墙/漩涡与 ChaosCourt，再补剧情/大厅和拍卖分红。
+1. 补齐首章真实客户端追踪点与任务材料来源，完成真机 walkthrough。
+2. 补 Rift 三客户端加密 Boss/奖励 E2E，验证多人 readiness、私有房间、结算与重启补发。
+3. 完成 Mock Battle 战场生成与计分，或继续明确维持非可玩壳。
+4. 按 `SCRIPTED_GAPS.md` 的 companions → ride/drive 顺序继续推进脚本副本。
+5. 对齐 Guild Challenge 最新增量：Melody 30% Opening Movement、声刃、水墙/漩涡与 ChaosCourt，再补剧情/大厅和拍卖分红。
 
 ## 结构债
 

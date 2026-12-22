@@ -1,0 +1,39 @@
+# 更新日志
+
+本文件记录 Prontera 的发布变更。版本号与 `Cargo.toml` 的 workspace 版本保持一致。
+
+## [0.0.2] - 2026-12-22
+
+### 新增
+
+- OnePiece/Rift 权威运行时：公共地图石柱、轮次 tracker、队伍 ready check、私有 Boss 房间、超时/团灭与持久化奖励。
+- Ilmata/Guild Challenge 子集：公会管理、权威单场景战斗、Whale 跨场景迁移、鲸背战斗与 Melody 90% Harp/Lope。
+- Bonus Time 野外计时、奖励池、怪物记录与快照。
+- 生活职业切换、配方学习、锻造、生活称号与技能修正、活力药剂和魔法食物。
+- 脚本化副本 seek、shelter、slide/shuffle、guides、cannon、飞船巡航与远程 AOI；目录内场景从 9/12 提升至 11/12。
+- 首章 `101000 → 102016` 共 24 个任务的服务端链路，覆盖装备品质目标、材料提交、场景任务点与首次转职。
+
+### 变更
+
+- 数据库 Schema 从 v52 升级至 v58，启动时自动执行迁移；升级前请备份 `prontera.db`。
+- 扩展加密协议 E2E，覆盖重启、崩溃恢复、Rift、Guild Challenge、脚本副本与更多角色/经济路径。
+- 新增 ro3emu 服务端对比、客户端数据对比、内容缺口与脚本副本剩余清单。
+
+### 修复
+
+- 修正任务审计对退役根前置、客户端剧情对话、UI 追踪动作和目标形状的误判。
+- 修正任务交付对已支持目标的完成判定，并补齐提交材料原子扣除。
+- 修正脚本化 actors、路线、炮台协议、飞船 AOI 与步骤清理中的失败关闭和状态泄漏问题。
+
+### 验证
+
+- `cargo test --workspace`：1099 passed。
+- `cargo test --workspace --release`：1099 passed。
+- `cargo clippy --workspace --all-targets -- -D warnings`：零警告。
+- `bash scripts/e2e.sh`：通过，记录 25 条 kill receipts。
+
+### 已知边界
+
+- 脚本副本 `1022001` 仍等待 companions，`1000301` 仍等待 ride/drive 与场景续接。
+- Mock Battle 仍为可用性壳；Tower、Valhalla、Realm、Training 等完整玩法尚未实现。
+- 仓库不包含官方客户端素材、配置导出、密钥或运行数据库，真实客户端完整兼容性仍需单独验证。
