@@ -69,6 +69,42 @@ impl WalkRefusal {
     }
 }
 
+/// The last 31112 that carried this player (`GameSession.Carry`). The server is
+/// at the end immediately; late walks from the start are dropped while the
+/// client plays the curve and for one round-trip grace window afterwards.
+#[derive(Debug, Clone, Copy)]
+pub struct SkillCarry {
+    pub start: [f32; 3],
+    pub end: [f32; 3],
+    pub end_ms: u64,
+}
+
+impl SkillCarry {
+    pub fn new(start: [f32; 3], end: [f32; 3], now_ms: u64, move_ms: i32) -> Self {
+        Self {
+            start,
+            end,
+            end_ms: now_ms.saturating_add(move_ms.max(1) as u64),
+        }
+    }
+
+    pub fn predates(self, pos: [f32; 3], now_ms: u64) -> bool {
+        let distance2 = |a: [f32; 3], b: [f32; 3]| {
+            let dx = a[0] - b[0];
+            let dy = a[1] - b[1];
+            let dz = a[2] - b[2];
+            dx * dx + dy * dy + dz * dz
+        };
+        now_ms < self.end_ms
+            || now_ms < self.end_ms.saturating_add(1_000)
+                && distance2(pos, self.start) < distance2(pos, self.end)
+    }
+
+    pub fn expired(self, now_ms: u64) -> bool {
+        now_ms >= self.end_ms.saturating_add(1_000)
+    }
+}
+
 /// How far a client may still report its player walking (`WalkAllowance`). Starting empty,
 /// the first query fills it to the cap.
 #[derive(Debug, Clone, Copy)]
@@ -76,6 +112,7 @@ pub struct WalkAllowance {
     metres: f64,
     since: Instant,
     held_until: Option<Instant>,
+    pub carry: Option<SkillCarry>,
 }
 
 impl Default for WalkAllowance {
@@ -84,6 +121,7 @@ impl Default for WalkAllowance {
             metres: -1.0,
             since: Instant::now(),
             held_until: None,
+            carry: None,
         }
     }
 }
@@ -105,6 +143,14 @@ impl WalkAllowance {
     /// Calling this before lowering `speed_cm` preserves the budget already earned.
     pub fn bank(&mut self, now: Instant, metres_per_second: f64) {
         self.refill(now, metres_per_second);
+    }
+
+    /// Drop distance budget that a temporary speed boost could no longer earn.
+    /// Used when a scripted slide ends and normal walk validation resumes.
+    pub fn limit_to_speed(&mut self, now: Instant, metres_per_second: f64) {
+        self.refill(now, metres_per_second);
+        let cap = metres_per_second * TOLERANCE * CAP_SECONDS + FLOOR_METRES;
+        self.metres = self.metres.min(cap);
     }
 
     /// The player cannot walk until `until` (a root, a stun, a cast holding it in place):
@@ -304,6 +350,15 @@ mod tests {
         // A second later (with a second of walking) 10.5 m are back.
         let later = now + Duration::from_secs(1);
         assert!((allowance.available(later, 7.0) - 10.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ending_a_temporary_speed_boost_drops_unearned_distance() {
+        let now = Instant::now();
+        let mut allowance = WalkAllowance::default();
+        assert_eq!(allowance.available(now, 12.0), 91.5);
+        allowance.limit_to_speed(now, 3.0);
+        assert_eq!(allowance.available(now, 3.0), 24.0);
     }
 
     #[test]

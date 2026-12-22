@@ -72,17 +72,30 @@ pub fn roll_with_rates(
     exp_rate: i64,
     rng: &mut impl Rng,
 ) -> DropRoll {
+    roll_with_rates_and_bonus(data, npc_id, context, drop_rate, exp_rate, false, rng)
+}
+
+/// `RewardService.KillDropRows`: qualified Bonus Time kills read environment 1;
+/// all other kills retain the ordinary environment 0 table.
+pub fn roll_with_rates_and_bonus(
+    data: &GameData,
+    npc_id: i64,
+    context: KillContext,
+    drop_rate: i64,
+    exp_rate: i64,
+    bonus_time: bool,
+    rng: &mut impl Rng,
+) -> DropRoll {
     let Some(npc) = data.row("NPCConfig", npc_id) else {
         return DropRoll::default();
     };
     let mut roll = DropRoll::default();
-    // Environment "0" is the ordinary NPCDropConfig table (bonus time and fatigue are not
-    // ported, so the kill always reads this one).
     let drop = resolve(data, int(npc, "_iDrop"));
     if drop > 0 {
+        let environment = if bonus_time { "1" } else { "0" };
         if let Some(environment) = data
             .row("NPCDropConfig", drop)
-            .and_then(|row| row.get("0"))
+            .and_then(|row| row.get(environment))
             .filter(|row| row.is_object())
         {
             roll.exp += roll_row(data, environment, context, drop_rate, rng, &mut roll.items);

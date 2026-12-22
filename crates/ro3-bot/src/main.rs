@@ -26,7 +26,8 @@ use ro3_proto::romsg::{
     AoiAttrChange, ArrangeItemReq, ArrangeItemRes, BaseAttrInfoIncrement, BatchBuyCommodityReq,
     BatchBuyCommodityResp, BroadCastMemberLeave, BuffUpdateNotify, BuyCommodityReq,
     BuyCommodityResp, CardLevelUpReq, CardLevelUpResp, CardStarUpReq, CardStarUpResp,
-    CardSwitchPlanReq, CardSwitchPlanResp, CastSkillReq, CastSkillRsp, ClaimMailReq, ClaimMailRsp,
+    CardSwitchPlanReq, CardSwitchPlanResp, CastSkillReq, CastSkillRsp, ChooseTitlePointReq,
+    ChooseTitlePointResp, ClaimMailReq, ClaimMailRsp, DbCasualBattleInfoIncrement,
     DbEquipInfoIncrement, DbItemsInfoIncrement, DbMultiDungeonInfoIncrement,
     DbRoleGuildInfoIncrement, DbShopInfoIncrement, DbStorageHoleInfoIncrement,
     DungeonBaseInfoNotify, EnchantReq, EnchantResp, EnterDungeonReq, EnterDungeonRsp, EntityBase,
@@ -34,8 +35,8 @@ use ro3_proto::romsg::{
     EquipChangePlanNameResp, EquipCraftReq, EquipCraftResp, EquipItemOprReq, EquipItemOprResp,
     EquipSwitchPlanReq, EquipSwitchPlanResp, EquipmentCardInsertReq, EquipmentCardInsertResp,
     EquipmentCardRemoveReq, EquipmentCardRemoveResp, EquipmentCardTransferReq,
-    EquipmentCardTransferResp, FunctionOpenInfoIncrement, GetRewardNotify,
-    GetTerritoryWarsStageReq, GetTerritoryWarsStageResp, GuildBaseInfoChangeNtf,
+    EquipmentCardTransferResp, FunctionOpenInfoIncrement, GetHealthCostAllReq, GetHealthCostNtf,
+    GetRewardNotify, GetTerritoryWarsStageReq, GetTerritoryWarsStageResp, GuildBaseInfoChangeNtf,
     GuildBroadEmailReq, GuildBroadEmailResp, GuildChangeOfficialReq, GuildChangeOfficialResp,
     GuildCreateReq, GuildCreateResp, GuildEditReq, GuildEditResp, GuildEnterApplyChangeNtf,
     GuildEnterApplyOpeReq, GuildEnterApplyOpeResp, GuildEnterApplyReq, GuildEnterApplyResp,
@@ -43,27 +44,29 @@ use ro3_proto::romsg::{
     GuildInviteAckReq, GuildInviteAckResp, GuildInviteNtf, GuildInviteReq, GuildInviteResp,
     GuildMemberKickReq, GuildMemberKickResp, GuildMemberLeaveReq, GuildMemberLeaveResp,
     GuildNewsReq, GuildNewsResp, GuildOfficalRight, GuildRecommendListReq, GuildRecommendListResp,
-    InviteIntoTeamReq, InviteeResp, InviteeRespResp, ItemAutoDecomposeSettingReq,
-    ItemAutoDecomposeSettingResp, ItemAutoDecomposeTipsNtf, ItemCombineReq, ItemCombineResp,
-    ItemDecomposeReq, ItemDecomposeResp, ItemLockDecomposeReq, ItemLockDecomposeResp, ItemUseReq,
-    ItemUseResp, LeaveDungeonReq, LeaveDungeonRsp, LeaveTeamReq, LeaveTeamResp, MatchData,
-    MatchReadyNotify, MatchReadyReminderNotify, MatchReadyReminderReq, MatchReadyReminderResp,
-    MatchReadyReq, MatchReadyResp, MovementChangeNtf, MovementTransitionType, MovementType,
+    HiddenTreasureRoundInfoReq, HiddenTreasureRoundInfoResp, InteractChangeNtf, InviteIntoTeamReq,
+    InviteeResp, InviteeRespResp, ItemAutoDecomposeSettingReq, ItemAutoDecomposeSettingResp,
+    ItemAutoDecomposeTipsNtf, ItemCombineReq, ItemCombineResp, ItemDecomposeReq, ItemDecomposeResp,
+    ItemLockDecomposeReq, ItemLockDecomposeResp, ItemUseReq, ItemUseResp, LeaveDungeonReq,
+    LeaveDungeonRsp, LeaveTeamReq, LeaveTeamResp, MatchData, MatchReadyNotify,
+    MatchReadyReminderNotify, MatchReadyReminderReq, MatchReadyReminderResp, MatchReadyReq,
+    MatchReadyResp, MovementChangeNtf, MovementTransitionType, MovementType,
     MultiDungeonSetJobPositionGuideFlagReq, MultiDungeonSetJobPositionGuideFlagResp,
-    MultiDungeonSetJobPositionReq, MultiDungeonSetJobPositionResp, NotifyInvitee,
-    NpcInteractionReq, NpcInteractionRsp, OfficalRight, OnePropertyChange, PlanAttrPointChangeReq,
-    PlanAttrPointChangeResq, PlanAttrPointNameChangeReq, PlanAttrPointNameChangeResq,
-    PlanBaseProperty, PlayerAssetReq, PlayerAssetResp, PlayerChangePowerNtf, PlayerPowerPackageNtf,
-    PlayerTransformJobReq, PlayerTransformJobResp, QueryCurrentNpcReq, QueryCurrentNpcResp,
-    RefineEquipmentReq, RefineEquipmentRsp, RefineItemHelperStruct, RoleBaseInfo,
-    RoleBaseInfoIncrement, SceneLoadedReq, SceneLoadedResp, SendGuildMailReq, SkillData,
-    SkillGrowthSkillPlanUpdateReq, SkillGrowthSkillPlanUpdateResp, SkillHitInfo,
-    SkillLoadOperation, SkillLoadReq, SkillLoadResp, StartMatchReq, StartMatchResp,
+    MultiDungeonSetJobPositionReq, MultiDungeonSetJobPositionResp, MvpAwardNumReq, MvpAwardNumRsp,
+    NotifyInvitee, NpcInteractionReq, NpcInteractionRsp, OfficalRight, OnePropertyChange,
+    PlanAttrPointChangeReq, PlanAttrPointChangeResq, PlanAttrPointNameChangeReq,
+    PlanAttrPointNameChangeResq, PlanBaseProperty, PlayerAssetReq, PlayerAssetResp,
+    PlayerChangePowerNtf, PlayerPowerPackageNtf, PlayerTransformJobReq, PlayerTransformJobResp,
+    QueryCurrentNpcReq, QueryCurrentNpcResp, RefineEquipmentReq, RefineEquipmentRsp,
+    RefineItemHelperStruct, RoleBaseInfo, RoleBaseInfoIncrement, SceneLoadedReq, SceneLoadedResp,
+    SendGuildMailReq, SkillData, SkillGrowthSkillPlanUpdateReq, SkillGrowthSkillPlanUpdateResp,
+    SkillHitInfo, SkillLoadOperation, SkillLoadReq, SkillLoadResp, StartMatchReq, StartMatchResp,
     StorageholeChangeNameReq, StorageholeChangeNameResp, StrengthenEquipmentReq,
-    StrengthenEquipmentRsp, SwitchSceneLineResp, TeamCreateReq, TeamCreateResp,
-    TeamMemberChangeResp, TeamOperateReq, TeamOperateResp, TeamTotalDetailInfo, TeamType,
-    TerritoryWarsGetGuildDataReq, TerritoryWarsGetGuildDataResp, TerritoryWarsGetMapDataReq,
-    TerritoryWarsGetMapDataResp, WalkReq,
+    StrengthenEquipmentRsp, SwitchLifeJobReq, SwitchLifeJobResp, SwitchSceneLineResp,
+    TeamCreateReq, TeamCreateResp, TeamMemberChangeResp, TeamOperateReq, TeamOperateResp,
+    TeamTotalDetailInfo, TeamType, TerritoryWarsGetGuildDataReq, TerritoryWarsGetGuildDataResp,
+    TerritoryWarsGetMapDataReq, TerritoryWarsGetMapDataResp, UpGradeJobTileReq, UpGradeJobTileResp,
+    WalkReq, WildAfkInfoReq, WildAfkInfoRsp,
 };
 use ro3_proto::tencent_im::{
     DeleteHistoryMessageRequest, DeleteHistoryMessageResponse, GetHistoryMessageRequest,
@@ -268,6 +271,31 @@ struct Args {
     /// Verify the self entity's max HP (AttributeConfig 101) after the scene loads.
     #[arg(long)]
     expect_max_hp: Option<i64>,
+    /// Query 43011 and require the shared MVP bank as join,team,first,last.
+    #[arg(long, value_name = "JOIN,TEAM,FIRST,LAST")]
+    expect_mvp_bank: Option<String>,
+    /// Query 43401 and require a valid Bonus Time response.
+    #[arg(long)]
+    expect_afk: bool,
+    /// Query 33513 and require both life-job vigor-cost maps.
+    #[arg(long)]
+    expect_life_forge: bool,
+    /// Gather the synthetic RefreshInfo node and require cast plus settlement notices.
+    #[arg(long)]
+    expect_gathering: bool,
+    /// Upgrade/choose a life title and require the selected vigor discount.
+    #[arg(long)]
+    expect_life_title: bool,
+    /// Query 83351 and require the OnePiece round tracker's authored time units.
+    #[arg(long)]
+    expect_rift_tracker: bool,
+    /// Replay asset category 82 and require the Mock Battle profile's default MMR.
+    #[arg(long)]
+    expect_casual_profile: bool,
+    #[arg(long, default_value_t = 9002)]
+    gathering_interaction: i32,
+    #[arg(long, default_value_t = 4_398_046_511_104)]
+    gathering_uid: i64,
     /// Stay the whole time and require a monster walk (31081) to arrive.
     #[arg(long)]
     expect_monster_move: bool,
@@ -1355,6 +1383,34 @@ async fn main() -> Result<()> {
             },
         )
         .await?;
+    }
+    if let Some(expected) = args.expect_mvp_bank.as_deref() {
+        mvp_bank_probe(&mut game, role.id, expected, timeout).await?;
+    }
+    if args.expect_afk {
+        wild_afk_probe(&mut game, timeout).await?;
+    }
+    if args.expect_life_forge {
+        life_forge_probe(&mut game, timeout).await?;
+    }
+    if args.expect_gathering {
+        gathering_probe(
+            &mut game,
+            args.gathering_uid,
+            args.gathering_interaction,
+            scene,
+            timeout,
+        )
+        .await?;
+    }
+    if args.expect_life_title {
+        life_title_probe(&mut game, timeout).await?;
+    }
+    if args.expect_rift_tracker {
+        rift_tracker_probe(&mut game, timeout).await?;
+    }
+    if args.expect_casual_profile {
+        casual_profile_probe(&mut game, timeout).await?;
     }
     if let Some(delay) = args.reconnect_after_seconds {
         tokio::time::sleep(Duration::from_secs(delay)).await;
@@ -4247,6 +4303,284 @@ async fn create_role(
     }
 }
 
+async fn wild_afk_probe(wire: &mut Wire, timeout: Duration) -> Result<()> {
+    wire.send_raw(43401, &WildAfkInfoReq::default()).await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let (msg_id, body) = tokio::time::timeout_at(deadline, wire.next_game_message()).await??;
+        if msg_id != 43401 {
+            continue;
+        }
+        let response = WildAfkInfoRsp::decode(body.as_slice())?;
+        ensure!(
+            response.cur_afk_time >= 0,
+            "invalid Bonus Time response: {response:?}"
+        );
+        println!("Bonus Time verified: seconds={}", response.cur_afk_time);
+        return Ok(());
+    }
+}
+
+async fn gathering_probe(
+    wire: &mut Wire,
+    node_uid: i64,
+    interaction_id: i32,
+    scene: i64,
+    timeout: Duration,
+) -> Result<()> {
+    wire.send_raw(
+        33501,
+        &SwitchLifeJobReq {
+            new_lifejob_id: 2,
+            op_job_type: 1,
+        },
+    )
+    .await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut switched = false;
+    while !switched {
+        let (msg_id, body) = tokio::time::timeout_at(deadline, wire.next_game_message()).await??;
+        if msg_id == 33501 {
+            switched = SwitchLifeJobResp::decode(body.as_slice())?.result == 0;
+            ensure!(switched, "life profession switch failed");
+        }
+    }
+    wire.send_raw(
+        32700,
+        &NpcInteractionReq {
+            npc_uid: node_uid,
+            interaction_id,
+            scene_config_id: scene,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let mut accepted = false;
+    let mut collecting = false;
+    let mut settled = false;
+    while tokio::time::Instant::now() < deadline {
+        let (msg_id, body) = tokio::time::timeout_at(deadline, wire.next_game_message()).await??;
+        if msg_id == 32700 {
+            accepted = NpcInteractionRsp::decode(body.as_slice())?.result == 0;
+            ensure!(accepted, "gathering interaction refused");
+        } else if msg_id == 32702 {
+            let notice = InteractChangeNtf::decode(body.as_slice())?;
+            if let Some(info) = notice.data_info {
+                collecting |=
+                    info.e_type == ro3_proto::romsg::interact_info::EState::Collection as i32;
+                settled |= !notice.r#interrupt
+                    && info.e_type == ro3_proto::romsg::interact_info::EState::Idle as i32;
+            }
+        }
+        if accepted && collecting && settled {
+            println!("Gathering verified: node={node_uid} scene={scene}");
+            return Ok(());
+        }
+    }
+    bail!("gathering settlement incomplete (accepted={accepted} collecting={collecting} settled={settled})");
+}
+
+async fn life_title_probe(wire: &mut Wire, timeout: Duration) -> Result<()> {
+    wire.send_raw(33505, &UpGradeJobTileReq { job_id: 2 })
+        .await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut upgraded = false;
+    while !upgraded {
+        let (msg_id, body) = tokio::time::timeout_at(deadline, wire.next_game_message()).await??;
+        if msg_id == 33505 {
+            upgraded = UpGradeJobTileResp::decode(body.as_slice())?.result == 0;
+            ensure!(upgraded, "life title upgrade failed");
+        }
+    }
+    wire.send_raw(
+        33502,
+        &ChooseTitlePointReq {
+            level: 1,
+            title_point: 1000,
+            lifejob_id: 2,
+        },
+    )
+    .await?;
+    let mut chosen = false;
+    while !chosen {
+        let (msg_id, body) = tokio::time::timeout_at(deadline, wire.next_game_message()).await??;
+        if msg_id == 33502 {
+            chosen = ChooseTitlePointResp::decode(body.as_slice())?.result == 0;
+            ensure!(chosen, "life title choose failed");
+        }
+    }
+    wire.send_raw(33513, &GetHealthCostAllReq::default())
+        .await?;
+    loop {
+        let (msg_id, body) = tokio::time::timeout_at(deadline, wire.next_game_message()).await??;
+        if msg_id != 33515 {
+            continue;
+        }
+        let response = GetHealthCostNtf::decode(body.as_slice())?;
+        ensure!(
+            response.result == 0 && response.collect_health_cost.get(&100100) == Some(&6),
+            "selected life title did not discount gathering: {response:?}"
+        );
+        println!("Life title verified: collect_cost=6");
+        return Ok(());
+    }
+}
+
+async fn rift_tracker_probe(wire: &mut Wire, timeout: Duration) -> Result<()> {
+    wire.send_raw(83351, &HiddenTreasureRoundInfoReq::default())
+        .await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let (msg_id, body) = tokio::time::timeout_at(deadline, wire.next_game_message()).await??;
+        if msg_id != 83351 {
+            continue;
+        }
+        let response = HiddenTreasureRoundInfoResp::decode(body.as_slice())?;
+        ensure!(response.result == 0, "Rift tracker refused: {response:?}");
+        ensure!(!response.time_map.is_empty(), "Rift tracker has no rounds");
+        ensure!(
+            response.time_map.values().all(|round| {
+                round.start_time % 1000 == 0
+                    && round.end_time % 1000 == 0
+                    && round.end_time > round.start_time
+            }),
+            "Rift tracker round bounds are not milliseconds: {response:?}"
+        );
+        ensure!(
+            response.next_open_time == 0 || response.next_open_time < 100_000_000_000,
+            "Rift next opening is not seconds: {response:?}"
+        );
+        ensure!(
+            response.is_open || response.cur_index == 0,
+            "closed Rift tracker has a current round: {response:?}"
+        );
+        println!(
+            "Rift tracker verified: rounds={} open={}",
+            response.time_map.len(),
+            response.is_open
+        );
+        return Ok(());
+    }
+}
+
+async fn casual_profile_probe(wire: &mut Wire, timeout: Duration) -> Result<()> {
+    wire.send_raw(
+        1023,
+        &PlayerAssetReq {
+            asset_type: vec![82],
+            ..Default::default()
+        },
+    )
+    .await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut profile: Option<DbCasualBattleInfoIncrement> = None;
+    loop {
+        let (msg_id, body) = tokio::time::timeout_at(deadline, wire.next_game_message()).await??;
+        if msg_id == 1023 {
+            let response = PlayerAssetResp::decode(body.as_slice())?;
+            ensure!(
+                response.asset_type.contains(&82),
+                "Mock Battle asset category was not materialized: {response:?}"
+            );
+            if let Some(profile) = profile {
+                ensure!(
+                    profile.mmr == Some(1000),
+                    "Mock Battle default MMR is wrong: {profile:?}"
+                );
+                ensure!(
+                    profile.best_record.is_some() && profile.lifetime_total.is_some(),
+                    "Mock Battle profile has no stats: {profile:?}"
+                );
+                println!(
+                    "Mock Battle profile verified: mmr={}",
+                    profile.mmr.unwrap_or(0)
+                );
+                return Ok(());
+            }
+        }
+        if msg_id == 5070 {
+            profile = Some(DbCasualBattleInfoIncrement::decode(body.as_slice())?);
+        }
+    }
+}
+
+async fn life_forge_probe(wire: &mut Wire, timeout: Duration) -> Result<()> {
+    wire.send_raw(33513, &GetHealthCostAllReq::default())
+        .await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let (msg_id, body) = tokio::time::timeout_at(deadline, wire.next_game_message()).await??;
+        if msg_id != 33515 {
+            continue;
+        }
+        let response = GetHealthCostNtf::decode(body.as_slice())?;
+        ensure!(
+            response.result == 0
+                && !response.collect_health_cost.is_empty()
+                && !response.forge_health_cost.is_empty(),
+            "invalid life-job health response: {response:?}"
+        );
+        println!(
+            "Life forge verified: collections={} formulas={}",
+            response.collect_health_cost.len(),
+            response.forge_health_cost.len()
+        );
+        return Ok(());
+    }
+}
+
+async fn mvp_bank_probe(
+    wire: &mut Wire,
+    role_id: i64,
+    expected: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let parts = expected
+        .split(',')
+        .map(|value| {
+            value
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| anyhow!("invalid MVP bank value {value:?}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(parts.len() == 4, "MVP bank requires four values");
+    let [join, team, first, last] = [parts[0], parts[1], parts[2], parts[3]];
+    wire.send_raw(
+        43011,
+        &MvpAwardNumReq {
+            player_id: role_id,
+            area: 0,
+        },
+    )
+    .await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let (msg_id, body) = tokio::time::timeout_at(deadline, wire.next_game_message()).await??;
+        if msg_id != 43011 {
+            continue;
+        }
+        let response = MvpAwardNumRsp::decode(body.as_slice())?;
+        ensure!(response.result == 0, "MVP bank query failed: {response:?}");
+        let info = response
+            .info
+            .ok_or_else(|| anyhow!("MVP bank response has no info"))?;
+        ensure!(
+            info.player_id == role_id
+                && info.mvp_bank_initialized
+                && (
+                    info.join_remain,
+                    info.team_remain,
+                    info.first_remain,
+                    info.last_remain
+                ) == (join, team, first, last),
+            "MVP bank {info:?}, expected ({join},{team},{first},{last})"
+        );
+        println!("MVP bank verified: join={join} team={team} first={first} last={last}");
+        return Ok(());
+    }
+}
+
 async fn select_role(
     wire: &mut Wire,
     role: &RoleSummary,
@@ -6539,6 +6873,8 @@ struct Watch {
     watched_entity: Option<u64>,
     movements: u32,
     templates: HashMap<i64, u64>,
+    /// Walks that arrived before their entity's template mapping.
+    unclassified_walks: Vec<i64>,
     chases: u32,
     expect_chase: Option<u64>,
     expect_shield_hit: bool,
@@ -9567,6 +9903,18 @@ fn observe_push(
                     watch
                         .templates
                         .insert(base.uuid as i64, base.entity_template_id);
+                    let mut early = 0;
+                    watch.unclassified_walks.retain(|uid| {
+                        if *uid == base.uuid as i64 {
+                            early += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if watch.expect_chase == Some(base.entity_template_id) {
+                        watch.chases += early;
+                    }
                 }
                 observe_watched_entity(target, base, watch, forbid_scene_churn)?;
                 if let Some(run) = watch.attack.as_mut() {
@@ -9633,6 +9981,11 @@ fn observe_push(
                     .is_some_and(|template| watch.templates.get(&movement.uid) == Some(&template))
             {
                 watch.chases += 1;
+            } else if walking
+                && watch.expect_chase.is_some()
+                && !watch.templates.contains_key(&movement.uid)
+            {
+                watch.unclassified_walks.push(movement.uid);
             }
             if walking
                 && movement.uid != watch.own_role
@@ -10600,6 +10953,7 @@ fn random_bytes(len: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ro3_proto::romsg::MovementInfo;
 
     #[tokio::test]
     async fn plaintext_credentials_require_loopback_or_explicit_opt_in() {
@@ -10753,6 +11107,45 @@ mod tests {
             watch,
             forbid,
         )
+    }
+
+    #[test]
+    fn chase_walk_before_template_mapping_is_counted_when_entity_arrives() {
+        let mut watch = Watch {
+            expect_chase: Some(150002),
+            ..Default::default()
+        };
+        let movement = MovementChangeNtf {
+            uid: 42,
+            movement_info: Some(MovementInfo {
+                move_type: MovementType::MoveTypeWalk as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        observe_push(
+            31081,
+            &movement.encode_to_vec(),
+            None,
+            None,
+            &mut watch,
+            false,
+        )
+        .unwrap();
+        assert_eq!(watch.chases, 0);
+        assert_eq!(watch.unclassified_walks, [42]);
+        let view = AoIViewChangeData {
+            bases: vec![EntityBase {
+                uuid: 42,
+                entity_type: 1,
+                entity_template_id: 150002,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        observe_push(31037, &view.encode_to_vec(), None, None, &mut watch, false).unwrap();
+        assert_eq!(watch.chases, 1);
+        assert!(watch.unclassified_walks.is_empty());
     }
 
     #[test]

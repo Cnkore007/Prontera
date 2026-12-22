@@ -91,13 +91,11 @@ pub(crate) const MSG_MARKET_UPDATE: u32 = 83908;
 pub(crate) const MARKET_FUNCTION_ID: i64 = 78;
 /// `GuildWartimeService.Market.cs`: `GuildRight.BlackMarket` (`GuildPermissionConfig` 25).
 pub(crate) const MARKET_RIGHT_BLACK_MARKET: i64 = 25;
-/// `GuildService.GuildMaterialItem`: LC_GuildHelper.GUILD_MATERIALS_ITEM_ID (materials 126).
+#[cfg(test)]
 pub(crate) const GUILD_MATERIAL_ITEM: i64 = 126;
 /// `GuildStatus.Normal`.
 pub(crate) const GUILD_STATUS_NORMAL: i32 = 2;
 
-/// `ErrorCodes.Unknown`.
-pub(crate) const ERROR_UNKNOWN: i32 = 24;
 /// `ErrorCodes.FeatureUnavailable`.
 pub(crate) const ERROR_FEATURE_UNAVAILABLE: i32 = 28;
 /// `ErrorCodes.Parameter`.
@@ -342,10 +340,6 @@ impl MarketRuntime {
     pub(crate) fn load_market(&mut self, mut market: MarketState) {
         trim_trade_history(&mut market.trades);
         self.market = market;
-    }
-
-    pub(crate) fn market_mut(&mut self) -> &mut MarketState {
-        &mut self.market
     }
 }
 
@@ -1611,21 +1605,6 @@ fn decode_market_request(msg_id: u32, body: &[u8]) -> Result<Option<MarketReques
         _ => return Ok(None),
     };
     Ok(Some(request))
-}
-
-pub(crate) fn is_market_message(msg_id: u32) -> bool {
-    matches!(
-        msg_id,
-        MSG_MARKET_BOOTH
-            | MSG_MARKET_LIST
-            | MSG_MARKET_UNLIST
-            | MSG_MARKET_ITEMS
-            | MSG_MARKET_BUY
-            | MSG_MARKET_SELL_RECORDS
-            | MSG_MARKET_BUY_RECORDS
-            | MSG_MARKET_SELL_RECORD_NTF
-            | MSG_MARKET_UPDATE
-    )
 }
 
 fn change_to_update(change: &MarketBalanceChange) -> GuildMarketBalanceUpdate {
@@ -3847,13 +3826,8 @@ mod tests {
 
     struct MarketRoles {
         a_leader: RoleRow,
-        a_member: RoleRow,
         a_offline: RoleRow,
-        b_leader: RoleRow,
-        b_member: RoleRow,
         b_offline: RoleRow,
-        c_leader: RoleRow,
-        outsider: RoleRow,
     }
 
     struct MarketHarness {
@@ -4081,13 +4055,8 @@ mod tests {
             guild_c,
             roles: MarketRoles {
                 a_leader,
-                a_member,
                 a_offline,
-                b_leader,
-                b_member,
                 b_offline,
-                c_leader,
-                outsider,
             },
             receivers,
         }

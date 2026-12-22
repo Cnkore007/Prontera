@@ -61,12 +61,32 @@ pub fn select_from_with_limit(
     reset: bool,
     player_limit: usize,
 ) -> Selection {
+    select_from_with_limit_and_forced(
+        previous,
+        candidates,
+        viewer,
+        reset,
+        player_limit,
+        &HashSet::new(),
+    )
+}
+
+pub fn select_from_with_limit_and_forced(
+    previous: &HashSet<Entity>,
+    candidates: &[Candidate],
+    viewer: [f32; 3],
+    reset: bool,
+    player_limit: usize,
+    forced: &HashSet<Entity>,
+) -> Selection {
     let previous = if reset { &HashSet::new() } else { previous };
     let mut keep: Vec<(f32, Entity)> = candidates
         .iter()
         .map(|candidate| (distance2_xz(viewer, candidate.pos), candidate.entity))
         .filter(|(_, entity)| previous.contains(entity))
-        .filter(|(distance, _)| *distance <= LEAVE_RADIUS * LEAVE_RADIUS)
+        .filter(|(distance, entity)| {
+            forced.contains(entity) || *distance <= LEAVE_RADIUS * LEAVE_RADIUS
+        })
         .collect();
     keep.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
@@ -86,7 +106,9 @@ pub fn select_from_with_limit(
         .iter()
         .map(|candidate| (distance2_xz(viewer, candidate.pos), candidate.entity))
         .filter(|(_, entity)| !previous.contains(entity))
-        .filter(|(distance, _)| *distance <= VIEW_RADIUS * VIEW_RADIUS)
+        .filter(|(distance, entity)| {
+            forced.contains(entity) || *distance <= VIEW_RADIUS * VIEW_RADIUS
+        })
         .collect();
     enter.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     for (distance, entity) in enter {
@@ -250,5 +272,32 @@ mod tests {
         assert_eq!(selection.visible, HashSet::from([role]));
         assert_eq!(selection.entered, vec![role]);
         assert!(selection.left.is_empty());
+    }
+
+    #[test]
+    fn forced_units_ignore_distance_but_still_require_a_candidate() {
+        let monster = Entity::Monster(99);
+        let forced = HashSet::from([monster]);
+        let selection = select_from_with_limit_and_forced(
+            &HashSet::new(),
+            &[candidate(monster, 500.0)],
+            [0.0; 3],
+            false,
+            MAX_VIEW,
+            &forced,
+        );
+        assert_eq!(selection.visible, HashSet::from([monster]));
+        assert_eq!(selection.entered, vec![monster]);
+
+        let selection = select_from_with_limit_and_forced(
+            &HashSet::from([monster]),
+            &[],
+            [0.0; 3],
+            false,
+            MAX_VIEW,
+            &forced,
+        );
+        assert!(selection.visible.is_empty());
+        assert_eq!(selection.left, vec![monster]);
     }
 }

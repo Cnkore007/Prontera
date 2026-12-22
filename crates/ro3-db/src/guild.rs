@@ -109,6 +109,12 @@ pub struct GuildLeave {
     pub new_leader: Option<i64>,
 }
 
+#[derive(Debug, Clone)]
+pub struct GuildChallengeUpdate {
+    pub expected: Option<Vec<u8>>,
+    pub next: Vec<u8>,
+}
+
 #[derive(Clone)]
 pub struct GuildStore {
     db: Arc<Db>,
@@ -1675,6 +1681,59 @@ impl GuildStore {
             .await
     }
 
+    pub async fn load_challenge(&self, guild_id: i64) -> Result<Option<Vec<u8>>, DbError> {
+        self.db
+            .read(move |conn| {
+                let raw = conn
+                    .query_row(
+                        "SELECT payload FROM guild_challenge WHERE guild_id = ?1",
+                        [guild_id],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )
+                    .optional()?;
+                Ok(raw)
+            })
+            .await
+    }
+
+    pub(crate) fn write_challenge_in(
+        conn: &rusqlite::Connection,
+        guild_id: i64,
+        update: &GuildChallengeUpdate,
+    ) -> Result<(), DbError> {
+        let current: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT payload FROM guild_challenge WHERE guild_id = ?1",
+                [guild_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if current != update.expected {
+            return Err(DbError::Commit("guild-challenge revision conflict".into()));
+        }
+        match update.expected {
+            None => conn.execute(
+                "INSERT INTO guild_challenge(guild_id, payload) VALUES(?1, ?2)",
+                rusqlite::params![guild_id, update.next],
+            )?,
+            Some(_) => conn.execute(
+                "UPDATE guild_challenge SET payload = ?2 WHERE guild_id = ?1",
+                rusqlite::params![guild_id, update.next],
+            )?,
+        };
+        Ok(())
+    }
+
+    pub async fn save_challenge(
+        &self,
+        guild_id: i64,
+        update: GuildChallengeUpdate,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| Self::write_challenge_in(conn, guild_id, &update))
+            .await
+    }
+
     pub async fn get(&self, guild_id: i64) -> Result<Option<GuildRow>, DbError> {
         self.db
             .read(move |conn| {
@@ -2700,6 +2759,176 @@ mod tests {
         );
         drop(store);
         drop(roles);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn guild_challenge_blob_is_revisioned_and_survives_reopen() {
+        let (dir, roles, ids) = fixture_many(1).await;
+        let store = GuildStore::new(roles.db().clone());
+        let guild_id = store
+            .create(
+                ids[0],
+                "ChallengeGuild".into(),
+                1000,
+                50,
+                100,
+                String::new(),
+                vec![],
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.load_challenge(guild_id).await.unwrap(), None);
+        store
+            .save_challenge(
+                guild_id,
+                GuildChallengeUpdate {
+                    expected: None,
+                    next: br#"{"Season":1,"Unlocked":1}"#.to_vec(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(store
+            .save_challenge(
+                guild_id,
+                GuildChallengeUpdate {
+                    expected: None,
+                    next: b"stale".to_vec(),
+                },
+            )
+            .await
+            .is_err());
+        let reopened = GuildStore::new(roles.db().clone());
+        assert_eq!(
+            reopened.load_challenge(guild_id).await.unwrap(),
+            Some(br#"{"Season":1,"Unlocked":1}"#.to_vec())
+        );
+        assert_eq!(
+            roles
+                .db()
+                .read(move |conn| Ok(
+                    conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))?
+                ))
+                .await
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn v56_upgrade_adds_guild_challenge_without_replacing_guilds() {
+        let (dir, roles, ids) = fixture_many(1).await;
+        let store = GuildStore::new(roles.db().clone());
+        let guild_id = store
+            .create(
+                ids[0],
+                "UpgradeGuild".into(),
+                1000,
+                50,
+                100,
+                String::new(),
+                vec![],
+                1,
+            )
+            .await
+            .unwrap();
+        roles
+            .db()
+            .write(move |tx| {
+                tx.execute_batch("DROP TABLE guild_challenge; PRAGMA user_version = 56;")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(store);
+        drop(roles);
+        let reopened = Db::open(DbConfig::new(
+            std::path::PathBuf::from(&dir).join("prontera.db"),
+        ))
+        .unwrap();
+        assert_eq!(
+            reopened
+                .read(move |conn| {
+                    Ok(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))?)
+                })
+                .await
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        let reopened = Arc::new(reopened);
+        let store = GuildStore::new(reopened.clone());
+        assert!(store.get(guild_id).await.unwrap().is_some());
+        assert_eq!(store.load_challenge(guild_id).await.unwrap(), None);
+        assert!(reopened
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='role_guild_challenge')
+                     AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='guild_challenge_attempt')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .await
+            .unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn guild_challenge_schema_rejects_non_cascading_foreign_key() {
+        let (dir, roles, _) = fixture_many(1).await;
+        roles
+            .db()
+            .write(move |tx| {
+                tx.execute_batch(
+                    "DROP TABLE guild_challenge;
+                     CREATE TABLE guild_challenge(
+                         guild_id INTEGER PRIMARY KEY REFERENCES guild(id) ON DELETE NO ACTION,
+                         payload BLOB NOT NULL
+                     );",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(roles);
+        assert!(Db::open(DbConfig::new(
+            std::path::PathBuf::from(&dir).join("prontera.db")
+        ))
+        .is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn guild_challenge_attempt_rejects_cascading_foreign_keys() {
+        let (dir, roles, _) = fixture_many(1).await;
+        roles
+            .db()
+            .write(move |tx| {
+                tx.execute_batch(
+                    "DROP TABLE guild_challenge_attempt;
+                     CREATE TABLE guild_challenge_attempt(
+                         attempt_id TEXT PRIMARY KEY,
+                         guild_id INTEGER NOT NULL REFERENCES guild(id) ON DELETE CASCADE,
+                         season INTEGER NOT NULL,
+                         cycle INTEGER NOT NULL,
+                         difficulty INTEGER NOT NULL,
+                         stage INTEGER NOT NULL,
+                         won INTEGER NOT NULL CHECK(won IN (0,1)),
+                         payload BLOB NOT NULL
+                     );",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(roles);
+        assert!(Db::open(DbConfig::new(
+            std::path::PathBuf::from(&dir).join("prontera.db")
+        ))
+        .is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

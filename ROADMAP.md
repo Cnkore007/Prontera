@@ -1,11 +1,22 @@
 # Prontera 路线图
 
+当前进度与验证结果见 [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)。
+
 ## v0.0.1（已完成）
 
 - 完成 `Prontera` 独立服务端仓库整理，统一二进制、配置、数据库与 HTTP 路由命名（`prontera-server` / `prontera-bot` / `prontera.toml` / `prontera.db` / `/prontera/*`）。
-- HTTP 登录与运维面、MicroGate、GameGate、单线程权威世界模拟循环与 SQLite WAL（Schema v51）完整链路。
+- HTTP 登录与运维面、MicroGate、GameGate、单线程权威世界模拟循环与 SQLite WAL（当前 Schema v58）完整链路。
 - 玩家角色 ID 自增下限隔离（`100_000_001`）、怪物刷怪导航高度吸附与重连任务快照增量同步。
 - 本地化展示覆盖层加载、占位符校验与 `l10n` 工具链。
+
+## v0.0.2（已完成）
+
+- OnePiece/Rift 权威公共地图、队伍 ready check、私有 Boss 房间与持久化奖励。
+- Ilmata/Guild Challenge 管理、单场景战斗、Whale 迁移/鲸背战斗与 Melody 90% Harp/Lope。
+- Bonus Time、生活职业、锻造、生活称号与技能修正。
+- 脚本化副本目录扩展至 11/12，补齐 seek、shelter、slide/shuffle、guides、cannon 与飞船巡航。
+- 首章 24 个任务服务端闭环与首次转职覆盖，数据库 Schema 升级至 v58。
+- 完善 ro3emu 对比、内容缺口清单与加密 E2E 回归， workspace 测试达到 1099 个。
 
 ## 后续里程碑
 
