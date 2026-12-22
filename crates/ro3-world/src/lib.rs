@@ -139,6 +139,7 @@ pub mod rewards;
 pub mod rift;
 pub mod router;
 pub mod scripted;
+mod scripted_cannons;
 #[cfg(test)]
 mod scripted_seek_tests;
 pub mod shop;
@@ -1949,6 +1950,8 @@ struct LoopState {
     melody_lope_air: HashMap<u64, u64>,
     melody_lope_form: HashSet<u64>,
     scripted_mechanics: scripted::MechanicsRuntime,
+    scripted_cannons: HashMap<u64, scripted_cannons::CannonSeat>,
+    scripted_flights: HashMap<i64, scripted_cannons::Flight>,
     /// Scenes whose authored spawn groups have been deployed (once per process).
     spawned_scenes: HashSet<i64>,
     /// The spawn points a group holds in a scene (`SpawnState.UsedPoints`), so a
@@ -2110,6 +2113,8 @@ impl LoopState {
             melody_lope_air: HashMap::new(),
             melody_lope_form: HashSet::new(),
             scripted_mechanics: scripted::MechanicsRuntime::default(),
+            scripted_cannons: HashMap::new(),
+            scripted_flights: HashMap::new(),
             spawned_scenes: HashSet::new(),
             spawn_used: HashMap::new(),
             monster_serial: 0,
@@ -3041,7 +3046,9 @@ impl LoopState {
                 self.change_vehicle_seat(session_id, &body).await?
             }
             war_vehicles::MSG_USE_INTERACT_ACTION => {
-                if self.guild_challenge_cannon_action(session_id) {
+                if self.scripted_cannon_action(session_id, &body) {
+                    // Scripted CommonCannon leave button.
+                } else if self.guild_challenge_cannon_action(session_id) {
                     // Whale CommonCannon leave button.
                 } else if self.vehicle_action_applies(session_id).await? {
                     self.use_vehicle_interact_action(session_id, &body).await?;
@@ -4758,9 +4765,10 @@ impl LoopState {
             } else if self.rift_run_id(session_id).is_some() {
                 self.on_rift_scene_loaded(session_id);
             } else {
-                let base = if let Some(base) =
-                    self.guild_home_base_info(row.scene_entry, instance_id)
+                let base = if let Some(base) = self.scripted_base_info(row.scene_entry, instance_id)
                 {
+                    base
+                } else if let Some(base) = self.guild_home_base_info(row.scene_entry, instance_id) {
                     base
                 } else if let Some(base) = self.league_base_info(row.scene_entry, instance_id).await
                 {
@@ -5017,6 +5025,100 @@ impl LoopState {
         );
     }
 
+    fn scripted_guide_ways(
+        &self,
+        scene: &scripted::ScriptedScene,
+        step: usize,
+        settled: bool,
+    ) -> Option<Vec<i64>> {
+        let routes = self.world_data.map(scene.id).guide_routes.clone();
+        if routes.is_empty()
+            || self
+                .world_data
+                .data()
+                .row("DungeonConfig", scene.id)
+                .is_none_or(|row| ro3_data::int(row, "_iRoleCntLimit") != 1)
+        {
+            return None;
+        }
+        let selected = if scene.has_step_guides() {
+            scene.guide_routes(step, settled)?
+        } else if settled {
+            Vec::new()
+        } else {
+            routes.clone()
+        };
+        Some(
+            selected
+                .into_iter()
+                .filter(|route| routes.contains(route))
+                .collect(),
+        )
+    }
+
+    fn scripted_base_info(&self, scene: i64, instance_id: i64) -> Option<DungeonBaseInfoNotify> {
+        let script = self.instance_scripts.get(&instance_id)?;
+        let stage = script
+            .step
+            .saturating_add(1)
+            .min(script.scene.steps.len())
+            .max(1) as i32;
+        let guides = self.scripted_guide_ways(
+            &script.scene,
+            script.step,
+            self.completed_instances.contains(&instance_id),
+        );
+        Some(DungeonBaseInfoNotify {
+            dungeon_entry: scene,
+            dungeon_id: instance_id,
+            stage,
+            level: 1,
+            vars: guides
+                .map(|routes| DungeonVar {
+                    var_id: scripted::GUIDE_WAY_VAR,
+                    vi64: routes,
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect(),
+            change_type: ro3_proto::romsg::dungeon_base_info_notify::EChangeType::All as i32,
+            ..Default::default()
+        })
+    }
+
+    fn send_scripted_guide_event(
+        &self,
+        instance_id: i64,
+        scene: i64,
+        stage: i32,
+        routes: Option<Vec<i64>>,
+    ) {
+        let Some(routes) = routes else {
+            return;
+        };
+        let notify = DungeonEventNotify {
+            dungeon_entry: scene,
+            event_type: ro3_proto::romsg::DungeonEventType::DungeonEventDungeonVarChange as i32,
+            stage_num: stage,
+            level_num: 1,
+            vars: vec![DungeonVar {
+                var_id: scripted::GUIDE_WAY_VAR,
+                vi64: routes,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (session_id, session) in &self.sessions {
+            if session
+                .role
+                .as_ref()
+                .is_some_and(|role| role.instance_id == instance_id)
+            {
+                self.send_game(*session_id, msg_id::DUNGEON_EVENT, &notify);
+            }
+        }
+    }
+
     fn validate_scripted_scene(&self, scene: &scripted::ScriptedScene) -> bool {
         let data = self.world_data.data();
         let map = self.world_data.map(scene.id);
@@ -5060,8 +5162,41 @@ impl LoopState {
                 }
             }
             for spawn in &step.fight {
-                if !map.points.contains_key(&spawn.point)
-                    || ro3_data::MonsterTemplate::resolve(data, spawn.npc).is_none()
+                if let Some(route) = spawn.route {
+                    if route <= 0
+                        || map
+                            .patrol_paths
+                            .get(&route)
+                            .is_none_or(|path| path.len() < 2)
+                    {
+                        return false;
+                    }
+                } else if !map.points.contains_key(&spawn.point) {
+                    return false;
+                }
+                if ro3_data::MonsterTemplate::resolve(data, spawn.npc).is_none() {
+                    return false;
+                }
+            }
+            if let Some(cannon) = step.mechanics.cannon {
+                let status = data
+                    .row("NPCInteractConfig", cannon.interaction)
+                    .map(|row| ro3_data::int(row, "_iStatusID"))
+                    .unwrap_or(0);
+                if step.fight.is_empty()
+                    || status <= 0
+                    || !data
+                        .row("GameplayStatusConfig", status)
+                        .is_some_and(|row| ro3_data::int(row, "_iStatusType") == 10)
+                    || !step.actors.iter().any(|actor| {
+                        data.row("NPCConfig", i64::from(actor.npc))
+                            .and_then(|row| row.get("_iInteractID"))
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|ids| {
+                                ids.iter()
+                                    .any(|id| ro3_data::int_value(id) == Some(cannon.interaction))
+                            })
+                    })
                 {
                     return false;
                 }
@@ -5126,8 +5261,12 @@ impl LoopState {
         let Some(step) = script.scene.steps.get(script.step).cloned() else {
             return;
         };
-        let scene = script.scene.id;
+        let scene_script = script.scene.clone();
+        let scene = scene_script.id;
         let stage_num = (script.step + 1) as i32;
+        let guides = self
+            .scripted_guide_ways(&scene_script, script.step, false)
+            .filter(|_| scene_script.has_step_guides());
         let map = self.world_data.map(scene);
         for spawn in &step.fight {
             let Some(template) =
@@ -5135,18 +5274,13 @@ impl LoopState {
             else {
                 continue;
             };
-            let Some(point) = map.points.get(&spawn.point).copied() else {
+            let Some(point) = scripted_cannons::fight_point(&map, spawn) else {
                 continue;
             };
-            let point = ro3_data::SpawnPoint {
-                id: i32::try_from(spawn.point).unwrap_or(0),
-                x: point.x,
-                y: point.y,
-                z: point.z,
-                face: point.face,
-                config_id: spawn.npc,
-            };
-            self.spawn_monster(scene, instance_id, template, point, -1, 0);
+            let unit = self.spawn_monster(scene, instance_id, template, point, -1, 0);
+            if let Some(route) = spawn.route {
+                self.start_scripted_flight(unit.uid, route, now_ms());
+            }
         }
         let mut actors = self
             .instance_scripts
@@ -5179,7 +5313,7 @@ impl LoopState {
             .collect::<Vec<_>>();
         let mut notify = DungeonEventNotify {
             dungeon_entry: scene,
-            event_type: if step.story > 0 {
+            event_type: if step.story > 0 || guides.is_some() {
                 ro3_proto::romsg::DungeonEventType::DungeonEventDungeonVarChange as i32
             } else {
                 ro3_proto::romsg::DungeonEventType::DungeonEventLevelChange as i32
@@ -5192,6 +5326,13 @@ impl LoopState {
             notify.vars.push(DungeonVar {
                 var_id: 100_020_016,
                 vi64: vec![step.story],
+                ..Default::default()
+            });
+        }
+        if let Some(routes) = guides {
+            notify.vars.push(DungeonVar {
+                var_id: scripted::GUIDE_WAY_VAR,
+                vi64: routes,
                 ..Default::default()
             });
         }
@@ -5287,6 +5428,7 @@ impl LoopState {
         for session_id in members {
             self.send_game(session_id, msg_id::DUNGEON_EVENT, &notify);
         }
+        self.send_scripted_cannon_progress(instance_id);
     }
 
     fn clear_scripted_mechanics_instance(&mut self, instance_id: i64, scene: i64) {
@@ -5559,6 +5701,7 @@ impl LoopState {
         let Some(step) = script.scene.steps.get(script.step).cloned() else {
             return;
         };
+        let scene_script = script.scene.clone();
         let done = if step.complete.is_empty() {
             true
         } else if step.all {
@@ -5591,6 +5734,8 @@ impl LoopState {
             .unwrap()
             .step_generation = generation;
         let continuation_target = Self::scripted_continuation_target(scene);
+        self.exit_scripted_cannons_for_instance(instance_id);
+        self.clear_scripted_flights(instance_id);
         self.clear_scripted_mechanics_instance(instance_id, scene);
         if step.teleport_after > 0 {
             if let Some(point) = self
@@ -5614,6 +5759,12 @@ impl LoopState {
             }
         }
         if next >= scene_len {
+            self.send_scripted_guide_event(
+                instance_id,
+                scene,
+                next.max(1) as i32,
+                self.scripted_guide_ways(&scene_script, next, true),
+            );
             if continue_after_ms > 0 {
                 if let Some(target) = continuation_target {
                     let mut mechanics = std::mem::take(&mut self.scripted_mechanics);
@@ -6090,6 +6241,7 @@ impl LoopState {
         preserve_guild_challenge: bool,
     ) {
         self.rift_leave(session_id, instance_id);
+        self.exit_scripted_cannon(session_id);
         if !preserve_guild_challenge {
             self.guild_challenge_leave(session_id, instance_id);
         }
@@ -6159,6 +6311,8 @@ impl LoopState {
 
     fn cleanup_instance_monsters(&mut self, instance_id: i64) {
         self.exit_guild_challenge_cannons_for_run(instance_id);
+        self.exit_scripted_cannons_for_instance(instance_id);
+        self.clear_scripted_flights(instance_id);
         self.whale_back.remove(&instance_id);
         if let Some(scene) = self
             .guild_challenge
@@ -6332,7 +6486,22 @@ impl LoopState {
         }
 
         let previous = self.aoi.get(&session_id).cloned().unwrap_or_default();
-        let selection = aoi::select_from_with_limit(&previous, &candidates, pos, reset, view_limit);
+        let forced = self
+            .scripted_flights
+            .iter()
+            .filter_map(|(uid, flight)| {
+                (flight.scene == scene && flight.instance_id == instance_id)
+                    .then_some(aoi::Entity::Monster(*uid))
+            })
+            .collect::<HashSet<_>>();
+        let selection = aoi::select_from_with_limit_and_forced(
+            &previous,
+            &candidates,
+            pos,
+            reset,
+            view_limit,
+            &forced,
+        );
         if reset || !selection.entered.is_empty() || !selection.left.is_empty() {
             let now = now_ms();
             let mut bases = Vec::new();
@@ -6626,7 +6795,8 @@ impl LoopState {
             let visible = session.role.as_ref().is_some_and(|role| {
                 role.instance_id == instance_id
                     && !role.scene_loading
-                    && aoi::within_leave(source_pos, role.pos)
+                    && (self.entity_always_visible(scene, instance_id, entity)
+                        || aoi::within_leave(source_pos, role.pos))
                     && (is_source || self.aoi.get(member).is_none_or(|set| set.contains(&entity)))
             });
             if visible {
@@ -7343,6 +7513,7 @@ impl LoopState {
 
     async fn tick_scripted_instances(&mut self) {
         let now = now_ms();
+        self.advance_scripted_flights(now);
         let continuations = self.scripted_mechanics.due_continuations(now);
         for continuation in continuations {
             if self
@@ -9271,6 +9442,7 @@ impl LoopState {
         }
         self.last_combat_ms.insert(target_role_id, now_ms());
         if dead {
+            self.exit_scripted_cannon(target_session);
             self.cancel_gathering(target_session, true);
             if let Some(state) = self.wild_afk.get_mut(&target_role_id) {
                 state.suspend_at_transition(now_ms());
@@ -9693,6 +9865,9 @@ impl LoopState {
         };
         if let Some(skill) = self.guild_challenge_cast_skill(session_id, req.skill_id) {
             req.skill_id = skill;
+        }
+        if self.scripted_cannon_fire(session_id, &req) {
+            return;
         }
         if self.guild_challenge_cannon_fire(session_id, req.skill_id, req.target_id) {
             return;
@@ -11005,6 +11180,8 @@ impl LoopState {
             &monster_state_change(uid, &template, true),
         );
         info!(monster = uid, npc = template.npc_id, "monster killed");
+        self.scripted_flights.remove(&uid);
+        self.send_scripted_cannon_progress(unit_instance_id);
         self.queue_rift_kill(unit_instance_id, uid, now);
         self.queue_guild_challenge_kill(unit_instance_id);
         self.advance_instance_wave(unit_instance_id);
@@ -11513,6 +11690,18 @@ impl LoopState {
         if role.instance_id != 0 {
             if let Some(response) = self.guild_challenge_actor_interaction(session_id, &req) {
                 self.send_game(session_id, msg_id::NPC_INTERACTION, &response);
+                return;
+            }
+            if let Some(response) = self.scripted_cannon_interaction(session_id, &req) {
+                self.send_game(session_id, msg_id::NPC_INTERACTION, &response);
+                if response.result == 0 {
+                    self.board_scripted_cannon(
+                        session_id,
+                        role.instance_id,
+                        req.npc_uid,
+                        req.interaction_id,
+                    );
+                }
                 return;
             }
             let interaction = self
@@ -12447,6 +12636,7 @@ impl LoopState {
         if result == 0 {
             self.send_items_sync(session_id).await;
             self.send_equip_sync(session_id);
+            self.request_task_settle(session_id);
         }
         self.send_game(session_id, msg_id::EQUIP_OPR, &reply);
         if result == 0 {
@@ -13198,6 +13388,7 @@ impl LoopState {
         if changed {
             self.send_items_sync(session_id).await;
             self.send_equip_sync(session_id);
+            self.request_task_settle(session_id);
         }
         self.send_game(
             session_id,
@@ -21581,6 +21772,7 @@ impl LoopState {
         };
         let eligible = self.eligible_for_grace(session_id);
         self.cancel_gathering(session_id, false);
+        self.exit_scripted_cannon(session_id);
         if !eligible {
             let checkpoint = self
                 .sessions
@@ -30927,6 +31119,591 @@ mod tests {
             .find(|(id, _)| *id == msg_id::DUNGEON_SYNC)
             .unwrap();
         ro3_proto::romsg::DbMultiDungeonInfoIncrement::decode(body.as_slice()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn scripted_guide_ways_sync_base_step_changes_and_clear() {
+        const INSTANCE: i64 = 7001;
+        let (mut state, mut rx, cleanup) = dungeon_progress_state().await;
+        let root = cleanup.0.clone();
+        let path = root.join("data/sceneeditor/map_script.json");
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        document["m_kGuidePoints"] = serde_json::json!({
+            "25": {"pointList": [{"x":1.0,"y":0.0,"z":2.0},{"x":3.0,"y":0.0,"z":4.0}]},
+            "33": {"pointList": [{"x":5.0,"y":0.0,"z":6.0},{"x":7.0,"y":0.0,"z":8.0}]}
+        });
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+            root.join("data"),
+        ))));
+        assert_eq!(state.world_data.map(1011301).guide_routes, vec![25, 33]);
+
+        let step = |routes| scripted::ScriptedStep {
+            quest: 1,
+            stage: "guide".into(),
+            story: 0,
+            complete: vec![scripted::Trigger {
+                kind: scripted::TriggerKind::Point,
+                id: 20,
+                radius: 1.0,
+                interaction: false,
+            }],
+            ignore: Vec::new(),
+            actors: Vec::new(),
+            teleport_after: 0,
+            fight: Vec::new(),
+            mechanics: scripted::StepMechanics {
+                guides: routes,
+                ..Default::default()
+            },
+            all: false,
+            hold_after_ms: 0,
+        };
+        state.instance_scripts.insert(
+            INSTANCE,
+            InstanceScript {
+                scene: scripted::ScriptedScene {
+                    id: 1011301,
+                    name: "guides".into(),
+                    steps: vec![step(Some(vec![25])), step(Some(Vec::new()))],
+                },
+                step: 0,
+                seen: HashSet::new(),
+                hold_until: None,
+                step_generation: 0,
+                step_started: false,
+                actors: scripted::SceneActors::new(),
+            },
+        );
+        state
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .instance_id = INSTANCE;
+
+        let base = state.scripted_base_info(1011301, INSTANCE).unwrap();
+        assert_eq!(base.stage, 1);
+        assert_eq!(base.vars[0].var_id, scripted::GUIDE_WAY_VAR);
+        assert_eq!(base.vars[0].vi64, vec![25]);
+
+        let _ = chat_outputs(&mut rx);
+        state.start_script_step(INSTANCE);
+        let outputs = chat_outputs(&mut rx);
+        let event = outputs
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == msg_id::DUNGEON_EVENT)
+            .map(|(_, body)| DungeonEventNotify::decode(body.as_slice()).unwrap())
+            .unwrap();
+        assert_eq!(
+            event.event_type,
+            ro3_proto::romsg::DungeonEventType::DungeonEventDungeonVarChange as i32
+        );
+        assert_eq!(event.vars[0].var_id, scripted::GUIDE_WAY_VAR);
+        assert_eq!(event.vars[0].vi64, vec![25]);
+
+        state
+            .instance_scripts
+            .get_mut(&INSTANCE)
+            .unwrap()
+            .seen
+            .insert(0);
+        state.advance_script_instance(INSTANCE);
+        let outputs = chat_outputs(&mut rx);
+        let event = outputs
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == msg_id::DUNGEON_EVENT)
+            .map(|(_, body)| DungeonEventNotify::decode(body.as_slice()).unwrap())
+            .unwrap();
+        assert!(event.vars[0].vi64.is_empty());
+
+        state
+            .instance_scripts
+            .get_mut(&INSTANCE)
+            .unwrap()
+            .seen
+            .insert(0);
+        state.advance_script_instance(INSTANCE);
+        let outputs = chat_outputs(&mut rx);
+        let event = outputs
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == msg_id::DUNGEON_EVENT)
+            .map(|(_, body)| DungeonEventNotify::decode(body.as_slice()).unwrap())
+            .unwrap();
+        assert_eq!(event.stage_num, 2);
+        assert_eq!(event.vars[0].var_id, scripted::GUIDE_WAY_VAR);
+        assert!(event.vars[0].vi64.is_empty());
+        assert!(state.pending_dungeon_completions.contains(&INSTANCE));
+
+        // Scenes without per-step guides retain upstream's all-routes default.
+        for step in &mut state
+            .instance_scripts
+            .get_mut(&INSTANCE)
+            .unwrap()
+            .scene
+            .steps
+        {
+            step.mechanics.guides = None;
+        }
+        state.completed_instances.insert(INSTANCE);
+        let settled = state.scripted_base_info(1011301, INSTANCE).unwrap();
+        assert!(settled.vars[0].vi64.is_empty());
+        state.completed_instances.remove(&INSTANCE);
+        state.instance_scripts.get_mut(&INSTANCE).unwrap().step = 0;
+        let active = state.scripted_base_info(1011301, INSTANCE).unwrap();
+        assert_eq!(active.vars[0].vi64, vec![25, 33]);
+    }
+
+    #[tokio::test]
+    async fn maya_script_admits_with_authored_guide_routes() {
+        let (mut state, _rx, cleanup) = dungeon_progress_state().await;
+        let root = cleanup.0.clone();
+        let update = |name: &str, mutate: &dyn Fn(&mut serde_json::Value)| {
+            let path = root.join("data/config").join(name);
+            let mut value: serde_json::Value = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_else(|| serde_json::json!({}));
+            mutate(&mut value);
+            std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+        };
+        update("DungeonConfig.json", &|value| {
+            value["1000401"] = serde_json::json!({"_iID":1000401,"_iRoleCntLimit":1});
+        });
+        update("DungeonQuestConfig.json", &|value| {
+            for (index, id) in (1..=5).enumerate() {
+                value[id.to_string()] = serde_json::json!({
+                    "_iID":id,"_iDungeonID":1000401,"_iQuestID":index + 1
+                });
+            }
+        });
+        update("MapConfig.json", &|value| {
+            value["1000401"] = serde_json::json!({
+                "_iID":1000401,"_kName":[2],"_kResSceneEditorName":"map_maya","_iMapResourceID":501
+            });
+        });
+        update("NPCConfig.json", &|value| {
+            for id in [5300006, 5300056, 5300026, 5300052] {
+                value[id.to_string()] = serde_json::json!({
+                    "_iID":id,"_iNPCType":if id == 5300006 {1}else{2},"_iLevel":30,
+                    "_iAttribute":9002,"_iAI":20000001,"_iCamp":2,"_iElement":3,
+                    "_iRace":1,"_iSize":1,"_iDrop":900
+                });
+            }
+        });
+        update("BuffConfig.json", &|value| {
+            value["5301401"] = serde_json::json!({"_iID":5301401,"_iBuffID":53014,"_iTime":60000});
+        });
+        std::fs::write(
+            root.join("data/sceneeditor/map_maya.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "m_kBornPoints":[{"isDefault":true,"position":{"x":0.0,"y":0.0,"z":0.0},"direction":0.0}],
+                "m_kAllPoints":{
+                    "21":{"position":{"x":10.0,"y":0.0,"z":10.0},"direction":0.0},
+                    "26":{"position":{"x":20.0,"y":0.0,"z":20.0},"direction":0.0},
+                    "32":{"position":{"x":30.0,"y":0.0,"z":30.0},"direction":0.0},
+                    "34":{"position":{"x":40.0,"y":0.0,"z":40.0},"direction":0.0}
+                },
+                "m_kGuidePoints":{
+                    "25":{"pointList":[{"x":0.0,"y":0.0,"z":0.0},{"x":30.0,"y":0.0,"z":30.0}]},
+                    "33":{"pointList":[{"x":20.0,"y":0.0,"z":20.0},{"x":40.0,"y":0.0,"z":40.0}]}
+                },
+                "kNpcList":{}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+            root.join("data"),
+        ))));
+        let mut scene = state.scripted_catalog.get(1000401).unwrap().clone();
+        assert!(state.validate_scripted_scene(&scene));
+        assert_eq!(state.scripted_guide_ways(&scene, 1, false), Some(vec![25]));
+        assert_eq!(state.scripted_guide_ways(&scene, 4, false), Some(vec![33]));
+        assert_eq!(state.scripted_guide_ways(&scene, 5, true), Some(Vec::new()));
+
+        scene.steps[1].mechanics.guides = Some(vec![999]);
+        assert!(!state.validate_scripted_scene(&scene));
+    }
+
+    #[tokio::test]
+    async fn airship_script_admits_with_cannons_and_patrols() {
+        let (mut state, _rx, cleanup) = dungeon_progress_state().await;
+        let root = cleanup.0.clone();
+        let update = |name: &str, mutate: &dyn Fn(&mut serde_json::Value)| {
+            let path = root.join("data/config").join(name);
+            let mut value: serde_json::Value = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_else(|| serde_json::json!({}));
+            mutate(&mut value);
+            std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+        };
+        update("DungeonConfig.json", &|value| {
+            value["1000501"] =
+                serde_json::json!({"_iID":1000501,"_iRoleCntLimit":1,"_iLimitTime":60000});
+        });
+        update("DungeonQuestConfig.json", &|value| {
+            for id in 1..=6 {
+                value[id.to_string()] = serde_json::json!({
+                    "_iID":id,"_iDungeonID":1000501,"_iQuestID":id
+                });
+            }
+        });
+        update("MapConfig.json", &|value| {
+            value["1000501"] = serde_json::json!({
+                "_iID":1000501,"_kName":[2],"_kResSceneEditorName":"map_airship","_iMapResourceID":501
+            });
+        });
+        update("BuffConfig.json", &|value| {
+            value["5364501"] = serde_json::json!({"_iID":5364501,"_iBuffID":53645,"_iTime":60000});
+        });
+        update("NPCConfig.json", &|value| {
+            for npc in [
+                5300022, 5300031, 5300032, 5300033, 5300034, 5300035, 5300038, 5300061, 5300062,
+                5300063, 5300064, 5300065,
+            ] {
+                value[npc.to_string()] = serde_json::json!({
+                    "_iID":npc,"_iNPCType":2,"_iLevel":30,"_iInteractID":[5300006]
+                });
+            }
+            for npc in [
+                5300015, 5300018, 5300042, 5300043, 5300044, 5300045, 5300046, 5300047, 5300048,
+                5300049, 5300050, 5300053,
+            ] {
+                value[npc.to_string()] = serde_json::json!({
+                    "_iID":npc,"_iNPCType":1,"_iLevel":20,"_iAttribute":9002,
+                    "_iAI":20000001,"_iCamp":2,"_iElement":3,"_iRace":1,"_iSize":1,"_iDrop":900
+                });
+            }
+        });
+        update("NPCInteractConfig.json", &|value| {
+            value["5300006"] = serde_json::json!({"_iID":5300006,"_iStatusID":12});
+            for interaction in [
+                5300031, 5300032, 5300033, 5300034, 5300048, 5300049, 5300050, 5300051, 5300052,
+            ] {
+                value[interaction.to_string()] = serde_json::json!({"_iID":interaction});
+            }
+        });
+        update("GameplayStatusConfig.json", &|value| {
+            value["12"] = serde_json::json!({"_iID":12,"_iStatusType":10});
+        });
+        update("GameplayStatusButtonConfig.json", &|value| {
+            value["28"] = serde_json::json!({"_iID":28,"_iButtonFuncType":0,"_kAction":[["5004"]]});
+        });
+        update("ActionConfig.json", &|value| {
+            value["5004"] = serde_json::json!({"_iID":5004,"_iFunctionName":"QuitStatus"});
+        });
+        update("SkillConfig.json", &|value| {
+            value["5353001"] = serde_json::json!({
+                "_iID":5353001,"_iSkillID":5353001,"_iBasicType":1,"_iCD":500,
+                "_iActionTime":500,"_iDistanceMax":10000,"_iDmgType":1,"_kDamageParam1":[3000]
+            });
+        });
+        let mut points = serde_json::Map::new();
+        for (index, point) in [
+            22, 24, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 54, 55, 56, 57, 58,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            points.insert(
+                point.to_string(),
+                serde_json::json!({
+                    "position":{"x":index as f32 * 5.0,"y":0.0,"z":index as f32 * 5.0},
+                    "direction":0.0
+                }),
+            );
+        }
+        std::fs::write(
+            root.join("data/sceneeditor/map_airship.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "m_kBornPoints":[{"isDefault":true,"position":{"x":0.0,"y":0.0,"z":0.0},"direction":0.0}],
+                "m_kAllPoints":points,
+                "kPatrolList":[
+                    {"id":97,"pathPoints":[[100.0,20.0,100.0],[110.0,20.0,110.0],[120.0,20.0,120.0]]},
+                    {"id":95,"pathPoints":[[130.0,20.0,130.0],[140.0,20.0,140.0]]},
+                    {"id":96,"pathPoints":[[150.0,20.0,150.0],[160.0,20.0,160.0]]}
+                ],
+                "kNpcList":{}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+            root.join("data"),
+        ))));
+        let scene = state.scripted_catalog.get(1000501).unwrap().clone();
+        assert!(state.validate_scripted_scene(&scene));
+        assert_eq!(state.world_data.map(1000501).patrol_paths.len(), 3);
+
+        let mut missing_route = scene.clone();
+        missing_route.steps[1].fight[0].route = Some(999);
+        assert!(!state.validate_scripted_scene(&missing_route));
+        let mut missing_cannon_actor = scene.clone();
+        missing_cannon_actor.steps[1].actors.clear();
+        assert!(!state.validate_scripted_scene(&missing_cannon_actor));
+    }
+
+    #[tokio::test]
+    async fn scripted_cannon_boards_fires_and_tracks_patrol_ship_progress() {
+        const INSTANCE: i64 = 7002;
+        let (mut state, mut rx, cleanup) = dungeon_progress_state().await;
+        let root = cleanup.0.clone();
+        let update = |name: &str, mutate: &dyn Fn(&mut serde_json::Value)| {
+            let path = root.join("data/config").join(name);
+            let mut value: serde_json::Value = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_else(|| serde_json::json!({}));
+            mutate(&mut value);
+            std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+        };
+        update("NPCConfig.json", &|value| {
+            value["5300022"] = serde_json::json!({
+                "_iID":5300022,"_iNPCType":2,"_iLevel":30,"_iInteractID":[5300006]
+            });
+        });
+        update("NPCInteractConfig.json", &|value| {
+            value["5300006"] = serde_json::json!({"_iID":5300006,"_iStatusID":12});
+        });
+        update("GameplayStatusConfig.json", &|value| {
+            value["12"] = serde_json::json!({"_iID":12,"_iStatusType":10});
+        });
+        update("GameplayStatusButtonConfig.json", &|value| {
+            value["28"] = serde_json::json!({"_iID":28,"_iButtonFuncType":0,"_kAction":[["5004"]]});
+        });
+        update("ActionConfig.json", &|value| {
+            value["5004"] = serde_json::json!({"_iID":5004,"_iFunctionName":"QuitStatus"});
+        });
+        update("SkillConfig.json", &|value| {
+            value["5353001"] = serde_json::json!({
+                "_iID":5353001,"_iSkillID":5353001,"_iBasicType":1,"_iCD":500,
+                "_iActionTime":500,"_iDistanceMax":10000,"_iDmgType":1,"_kDamageParam1":[3000]
+            });
+        });
+        let path = root.join("data/sceneeditor/map_script.json");
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        document["kPatrolList"] = serde_json::json!([
+            {"id":97,"pathPoints":[[100.0,20.0,100.0],[110.0,20.0,110.0],[120.0,20.0,120.0]]}
+        ]);
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+            root.join("data"),
+        ))));
+        state.instance_scripts.insert(
+            INSTANCE,
+            InstanceScript {
+                scene: scripted::ScriptedScene {
+                    id: 1011301,
+                    name: "cannon".into(),
+                    steps: vec![scripted::ScriptedStep {
+                        quest: 1,
+                        stage: "cannon".into(),
+                        story: 0,
+                        complete: Vec::new(),
+                        ignore: Vec::new(),
+                        actors: vec![scripted::SceneActor {
+                            npc: 5300022,
+                            point: 20,
+                            buffs: Vec::new(),
+                            offset: [0.0, 0.0],
+                            companion: false,
+                        }],
+                        teleport_after: 0,
+                        fight: vec![scripted::FightSpawn {
+                            npc: 150003,
+                            point: 0,
+                            route: Some(97),
+                        }],
+                        mechanics: scripted::StepMechanics {
+                            cannon: Some(scripted::Cannon {
+                                interaction: 5300006,
+                                fire: 5353001,
+                            }),
+                            ..Default::default()
+                        },
+                        all: false,
+                        hold_after_ms: 0,
+                    }],
+                },
+                step: 0,
+                seen: HashSet::new(),
+                hold_until: None,
+                step_generation: 0,
+                step_started: false,
+                actors: scripted::SceneActors::new(),
+            },
+        );
+        {
+            let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+            role.scene = 1011301;
+            role.instance_id = INSTANCE;
+            role.scene_loading = false;
+            role.pos = [104.5, 0.0, 102.2];
+        }
+        state.start_script_step(INSTANCE);
+        let actor_uid = state.instance_scripts[&INSTANCE].actors.active()[0].uid as i64;
+        let ship_uid = state
+            .monsters
+            .values()
+            .find(|unit| unit.instance_id == INSTANCE)
+            .unwrap()
+            .uid;
+        assert!(state.scripted_flights.contains_key(&ship_uid));
+        assert!(state.monsters[&ship_uid].scripted_idle);
+        assert!(state.entity_always_visible(1011301, INSTANCE, aoi::Entity::Monster(ship_uid)));
+        state.advance_scripted_flights(crate::now_ms() + 20_000);
+        state.advance_scripted_flights(crate::now_ms() + 40_000);
+        assert_eq!(state.monsters[&ship_uid].pos, [120.0, 20.0, 120.0]);
+
+        let _ = chat_outputs(&mut rx);
+        let request = NpcInteractionReq {
+            npc_uid: actor_uid,
+            interaction_id: 5300006,
+            ..Default::default()
+        };
+        state.npc_interact(1, &request.encode_to_vec());
+        assert!(state.scripted_cannons.contains_key(&1));
+        let outputs = chat_outputs(&mut rx);
+        assert!(outputs.iter().any(|(id, _)| *id == msg_id::NPC_INTERACTION));
+        assert!(outputs.iter().any(|(id, _)| {
+            *id == war_projectiles::MSG_INTERACT_CHANGE_NTF
+                && ro3_proto::romsg::InteractChangeNtf::decode(
+                    outputs
+                        .iter()
+                        .find(|(candidate, _)| candidate == id)
+                        .unwrap()
+                        .1
+                        .as_slice(),
+                )
+                .unwrap()
+                .data_info
+                .unwrap()
+                .e_type
+                    == ro3_proto::romsg::interact_info::EState::UpperCannon as i32
+        }));
+
+        assert!(state.scripted_cannon_action(
+            1,
+            &ro3_proto::romsg::UseInteractActionReq {
+                button_id: 28,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        ));
+        assert!(!state.scripted_cannons.contains_key(&1));
+        state.npc_interact(1, &request.encode_to_vec());
+        assert!(state.scripted_cannons.contains_key(&1));
+
+        let _ = chat_outputs(&mut rx);
+        let role_id = state.sessions[&1].role.as_ref().unwrap().row.id;
+        state.cast_skill(
+            1,
+            &CastSkillReq {
+                skill_id: 5353001,
+                op_unit_id: role_id,
+                targets_id: vec![999_999],
+                target_pos: Some(ro3_proto::romsg::Vec3 {
+                    x: 300.0,
+                    y: 240.0,
+                    z: 450.0,
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        );
+        assert!(state.pending_swings.is_empty());
+        let outputs = chat_outputs(&mut rx);
+        assert!(outputs.iter().any(|(id, body)| {
+            *id == msg_id::USE_SKILL
+                && ro3_proto::romsg::CastSkillRsp::decode(body.as_slice())
+                    .unwrap()
+                    .result
+                    == 0
+        }));
+
+        assert!(state.scripted_cannon_action(
+            1,
+            &ro3_proto::romsg::UseInteractActionReq {
+                button_id: 28,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        ));
+        state.npc_interact(1, &request.encode_to_vec());
+        let _ = chat_outputs(&mut rx);
+        state.cast_skill(
+            1,
+            &CastSkillReq {
+                skill_id: 5353001,
+                op_unit_id: role_id,
+                targets_id: vec![999_999],
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        );
+        let outputs = chat_outputs(&mut rx);
+        assert!(outputs.iter().any(|(id, body)| {
+            *id == msg_id::USE_SKILL
+                && ro3_proto::romsg::CastSkillRsp::decode(body.as_slice())
+                    .unwrap()
+                    .result
+                    == 3012
+        }));
+
+        {
+            let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+            role.skill_cds.clear();
+            role.skill_mode_cds.clear();
+            role.skill_cd_starts.clear();
+            role.skill_mode_cd_starts.clear();
+        }
+        state.cast_skill(
+            1,
+            &CastSkillReq {
+                skill_id: 5353001,
+                op_unit_id: role_id,
+                targets_id: vec![ship_uid],
+                target_pos: Some(ro3_proto::romsg::Vec3 {
+                    x: state.monsters[&ship_uid].pos[0],
+                    y: state.monsters[&ship_uid].pos[1],
+                    z: state.monsters[&ship_uid].pos[2],
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        );
+        assert_eq!(state.pending_swings.len(), 1);
+        let outputs = chat_outputs(&mut rx);
+        assert!(outputs.iter().any(|(id, body)| {
+            *id == msg_id::USE_SKILL
+                && ro3_proto::romsg::CastSkillRsp::decode(body.as_slice())
+                    .unwrap()
+                    .result
+                    == 0
+        }));
+
+        state.kill_monster(ship_uid, crate::now_ms());
+        let outputs = chat_outputs(&mut rx);
+        assert!(outputs.iter().any(|(id, body)| {
+            *id == msg_id::DUNGEON_BASE_INFO
+                && ro3_proto::romsg::DungeonBaseInfoNotify::decode(body.as_slice())
+                    .unwrap()
+                    .vars
+                    .iter()
+                    .any(|var| var.var_id == 10003 && var.vi64 == vec![1, 1])
+        }));
+        assert!(!state.scripted_cannons.contains_key(&1));
+        assert!(!state.scripted_flights.contains_key(&ship_uid));
+        assert!(state.pending_dungeon_completions.contains(&INSTANCE));
     }
 
     #[tokio::test]

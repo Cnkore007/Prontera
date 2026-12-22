@@ -37,7 +37,7 @@
 | 入站 `routes.Map` 注册 | 508 | 339 个协议常量、357 个分发匹配臂 | 两套路由组织方式不同，数量不是一一对应 |
 | 协议 `.proto` | 147 | 147 | Prontera 的协议覆盖面较完整 |
 | 配置表类型 | 307 | 动态 JSON/TSV 读取 | 配置组织方式不同 |
-| 自动化测试证据 | 1,731 个 `[Fact]` / `[Theory]` | 1,085 个通过用例 | 上游还有 LoadTest、Bot、Setup、Patcher 测试项目 |
+| 自动化测试证据 | 1,731 个 `[Fact]` / `[Theory]` | 1,099 个通过用例 | 上游还有 LoadTest、Bot、Setup、Patcher 测试项目 |
 | SQLite Schema | v9 | v58 | 迁移策略和表拆分不同，版本号不可直接比较 |
 
 ## 分系统对比
@@ -53,7 +53,7 @@
 | 生活职业与 Bonus Time | 职业、配方、采集、称号、活力、魔法食物、AFK | 职业、锻造、采集/小游戏、称号/技能修正、活力药剂、魔法食物、季节重置、Bonus Time | 主路径覆盖；Type 35 同样明确排除 |
 | 任务、日常、活动 | 47 个 NewActivity 行、任务域、活动通行证、月卡、抽卡、探索、Journey、Season Eve 等 | 任务子集、每日/每周、七日签到、阶段/成长、MVP、Rift、Mock 壳 | 部分覆盖；大量活动系统缺失 |
 | 普通副本与匹配 | 单人/组队实例、匹配、统计、义务结算、Phantom/Valhalla/Realm/Tower/Training | 单人/组队实例、匹配、波次、统计、脚本化子集 | 部分覆盖；Tower、Valhalla、Realm、Training 缺失 |
-| 脚本化剧情副本 | 12 个重建场景及 Ride、Cannon、Companion、Raid Trials 等 | 12 个目录场景中 9 个进入目录；seek/shelter/slide/shuffle 等子集 | 部分覆盖；guides/cannon/companions/ride-drive 仍阻塞 |
+| 脚本化剧情副本 | 12 个重建场景及 Ride、Cannon、Companion、Raid Trials 等 | 12 个目录场景中 11 个进入目录；guides、cannon、飞船巡航、seek/shelter/slide/shuffle 等子集 | 部分覆盖；companions/ride-drive 仍阻塞 |
 | OnePiece / Rift | 公共地图、队伍 ready check、私有 Boss、奖励与 tracker | 公共石柱、轮次、ready check、私有房间、超时/团灭、持久化奖励 | 主路径覆盖；三客户端加密 E2E 待补 |
 | Mock Battle / Survivor | Mock 40v40、Survivor 职业/观战/商店/遭遇/周任务 | Mock 仅活动阶段、报名、取消和 5070 资料壳；Survivor 缺失 | Mock 部分覆盖；Survivor 缺失 |
 | Ilmata / Guild Challenge | 管理、单/多场景、Whale、Melody 90%/30%、ChaosCourt、剧情与拍卖 | 管理、单场景、Whale 迁移/鲸背、Melody 90% Harp、个人奖励 | 部分覆盖；30% 音符、声刃、水墙/漩涡、ChaosCourt、剧情/拍卖缺失 |
@@ -79,6 +79,15 @@
 | 场景可见性、社交 owner cache、UserData/Mail 所有权修复 | `World.Visibility.cs`、`SocialOwnerCache.cs`、`UserDataService.cs` | 部分具备同类机制，未按最新语义对齐 |
 | Adventure、Festival、Prontera Defense、NewActivity 调整 | 对应 ActivityService | 多数系统缺失 |
 | Loop lane profiling 与服务器指标扩展 | `LoopProfileLog.cs`、`ServerMetrics.cs` | 有基础指标，缺少对应循环剖析 |
+
+## 本轮追平增量
+
+- 按上游 `SceneEditorGuides` 解析 `m_kGuidePoints`，保留路线 ID、点序和有效路径。
+- 按 `ScriptedDungeonService.GuideWays.cs` 实现 dungeon var 10021：30401 快照、步骤 30404、通关空列表清理，以及无逐步骤路线场景的全路线默认值。
+- `1000401 Maya's nest` 进入脚本目录并通过实际准入测试；`1000301` 的 guides 前置条件已就绪，仍等待 ride/drive 与续关。
+- 按 `SceneEditorGuides.Patrols` 解析 `kPatrolList`，飞船从路线首点生成并按模板速度巡航。
+- 按 `RaidTrialsService.Cannon.cs` 接入 CommonCannon 的 32702/32703/31102、远程目标与冷却校验、普通战斗伤害、远程 AOI 与 dungeon var 10003。
+- `1000501 Airship` 进入脚本目录并通过实际准入、登炮/离炮、开火、巡航与击杀进度测试。
 
 ## Service 根覆盖统计
 
@@ -110,7 +119,7 @@
 ## 优先建议
 
 1. **先对齐最新 Ilmata 增量**：Opening Movement、声刃、水墙/漩涡、ChaosCourt，直接缩小与当前上游的可见差距。
-2. **补脚本副本基础能力**：guides → cannon → companions → ride/drive，可同时解锁多个失败关闭场景。
+2. **补脚本副本基础能力**：companions → ride/drive，可同时解锁多个失败关闭场景。
 3. **补 Mock Battle 与 Survivor**：从当前 Mock 壳进入真实战场生成、计分、结算和奖励。
 4. **补经济闭环**：玩家交易、摊位、普通拍卖和礼物码，优先于新的外围活动。
 5. **补宠物/坐骑/图腾/时装**：这些是角色养成和客户端展示的主要缺口。
@@ -119,5 +128,5 @@
 ## 验证边界
 
 - 本报告是源码级对比，没有在当前机器上运行 ro3emu 的完整 .NET 测试套件，也没有进行官方客户端实测。
-- Prontera 侧已验证：Debug/Release 各 1,085 个测试通过、严格 Clippy 零警告、加密 E2E 通过并记录 25 条 kill receipts。
+- Prontera 侧已验证：Debug/Release 各 1,099 个测试通过、严格 Clippy 零警告、加密 E2E 通过并记录 25 条 kill receipts。
 - 上游大量规则标有 **(inferred)**；其文档也明确说明许多行为未经过原生客户端验证。因此本报告比较的是两套服务端实现，不是原服行为认证。
