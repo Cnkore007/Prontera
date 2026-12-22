@@ -83,7 +83,8 @@
 - [x] 脚本化 shelter：3120702 的 Cleansing Light 已接入，按上游每 20 秒周期、首次 10 秒预警、预警后 4 秒攻击；预警发送 4370002 并让 Boss busy， strike 只命中不在 Pyramid 阴影内的已加载存活成员。阴影采用 boss→cover 后方、全宽 1.5 米、深度 6 米几何；步骤清理/离场取消时钟，Boss 缺失停止循环。36 个脚本测试与 1 个 LoopState 集成测试覆盖解析、校验、几何、时钟、busy、遮挡与暴露命中。
 - [x] 脚本化 guides 路线：解析 `m_kGuidePoints` 与 `guides.routes`，按上游在 30401/30404 同步 dungeon var 10021，步骤切换显示当前路线、通关发送空列表；无逐步骤路线的单人场景默认显示全部路线。1000401 已进入目录并通过实际准入测试，1000301 的 guides 前置条件已就绪。
 - [x] 脚本化 cannon：解析 `cannon.interaction/fire` 与 `kPatrolList`，接入 CommonCannon 的 32702/32703/31102、远程目标与冷却校验、普通战斗伤害、飞船巡航、远程 AOI 和 dungeon var 10003 进度。1000501 已进入目录并通过实际准入与运行时测试。
-- [ ] 其余脚本机制（ride/drive、companions）、raid trial、塔；含未支持机制的 actor 场景继续失败关闭。逐场景状态、依赖与建议顺序见 [SCRIPTED_GAPS.md](SCRIPTED_GAPS.md)。
+- [x] 脚本化 ride/drive 与续关：按上游 `RideRoute` 实现路线长度、插值、leg 与晚 tick 拐点；接入 alone 清 buff/新 UID 重显、150% speed、Vehicle 座位、3C、carry、换座、驾驶朝向、区域线段采样、下车延迟和 `continuesTo` 默认 3000 ms 续关。1000301 已进入目录并通过实际准入与运行时测试。
+- [ ] 其余脚本机制（companions）、raid trial、塔；含未支持机制的 actor 场景继续失败关闭。逐场景状态、依赖与建议顺序见 [SCRIPTED_GAPS.md](SCRIPTED_GAPS.md)。
 
 ### 公会基础
 

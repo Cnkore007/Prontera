@@ -16,7 +16,9 @@ HTTP 登录与运维接口 · MicroGate · GameGate · 权威世界循环 · SQL
 
 > 本仓库仅包含服务端源码、测试与本地化脚手架，**不包含**官方客户端、美术资源、配置表导出、密钥文件、运行数据库或任何游戏原文/译文。
 
-## ✨ v0.0.3 亮点
+## ✨ 当前亮点
+
+本分支在 `v0.0.3` 基础上继续补齐上游玩法，保留该版本的反馈修复与仓库工作流。
 
 - **12 个 crate** 组成模块化 Rust workspace，输出 `prontera-server` 与 `prontera-bot`。
 - **v0.0.2 反馈修复**：公会创建按 `GuildCreateCostShow` 扣费，队伍标记支持 10 槽同步与重连恢复，野外 MVP 简报补齐全部配置 MVP 和复活倒计时。
@@ -24,7 +26,7 @@ HTTP 登录与运维接口 · MicroGate · GameGate · 权威世界循环 · SQL
 - **OnePiece / Rift** 权威运行时：公共地图石柱、ready check、私有 Boss 房间、超时/团灭与持久化奖励。
 - **Ilmata / Guild Challenge**：公会管理、单场景战斗、Whale 跨场景迁移、鲸背战斗与 Melody 90% Harp/Lope。
 - **Bonus Time 与生活职业**：野外计时、奖励池、配方学习、锻造、称号与技能修正。
-- **脚本化副本 11/12**：补齐 seek、shelter、slide/shuffle、guides、cannon、飞船巡航与远程 AOI。
+- **脚本化副本 12/12 目录接入**：补齐 seek、shelter、slide/shuffle、guides、cannon、飞船巡航、远程 AOI、ride/drive 与场景续关；1022001 仍在 companion 准入阶段关闭。
 - **新手首章闭环**：`101000 → 102016` 共 24 个任务，覆盖首次转职 `1000 → 1100`。
 - **Schema v58**：启动自动迁移；升级前请备份 `prontera.db`。详见 [CHANGELOG.md](CHANGELOG.md)。
 

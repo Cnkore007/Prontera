@@ -88,6 +88,11 @@ use ro3_proto::romsg::{
     UserLoginReconnectRsp, Vec3, WalkReq, WatchState,
 };
 use ro3_proto::romsg::{item_attr_value::Val as ItemAttrVal, EnchantAttr};
+#[cfg(test)]
+use ro3_proto::romsg::{
+    AoIInfoTotal, Change3CNtf, ChangeVehicleSeatReq, ChangeVehicleSeatRes, InteractChangeNtf,
+    SyncVehicleReq, UseInteractActionReq, UseInteractActionRes,
+};
 use ro3_proto::romsg::{ImsdkUserSigRsp, JoinChatChannelReq, JoinChatChannelRsp};
 use scripted::{dispatch_atomic, MechanicsEffect};
 use tokio::sync::{mpsc, oneshot};
@@ -140,6 +145,7 @@ pub mod rift;
 pub mod router;
 pub mod scripted;
 mod scripted_cannons;
+mod scripted_rides;
 #[cfg(test)]
 mod scripted_seek_tests;
 pub mod shop;
@@ -1954,6 +1960,8 @@ struct LoopState {
     scripted_mechanics: scripted::MechanicsRuntime,
     scripted_cannons: HashMap<u64, scripted_cannons::CannonSeat>,
     scripted_flights: HashMap<i64, scripted_cannons::Flight>,
+    scripted_rides: HashMap<i64, scripted_rides::RideRun>,
+    scripted_ride_seats: HashMap<u64, scripted_rides::RideSeat>,
     /// Scenes whose authored spawn groups have been deployed (once per process).
     spawned_scenes: HashSet<i64>,
     /// The spawn points a group holds in a scene (`SpawnState.UsedPoints`), so a
@@ -2117,6 +2125,8 @@ impl LoopState {
             scripted_mechanics: scripted::MechanicsRuntime::default(),
             scripted_cannons: HashMap::new(),
             scripted_flights: HashMap::new(),
+            scripted_rides: HashMap::new(),
+            scripted_ride_seats: HashMap::new(),
             spawned_scenes: HashSet::new(),
             spawn_used: HashMap::new(),
             monster_serial: 0,
@@ -3046,10 +3056,14 @@ impl LoopState {
                 self.guild_vehicle_use(session_id, &body).await?
             }
             war_vehicles::MSG_CHANGE_VEHICLE_SEAT => {
-                self.change_vehicle_seat(session_id, &body).await?
+                if !self.scripted_ride_change_seat(session_id, &body) {
+                    self.change_vehicle_seat(session_id, &body).await?
+                }
             }
             war_vehicles::MSG_USE_INTERACT_ACTION => {
-                if self.scripted_cannon_action(session_id, &body) {
+                if self.scripted_ride_action(session_id, &body) {
+                    // Scripted vehicle leave button.
+                } else if self.scripted_cannon_action(session_id, &body) {
                     // Scripted CommonCannon leave button.
                 } else if self.guild_challenge_cannon_action(session_id) {
                     // Whale CommonCannon leave button.
@@ -3059,7 +3073,11 @@ impl LoopState {
                     self.use_interact_action(session_id, &body).await?;
                 }
             }
-            war_vehicles::MSG_SYNC_VEHICLE_REQ => self.sync_vehicle_face(session_id, &body).await?,
+            war_vehicles::MSG_SYNC_VEHICLE_REQ => {
+                if !self.scripted_ride_sync_face(session_id, &body) {
+                    self.sync_vehicle_face(session_id, &body).await?
+                }
+            }
             guild_market::MSG_MARKET_BOOTH => {
                 self.guild_market_request(session_id, guild_market::MSG_MARKET_BOOTH, &body)
                     .await?
@@ -4477,6 +4495,7 @@ impl LoopState {
         let new_pos = [pos.x, pos.y, pos.z];
         let now = std::time::Instant::now();
         let mode = self.config.walk_check;
+        let ride_driver = self.scripted_ride_controls_walk(session_id);
         let outcome = {
             let nav = {
                 let Some(role) = self
@@ -4494,7 +4513,7 @@ impl LoopState {
                 if role.dead || role.control.forbid_move {
                     return;
                 }
-                if mode == WalkCheck::Off {
+                if mode == WalkCheck::Off || ride_driver {
                     None
                 } else {
                     self.world_data.map(role.scene).nav.clone()
@@ -4507,6 +4526,9 @@ impl LoopState {
             let Some(role) = session.role.as_mut() else {
                 return;
             };
+            if ride_driver && !new_pos.iter().all(|value| value.is_finite()) {
+                return;
+            }
             if let Some(carry) = role.allowance.carry {
                 let now_ms = now_ms();
                 if carry.predates(new_pos, now_ms) {
@@ -4522,7 +4544,7 @@ impl LoopState {
             } else {
                 role.speed_cm
             };
-            let checked = if mode == WalkCheck::Off {
+            let checked = if mode == WalkCheck::Off || ride_driver {
                 Ok(0.0)
             } else {
                 walk::check_walk(
@@ -5187,6 +5209,11 @@ impl LoopState {
     fn validate_scripted_scene(&self, scene: &scripted::ScriptedScene) -> bool {
         let data = self.world_data.data();
         let map = self.world_data.map(scene.id);
+        if scene.continues_to > 0
+            && (scene.continues_to == scene.id || !self.world_data.map_is_valid(scene.continues_to))
+        {
+            return false;
+        }
         for step in &scene.steps {
             if !data.table("DungeonQuestConfig").values().any(|row| {
                 ro3_data::int(row, "_iDungeonID") == scene.id
@@ -5266,6 +5293,12 @@ impl LoopState {
                     return false;
                 }
             }
+            if let Some(ride) = step.mechanics.ride {
+                if !scripted_rides::validate_scripted_ride(data.as_ref(), &map, &step.actors, ride)
+                {
+                    return false;
+                }
+            }
             let resolver = scripted::LoopActorResolver {
                 world_data: self.world_data.as_ref(),
                 scene: scene.id,
@@ -5317,12 +5350,17 @@ impl LoopState {
     }
 
     fn start_script_step(&mut self, instance_id: i64) {
+        if self
+            .instance_scripts
+            .get(&instance_id)
+            .is_some_and(|script| script.step_started)
+        {
+            return;
+        }
+        self.exit_scripted_rides_for_instance(instance_id);
         let Some(script) = self.instance_scripts.get(&instance_id) else {
             return;
         };
-        if script.step_started {
-            return;
-        }
         let Some(step) = script.scene.steps.get(script.step).cloned() else {
             return;
         };
@@ -5753,6 +5791,18 @@ impl LoopState {
     }
 
     fn advance_script_instance(&mut self, instance_id: i64) {
+        self.advance_script_instance_with_carrier(instance_id, None, false);
+    }
+
+    fn advance_script_instance_with_carrier(
+        &mut self,
+        instance_id: i64,
+        carrier_uid: Option<u64>,
+        ride_complete: bool,
+    ) {
+        if self.scripted_rides.contains_key(&instance_id) {
+            return;
+        }
         let Some(script) = self.instance_scripts.get(&instance_id) else {
             return;
         };
@@ -5777,28 +5827,44 @@ impl LoopState {
         if !done {
             return;
         }
+        let hold_until = script.hold_until;
+        let next = script.step + 1;
+        let scene = script.scene.id;
+        let scene_len = script.scene.steps.len();
+        let continue_after_ms = script.scene.continue_after_ms();
+        let generation = script.step_generation.wrapping_add(1);
+        if !ride_complete && step.mechanics.ride.is_some() {
+            let carrier_uid = carrier_uid.or_else(|| {
+                self.scripted_ride_seats
+                    .values()
+                    .filter_map(|seat| (seat.instance_id == instance_id).then_some(seat.actor_uid))
+                    .min()
+            });
+            if self.try_start_scripted_ride(instance_id, carrier_uid) {
+                return;
+            }
+        }
         if step.hold_after_ms > 0 {
-            if script.hold_until.is_none() {
+            if hold_until.is_none() {
                 self.instance_scripts
                     .get_mut(&instance_id)
                     .unwrap()
                     .hold_until = Some(now_ms().saturating_add(step.hold_after_ms));
                 return;
             }
-            if now_ms() < script.hold_until.unwrap_or(0) {
+            if now_ms() < hold_until.unwrap_or(0) {
                 return;
             }
         }
-        let next = script.step + 1;
-        let scene = script.scene.id;
-        let scene_len = script.scene.steps.len();
-        let continue_after_ms = script.scene.continue_after_ms();
-        let generation = script.step_generation.wrapping_add(1);
         self.instance_scripts
             .get_mut(&instance_id)
             .unwrap()
             .step_generation = generation;
-        let continuation_target = Self::scripted_continuation_target(scene);
+        let continuation_target = if scene_script.continues_to > 0 {
+            Some(scene_script.continues_to)
+        } else {
+            Self::scripted_continuation_target(scene)
+        };
         self.exit_scripted_cannons_for_instance(instance_id);
         self.clear_scripted_flights(instance_id);
         self.clear_scripted_mechanics_instance(instance_id, scene);
@@ -5900,6 +5966,9 @@ impl LoopState {
         trigger_id: i64,
         pos: [f32; 3],
     ) {
+        if self.scripted_rides.contains_key(&instance_id) {
+            return;
+        }
         let Some(script) = self.instance_scripts.get(&instance_id) else {
             return;
         };
@@ -5927,6 +5996,7 @@ impl LoopState {
     }
 
     fn script_player_moved(&mut self, session_id: u64) {
+        self.scripted_ride_player_moved(session_id);
         self.guild_challenge_player_moved(session_id);
         let Some((instance_id, role_id, pos)) = self
             .sessions
@@ -6274,6 +6344,7 @@ impl LoopState {
         self.scenes.entry(scene).or_default().insert(session_id);
         self.aoi.remove(&session_id);
         self.sync_aoi(session_id, false);
+        self.send_scripted_ride_states(session_id);
         self.send_name_boards(session_id);
         self.send_one_piece_map(session_id);
         for peer in peers {
@@ -6307,6 +6378,7 @@ impl LoopState {
     ) {
         self.rift_leave(session_id, instance_id);
         self.exit_scripted_cannon(session_id);
+        self.exit_scripted_ride(session_id);
         if !preserve_guild_challenge {
             self.guild_challenge_leave(session_id, instance_id);
         }
@@ -6377,6 +6449,7 @@ impl LoopState {
     fn cleanup_instance_monsters(&mut self, instance_id: i64) {
         self.exit_guild_challenge_cannons_for_run(instance_id);
         self.exit_scripted_cannons_for_instance(instance_id);
+        self.exit_scripted_rides_for_instance(instance_id);
         self.clear_scripted_flights(instance_id);
         self.whale_back.remove(&instance_id);
         if let Some(scene) = self
@@ -7578,6 +7651,7 @@ impl LoopState {
 
     async fn tick_scripted_instances(&mut self) {
         let now = now_ms();
+        self.advance_scripted_rides(now);
         self.advance_scripted_flights(now);
         let continuations = self.scripted_mechanics.due_continuations(now);
         for continuation in continuations {
@@ -9508,6 +9582,7 @@ impl LoopState {
         self.last_combat_ms.insert(target_role_id, now_ms());
         if dead {
             self.exit_scripted_cannon(target_session);
+            self.exit_scripted_ride(target_session);
             self.cancel_gathering(target_session, true);
             if let Some(state) = self.wild_afk.get_mut(&target_role_id) {
                 state.suspend_at_transition(now_ms());
@@ -11798,6 +11873,12 @@ impl LoopState {
                 self.send_game(session_id, msg_id::NPC_INTERACTION, &result.response);
                 if result.response.result == 0 {
                     if result.active.is_some() {
+                        self.board_scripted_ride(
+                            session_id,
+                            role.instance_id,
+                            req.npc_uid as u64,
+                            req.interaction_id,
+                        );
                         let reaction = self
                             .instance_scripts
                             .get(&role.instance_id)
@@ -11820,7 +11901,11 @@ impl LoopState {
                             }
                         }
                     }
-                    self.complete_scripted_interaction(role.instance_id, req.interaction_id);
+                    self.complete_scripted_interaction(
+                        role.instance_id,
+                        req.interaction_id,
+                        Some(req.npc_uid as u64),
+                    );
                     if let Some(message) = result.message {
                         self.script_trigger(
                             role.instance_id,
@@ -11881,7 +11966,7 @@ impl LoopState {
             return;
         }
         if role.instance_id != 0 {
-            self.complete_scripted_interaction(role.instance_id, req.interaction_id);
+            self.complete_scripted_interaction(role.instance_id, req.interaction_id, None);
         }
         let Some((scene, point)) = travel else {
             return;
@@ -21862,6 +21947,7 @@ impl LoopState {
         let eligible = self.eligible_for_grace(session_id);
         self.cancel_gathering(session_id, false);
         self.exit_scripted_cannon(session_id);
+        self.exit_scripted_ride(session_id);
         if !eligible {
             let checkpoint = self
                 .sessions
@@ -31201,6 +31287,408 @@ mod tests {
         (state, rx, cleanup)
     }
 
+    async fn scripted_ride_state() -> (LoopState, mpsc::Receiver<ro3_net::Outbound>, TestRoot) {
+        let (mut state, rx, cleanup) = dungeon_progress_state().await;
+        let root = cleanup.0.clone();
+        let update = |name: &str, value: serde_json::Value| {
+            std::fs::write(
+                root.join("data/config").join(name),
+                serde_json::to_vec(&value).unwrap(),
+            )
+            .unwrap();
+        };
+        update(
+            "DungeonConfig.json",
+            serde_json::json!({
+                "1000301": {"_iID":1000301,"_iDungeonType":1,"_iGamePlayType":6,"_iRoleCntLimit":1},
+                "1000401": {"_iID":1000401,"_iDungeonType":1,"_iGamePlayType":6,"_iRoleCntLimit":1}
+            }),
+        );
+        update(
+            "DungeonQuestConfig.json",
+            serde_json::json!({
+                "1": {"_iID":1,"_iDungeonID":1000301,"_iQuestID":1},
+                "3": {"_iID":3,"_iDungeonID":1000301,"_iQuestID":3},
+                "4": {"_iID":4,"_iDungeonID":1000301,"_iQuestID":4},
+                "5": {"_iID":5,"_iDungeonID":1000301,"_iQuestID":5}
+            }),
+        );
+        update(
+            "MapConfig.json",
+            serde_json::json!({
+                "1000301": {"_iID":1000301,"_kName":[2],"_kResSceneEditorName":"map_script","_iMapResourceID":501},
+                "1000401": {"_iID":1000401,"_kName":[2],"_kResSceneEditorName":"map_script","_iMapResourceID":501}
+            }),
+        );
+        update(
+            "NPCConfig.json",
+            serde_json::json!({
+                "5300041": {"_iID":5300041,"_iNPCType":2,"_iLevel":30,"_iCamp":1,"_kName":[1],"_iInteractID":[5300028]},
+                "5300005": {"_iID":5300005,"_iNPCType":2,"_iLevel":30,"_iCamp":1,"_kName":[1],"_iInteractID":[5300005,5300009,5300015],"_iNPCSubType":103,"_iSubTypeValue":1,"_iUnitID":500},
+                "5300055": {"_iID":5300055,"_iNPCType":2,"_iLevel":30,"_iCamp":1,"_kName":[1],"_iInteractID":[5300010]}
+            }),
+        );
+        update(
+            "UnitConfig.json",
+            serde_json::json!({"500": {"_iID":500,"_fSpeed":500.0}}),
+        );
+        update(
+            "NPCInteractConfig.json",
+            serde_json::json!({
+                "5300005": {"_iID":5300005,"_iStatusID":3,"_iStatusLocation":1,"_iEXECAction":[210,5300005]},
+                "5300015": {"_iID":5300015,"_iStatusID":3,"_iStatusLocation":2},
+                "5300009": {"_iID":5300009,"_iEXECAction":[210,5300009]},
+                "5300028": {"_iID":5300028,"_iEXECAction":[210,5300028]},
+                "5300010": {"_iID":5300010,"_iEXECAction":[210,5300010]}
+            }),
+        );
+        update(
+            "GameplayStatusConfig.json",
+            serde_json::json!({"3": {"_iID":3,"_iStatusType":3}}),
+        );
+        update(
+            "VehicleConfig.json",
+            serde_json::json!({"1": {"_iID":1,"_kSeats":[5300005,5300006]}}),
+        );
+        update(
+            "VehicleSeatConfig.json",
+            serde_json::json!({
+                "5300005": {"_iID":5300005,"_iType":0,"_iChange3C":9,"_kGameplayBtnId":[26]},
+                "5300006": {"_iID":5300006,"_iType":1,"_iChange3C":10,"_kGameplayBtnId":[26]}
+            }),
+        );
+        update(
+            "GameplayStatusButtonConfig.json",
+            serde_json::json!({
+                "26": {"_iID":26,"_iButtonFuncType":0,"_kAction":[[5004]]}
+            }),
+        );
+        update(
+            "ActionConfig.json",
+            serde_json::json!({"5004": {"_iID":5004,"_iFunctionName":"QuitStatus"}}),
+        );
+        update(
+            "BuffConfig.json",
+            serde_json::json!({
+                "5301401": {"_iID":5301401,"_iBuffID":53014,"_iTime":60000},
+                "5365201": {"_iID":5365201,"_iBuffID":53652,"_iTime":60000},
+                "5365301": {"_iID":5365301,"_iBuffID":53653,"_iTime":60000},
+                "5365401": {"_iID":5365401,"_iBuffID":53654,"_iTime":60000}
+            }),
+        );
+        std::fs::write(
+            root.join("data/sceneeditor/map_script.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "m_kBornPoints": [{"isDefault":true,"position":{"x":0.0,"y":0.0,"z":0.0},"direction":0.0}],
+                "m_kAllPoints": {
+                    "23": {"position":{"x":0.0,"y":0.0,"z":5.0},"direction":0.0},
+                    "29": {"position":{"x":0.0,"y":0.0,"z":0.0},"direction":0.0},
+                    "27": {"position":{"x":5.0,"y":0.0,"z":5.0},"direction":0.0},
+                    "31": {"position":{"x":25.0,"y":0.0,"z":0.0},"direction":90.0}
+                },
+                "m_kGuidePoints": {
+                    "26": {"pointList":[{"x":0.0,"y":0.0,"z":0.0},{"x":1.0,"y":0.0,"z":0.0}]},
+                    "33": {"pointList":[{"x":0.0,"y":0.0,"z":0.0},{"x":1.0,"y":0.0,"z":0.0}]},
+                    "34": {"pointList":[{"x":0.0,"y":0.0,"z":0.0},{"x":1.0,"y":0.0,"z":0.0}]},
+                    "35": {"pointList":[{"x":0.0,"y":0.0,"z":0.0},{"x":10.0,"y":0.0,"z":0.0}]},
+                    "36": {"pointList":[{"x":10.0,"y":0.0,"z":0.0},{"x":30.0,"y":0.0,"z":0.0}]}
+                },
+                "m_kRegins": {
+                    "31": {"center":{"x":25.0,"y":0.0,"z":0.0},"width":4.0,"length":4.0,"shapeType":2,"direction":0.0}
+                },
+                "kNpcList": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+            root.join("data"),
+        ))));
+        state.config.walk_check = WalkCheck::Enforce;
+        (state, rx, cleanup)
+    }
+
+    fn install_scripted_ride_step(state: &mut LoopState, step_index: usize) -> u64 {
+        const INSTANCE: i64 = 9100;
+        let scene = state.scripted_catalog.get(1000301).unwrap().clone();
+        state.instance_scripts.insert(
+            INSTANCE,
+            InstanceScript {
+                scene,
+                step: step_index,
+                seen: HashSet::new(),
+                hold_until: None,
+                step_generation: 0,
+                step_started: false,
+                actors: scripted::SceneActors::new(),
+            },
+        );
+        {
+            let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
+            role.scene = 1000301;
+            role.row.scene_entry = 1000301;
+            role.instance_id = INSTANCE;
+            role.scene_loading = false;
+            role.pos = [1.0, 0.0, 0.0];
+            role.face = 90.0;
+        }
+        state.scenes.entry(1000301).or_default().insert(1);
+        state.start_script_step(INSTANCE);
+        state.instance_scripts[&INSTANCE]
+            .actors
+            .active()
+            .iter()
+            .find(|actor| actor.npc() == 5300005)
+            .unwrap()
+            .uid
+    }
+
+    #[tokio::test]
+    async fn deniro_script_admits_with_ride_drive_and_continuation() {
+        let (state, _rx, _cleanup) = scripted_ride_state().await;
+        let scene = state.scripted_catalog.get(1000301).unwrap();
+        assert!(state.validate_scripted_scene(scene));
+        assert_eq!(scene.continues_to, 1000401);
+        assert_eq!(scene.continue_after_ms(), 3_000);
+    }
+
+    #[tokio::test]
+    async fn scripted_alone_ride_clears_buffs_moves_and_reshows_carrier() {
+        const INSTANCE: i64 = 9100;
+        let (mut state, mut rx, _cleanup) = scripted_ride_state().await;
+        let old_uid = install_scripted_ride_step(&mut state, 2);
+        assert!(state.instance_scripts[&INSTANCE]
+            .actors
+            .active()
+            .iter()
+            .any(|actor| { actor.uid == old_uid && actor.buffs.contains(&5365301) }));
+        let _ = chat_outputs(&mut rx);
+        state
+            .instance_scripts
+            .get_mut(&INSTANCE)
+            .unwrap()
+            .seen
+            .insert(0);
+        state.advance_script_instance_with_carrier(INSTANCE, Some(old_uid), false);
+        assert!(state.scripted_rides.contains_key(&INSTANCE));
+        assert!(state.instance_scripts[&INSTANCE]
+            .actors
+            .active()
+            .iter()
+            .find(|actor| actor.uid == old_uid)
+            .unwrap()
+            .buffs
+            .is_empty());
+        {
+            let run = state.scripted_rides.get_mut(&INSTANCE).unwrap();
+            run.start_at_ms = 0;
+            run.duration_ms = 1_000;
+            run.due_at_ms = 0;
+        }
+        state.advance_scripted_rides(crate::now_ms());
+        assert_eq!(state.instance_scripts[&INSTANCE].step, 3);
+        assert!(state.instance_scripts[&INSTANCE].actors.is_retired(old_uid));
+        let shown = state.instance_scripts[&INSTANCE]
+            .actors
+            .active()
+            .iter()
+            .find(|actor| actor.npc() == 5300005)
+            .unwrap();
+        assert_ne!(shown.uid, old_uid);
+        assert_eq!(
+            state.instance_scripts[&INSTANCE]
+                .actors
+                .placement(shown.uid)
+                .unwrap()
+                .pos,
+            [10.0, 0.0, 0.0]
+        );
+    }
+
+    #[tokio::test]
+    async fn scripted_drive_syncs_seat_holds_exit_samples_region_and_continues() {
+        const INSTANCE: i64 = 9100;
+        let (mut state, mut rx, _cleanup) = scripted_ride_state().await;
+        let actor_uid = install_scripted_ride_step(&mut state, 3);
+        let role_id = state.sessions[&1].role.as_ref().unwrap().row.id;
+        let _ = chat_outputs(&mut rx);
+        state.npc_interact(
+            1,
+            &NpcInteractionReq {
+                npc_uid: actor_uid as i64,
+                interaction_id: 5300005,
+                pos: Some(Vec3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                }),
+                scene_config_id: 1000301,
+                target_scene_entry: 0,
+                timestamp: 1,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        );
+        let frames = chat_outputs(&mut rx);
+        assert!(frames.iter().any(|(id, body)| {
+            *id == msg_id::NPC_INTERACTION
+                && NpcInteractionRsp::decode(body.as_slice()).is_ok_and(|reply| reply.result == 0)
+        }));
+        assert!(state.scripted_ride_seats.contains_key(&1));
+        assert!(frames.iter().any(|(id, body)| {
+            *id == war_projectiles::MSG_INTERACT_CHANGE_NTF
+                && InteractChangeNtf::decode(body.as_slice()).is_ok_and(|notice| {
+                    notice.data_info.is_some_and(|info| {
+                        info.e_type == ro3_proto::romsg::interact_info::EState::Vehicle as i32
+                            && info.active_obj_id == actor_uid as i64
+                    })
+                })
+        }));
+        assert!(frames.iter().any(|(id, body)| {
+            *id == war_vehicles::MSG_CHANGE_3C_NTF
+                && Change3CNtf::decode(body.as_slice()).is_ok_and(|notice| notice.cfg_id == 9)
+        }));
+        assert!(frames.iter().any(|(id, body)| {
+            *id == 31036
+                && AoIInfoTotal::decode(body.as_slice()).is_ok_and(|info| {
+                    info.ao_i_tick_ms == 50
+                        && info.aoi_data.len() == 2
+                        && info.aoi_data[1].carry_info.as_ref().is_some_and(|carry| {
+                            carry.add_carries.len() == 1
+                                && carry.add_carries[0].id == role_id as u64
+                                && carry.add_carries[0].carry_slot == 0
+                        })
+                })
+        }));
+        assert_eq!(
+            state.scripted_rides[&INSTANCE].phase,
+            scripted_rides::RidePhase::Driving
+        );
+        state.start_script_step(INSTANCE);
+        assert!(state.scripted_rides.contains_key(&INSTANCE));
+        assert!(state.scripted_ride_holds(1));
+
+        let refused = UseInteractActionReq {
+            button_id: 26,
+            ..Default::default()
+        };
+        assert!(state.scripted_ride_action(1, &refused.encode_to_vec()));
+        assert!(chat_outputs(&mut rx).iter().any(|(id, body)| {
+            *id == war_vehicles::MSG_USE_INTERACT_ACTION
+                && UseInteractActionRes::decode(body.as_slice())
+                    .is_ok_and(|reply| reply.result != 0)
+        }));
+        assert!(state.scripted_ride_seats.contains_key(&1));
+
+        state.walk(
+            1,
+            &WalkReq {
+                pos: Some(Vec3 {
+                    x: 30.0,
+                    y: 0.0,
+                    z: 0.0,
+                }),
+                dir: 90.0,
+                face: 90.0,
+                speed_rate: 1.0,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        );
+        assert_eq!(
+            state.sessions[&1].role.as_ref().unwrap().pos,
+            [30.0, 0.0, 0.0]
+        );
+        assert!(!state.scripted_ride_seats.contains_key(&1));
+        assert_eq!(
+            state.scripted_rides[&INSTANCE].phase,
+            scripted_rides::RidePhase::ExitHold
+        );
+        state.scripted_rides.get_mut(&INSTANCE).unwrap().due_at_ms = 0;
+        state.advance_scripted_rides(crate::now_ms());
+        assert_eq!(state.instance_scripts[&INSTANCE].step, 4);
+        let continuation = state.scripted_mechanics.continuations[&INSTANCE];
+        assert_eq!(continuation.from_scene, 1000301);
+        assert_eq!(continuation.to_scene, 1000401);
+        assert!(continuation.due_at_ms >= crate::now_ms() + 2_900);
+        assert!(!state.pending_dungeon_completions.contains(&INSTANCE));
+    }
+
+    #[tokio::test]
+    async fn scripted_vehicle_seat_change_and_driver_face_sync() {
+        const INSTANCE: i64 = 9100;
+        let (mut state, mut rx, _cleanup) = scripted_ride_state().await;
+        let actor_uid = install_scripted_ride_step(&mut state, 3);
+        assert!(state.board_scripted_ride(1, INSTANCE, actor_uid, 5300005));
+        state
+            .instance_scripts
+            .get_mut(&INSTANCE)
+            .unwrap()
+            .seen
+            .insert(0);
+        state.advance_script_instance_with_carrier(INSTANCE, Some(actor_uid), false);
+        let _ = chat_outputs(&mut rx);
+
+        let change = ChangeVehicleSeatReq { seat_idx: 1 };
+        assert!(state.scripted_ride_change_seat(1, &change.encode_to_vec()));
+        let frames = chat_outputs(&mut rx);
+        assert!(frames.iter().any(|(id, body)| {
+            *id == war_vehicles::MSG_CHANGE_VEHICLE_SEAT
+                && ChangeVehicleSeatRes::decode(body.as_slice())
+                    .is_ok_and(|reply| reply.result == 0 && reply.seat_idx == 1)
+        }));
+        assert!(frames.iter().any(|(id, body)| {
+            *id == war_vehicles::MSG_CHANGE_3C_NTF
+                && Change3CNtf::decode(body.as_slice()).is_ok_and(|notice| notice.cfg_id == 10)
+        }));
+
+        let face = SyncVehicleReq { face: 180.0 };
+        assert!(state.scripted_ride_sync_face(1, &face.encode_to_vec()));
+        assert_eq!(state.sessions[&1].role.as_ref().unwrap().face, 90.0);
+        let change = ChangeVehicleSeatReq { seat_idx: 0 };
+        assert!(state.scripted_ride_change_seat(1, &change.encode_to_vec()));
+        let _ = chat_outputs(&mut rx);
+        assert!(state.scripted_ride_sync_face(1, &face.encode_to_vec()));
+        assert_eq!(state.sessions[&1].role.as_ref().unwrap().face, 180.0);
+        assert_eq!(
+            state.instance_scripts[&INSTANCE]
+                .actors
+                .placement(actor_uid)
+                .unwrap()
+                .face,
+            180.0
+        );
+    }
+
+    #[tokio::test]
+    async fn scripted_ride_cleanup_releases_seat_and_runtime() {
+        const INSTANCE: i64 = 9100;
+        let (mut state, mut rx, _cleanup) = scripted_ride_state().await;
+        let actor_uid = install_scripted_ride_step(&mut state, 3);
+        assert!(state.board_scripted_ride(1, INSTANCE, actor_uid, 5300005));
+        state
+            .instance_scripts
+            .get_mut(&INSTANCE)
+            .unwrap()
+            .seen
+            .insert(0);
+        state.advance_script_instance_with_carrier(INSTANCE, Some(actor_uid), false);
+        assert!(state.scripted_rides.contains_key(&INSTANCE));
+        let _ = chat_outputs(&mut rx);
+        state.cleanup_instance_monsters(INSTANCE);
+        assert!(!state.scripted_ride_seats.contains_key(&1));
+        assert!(!state.scripted_rides.contains_key(&INSTANCE));
+        assert!(!state.instance_scripts.contains_key(&INSTANCE));
+        assert!(chat_outputs(&mut rx).iter().any(|(id, body)| {
+            *id == war_projectiles::MSG_INTERACT_CHANGE_NTF
+                && InteractChangeNtf::decode(body.as_slice()).is_ok_and(|notice| {
+                    notice.data_info.is_some_and(|info| {
+                        info.e_type == ro3_proto::romsg::interact_info::EState::Idle as i32
+                    })
+                })
+        }));
+    }
+
     fn dungeon_sync(outputs: &[(u32, Vec<u8>)]) -> ro3_proto::romsg::DbMultiDungeonInfoIncrement {
         let (_, body) = outputs
             .iter()
@@ -31256,6 +31744,7 @@ mod tests {
                     id: 1011301,
                     name: "guides".into(),
                     steps: vec![step(Some(vec![25])), step(Some(Vec::new()))],
+                    continues_to: 0,
                 },
                 step: 0,
                 seen: HashSet::new(),
@@ -31622,6 +32111,7 @@ mod tests {
                         all: false,
                         hold_after_ms: 0,
                     }],
+                    continues_to: 0,
                 },
                 step: 0,
                 seen: HashSet::new(),
@@ -32010,6 +32500,7 @@ mod tests {
                     id: 10111,
                     name: "seek".into(),
                     steps: vec![step],
+                    continues_to: 0,
                 },
                 step: 0,
                 seen: HashSet::new(),
@@ -32161,6 +32652,7 @@ mod tests {
                     id: 10111,
                     name: "seek".into(),
                     steps: vec![step],
+                    continues_to: 0,
                 },
                 step: 0,
                 seen: HashSet::new(),
@@ -32288,6 +32780,7 @@ mod tests {
                     id: 10111,
                     name: "seek".into(),
                     steps: vec![step],
+                    continues_to: 0,
                 },
                 step: 0,
                 seen: HashSet::new(),
@@ -33222,6 +33715,7 @@ mod tests {
             id: 20222,
             name: "actor-runtime".into(),
             steps: vec![interaction_step, final_step],
+            continues_to: 0,
         };
         state.instance_scripts.insert(
             INSTANCE,
@@ -33336,6 +33830,7 @@ mod tests {
                 all: false,
                 hold_after_ms: 0,
             }],
+            continues_to: 0,
         };
         state.instance_scripts.insert(
             9002,
@@ -33782,6 +34277,7 @@ mod tests {
                     id: 20222,
                     name: "shelter".into(),
                     steps: Vec::new(),
+                    continues_to: 0,
                 },
                 step: 0,
                 seen: HashSet::new(),

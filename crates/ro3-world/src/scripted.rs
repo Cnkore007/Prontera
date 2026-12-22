@@ -16,8 +16,8 @@
 //! helpers map a validated ring interaction through its one action-210 message
 //! to the post-swap Bell slot; ambiguous message/ring mappings fail closed.
 //! `lib.rs` still owns the final step/tick and 32700 wiring for those helpers.
-//! Scenes requiring shelter, cannons, rides or companions therefore
-//! remain closed. Seek is driven by a generation-tagged, single-callback
+//! Scenes requiring cannons or companions therefore remain closed. Seek is
+//! driven by a generation-tagged, single-callback
 //! runtime on the world tick; its points complete only the winning lookup.
 
 use std::collections::{HashMap, HashSet};
@@ -249,7 +249,7 @@ pub struct Seek {
     pub found: i32,
 }
 
-/// The slide/shuffle/reaction/shelter/seek blocks of one scripted step, parsed
+/// The ride/slide/shuffle/reaction/shelter/seek blocks of one scripted step, parsed
 /// independently of [`ScriptedStep`]. Scene-level clear fields are attached to
 /// the terminal step by [`parse_scene`].
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -257,6 +257,7 @@ pub struct StepMechanics {
     /// `None`: the scene does not author per-step routes; `Some([])`: hide all.
     pub guides: Option<Vec<i64>>,
     pub cannon: Option<Cannon>,
+    pub ride: Option<Ride>,
     pub slide: Option<Slide>,
     pub shuffle: Option<Shuffle>,
     pub reaction: Option<StepReaction>,
@@ -269,6 +270,15 @@ pub struct StepMechanics {
 pub struct Cannon {
     pub interaction: i64,
     pub fire: i32,
+}
+
+/// Upstream `ReconstructedDungeons.ScriptedStep` ride fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ride {
+    pub route: i64,
+    pub drive_to: i64,
+    pub alone: bool,
+    pub speed_percent: i32,
 }
 
 /// A scene-editor point plus the actor's authored placement offset.
@@ -545,13 +555,21 @@ pub fn validate_step_mechanics(
     let cannon_valid = mechanics.cannon.as_ref().is_none_or(|cannon| {
         cannon.interaction > 0 && cannon.fire > 0 && resolver.has_skill(cannon.fire)
     });
+    let ride_valid = mechanics.ride.as_ref().is_none_or(|ride| {
+        ride.speed_percent > 0
+            && (!ride.alone || ride.route > 0)
+            && (ride.route == 0 || resolver.has_guide_route(ride.route))
+            && !actors.is_empty()
+    });
     let seek_conflict = mechanics.seek.is_some()
         && (mechanics.slide.is_some()
             || mechanics.shuffle.is_some()
             || mechanics.reaction.is_some()
-            || mechanics.shelter.is_some());
+            || mechanics.shelter.is_some()
+            || mechanics.ride.is_some());
     guides_valid
         && cannon_valid
+        && ride_valid
         && !seek_conflict
         && mechanics
             .slide
@@ -1084,6 +1102,110 @@ impl SceneActors {
         if let Some(body) = self.bodies.get_mut(&uid) {
             body.placement = placement;
         }
+    }
+
+    /// Moves one live runtime actor after validating its finite placement.
+    pub(crate) fn move_runtime_actor(
+        &mut self,
+        uid: u64,
+        placement: ActorPlacement,
+    ) -> Option<ActorPlacement> {
+        if !placement.pos.iter().all(|value| value.is_finite())
+            || !placement.face.is_finite()
+            || !self.bodies.contains_key(&uid)
+        {
+            return None;
+        }
+        let body = self.bodies.get_mut(&uid)?;
+        let previous = body.placement;
+        body.placement = placement;
+        Some(previous)
+    }
+
+    /// Clears a live actor's authored and runtime buffs through the normal
+    /// actor buff delta path.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn clear_runtime_buffs(
+        &mut self,
+        uid: u64,
+        resolver: &impl ActorResolver,
+        world: &mut impl SceneActorWorld,
+        scene: i64,
+        instance_id: i64,
+        buff_serial: &mut i64,
+        now: u64,
+    ) -> Option<ActorBuffDelta> {
+        let actor = self.get(uid)?.clone();
+        let body = self.bodies.get(&uid)?;
+        let placement = body.placement;
+        let removed = body
+            .buffs
+            .iter()
+            .map(|buff| buff.config_id)
+            .collect::<Vec<_>>();
+        if removed.is_empty() && actor.buffs.is_empty() {
+            return Some(ActorBuffDelta::default());
+        }
+        let mut next = self.clone();
+        next.active
+            .iter_mut()
+            .find(|candidate| candidate.uid == uid)?
+            .buffs
+            .clear();
+        let body = next.bodies.get_mut(&uid)?;
+        let delta = apply_actor_buff_change(
+            &mut body.buffs,
+            &ActorBuffChange {
+                uid,
+                removed,
+                added: Vec::new(),
+            },
+            uid as i64,
+            resolver,
+            buff_serial,
+            now,
+        );
+        let buffs = body.buffs.clone();
+        *self = next;
+        world.actor_buffs_changed(scene, instance_id, &actor, placement, &buffs, &delta);
+        Some(delta)
+    }
+
+    /// Re-creates one actor at its current placement with a fresh UID and no
+    /// buffs, matching upstream `ReshowCarrierAsync`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn res_show_runtime_actor(
+        &mut self,
+        uid: u64,
+        world: &mut impl SceneActorWorld,
+        scene: i64,
+        instance_id: i64,
+        now: u64,
+    ) -> Option<SceneActorInstance> {
+        let index = self.active.iter().position(|actor| actor.uid == uid)?;
+        let old = self.active[index].clone();
+        let placement = self.bodies.get(&uid)?.placement;
+        let mut next = self.clone();
+        next.retired.insert(uid);
+        next.bodies.remove(&uid);
+        next.active.remove(index);
+        let new_uid = next.allocate_uid()?;
+        let mut shown = old.clone();
+        shown.uid = new_uid;
+        shown.buffs.clear();
+        next.active.push(shown.clone());
+        next.bodies.insert(
+            new_uid,
+            ActorBody {
+                placement,
+                buffs: Vec::new(),
+                born_time_ms: now,
+            },
+        );
+        *self = next;
+        world.actor_destroyed(scene, instance_id, &old, placement);
+        world.actor_spawned(scene, instance_id, &shown, placement, &[]);
+        Some(shown)
     }
 
     /// Validates, materializes, updates and destroys actors atomically at the
@@ -1641,7 +1763,7 @@ fn actor_condition_holds(
 /// Extracts the one server-hosted action 210 dungeon message id from an
 /// interaction. Multiple distinct action-210 messages are ambiguous and fail
 /// closed rather than picking the first row order.
-fn interaction_dungeon_message(data: &GameData, interaction_id: i32) -> Option<i64> {
+pub(crate) fn interaction_dungeon_message(data: &GameData, interaction_id: i32) -> Option<i64> {
     let row = data.row("NPCInteractConfig", i64::from(interaction_id))?;
     let actions = row
         .get("_kEXECAction")
@@ -1789,6 +1911,7 @@ pub struct ScriptedScene {
     pub id: i64,
     pub name: String,
     pub steps: Vec<ScriptedStep>,
+    pub continues_to: i64,
 }
 
 impl ScriptedScene {
@@ -1800,9 +1923,17 @@ impl ScriptedScene {
 
     /// The authored delay between the terminal completion and scene transition.
     pub fn continue_after_ms(&self) -> u64 {
-        self.steps
+        let authored = self
+            .steps
             .last()
-            .map_or(0, |step| step.mechanics.clear_policy.continue_after_ms)
+            .map_or(0, |step| step.mechanics.clear_policy.continue_after_ms);
+        if authored > 0 {
+            authored
+        } else if self.continues_to > 0 {
+            3_000
+        } else {
+            0
+        }
     }
 
     /// Whether the reconstruction explicitly authors normal post-clear ejection.
@@ -1839,9 +1970,8 @@ impl ScriptedScene {
     }
 }
 
-/// A scheduled scene transition. The target is always supplied by the caller:
-/// the reconstruction records the delay for 1000201 but does not encode a
-/// machine-readable continuation target in its scene JSON.
+/// A scheduled scene transition. The target comes from `continuesTo`, with the
+/// legacy 1000201 mapping retained by the world adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SceneContinuation {
     pub instance_id: i64,
@@ -2275,6 +2405,7 @@ impl LoopState {
         &mut self,
         instance_id: i64,
         interaction_id: i32,
+        carrier_uid: Option<u64>,
     ) -> bool {
         let Some(script) = self.instance_scripts.get(&instance_id) else {
             return false;
@@ -2290,7 +2421,7 @@ impl LoopState {
             .unwrap()
             .seen
             .insert(index);
-        self.advance_script_instance(instance_id);
+        self.advance_script_instance_with_carrier(instance_id, carrier_uid, false);
         true
     }
 
@@ -4466,28 +4597,22 @@ pub fn parse_scene_clear_policy(value: &Value) -> Option<SceneClearPolicy> {
 
 pub(crate) fn parse_scene(id: Option<i64>, value: &Value) -> Option<ScriptedScene> {
     let id = id.filter(|id| *id > 0)?;
-    if value
-        .get("continuesTo")
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        != 0
-    {
-        return None;
-    }
+    let continues_to = match value.get("continuesTo") {
+        None => 0,
+        Some(target) => {
+            let target = target.as_i64()?;
+            if target < 0 || target == id {
+                return None;
+            }
+            target
+        }
+    };
     let clear_policy = parse_scene_clear_policy(value)?;
     let mut steps = Vec::new();
     for value in value["steps"].as_array()? {
         let unsupported = ["rideAfter", "driveAfter", "companions"]
             .iter()
-            .any(|key| value.get(*key).is_some())
-            || value
-                .get("after")
-                .and_then(Value::as_object)
-                .is_some_and(|after| {
-                    ["alone", "drive", "ride", "speed"]
-                        .iter()
-                        .any(|key| after.contains_key(*key))
-                });
+            .any(|key| value.get(*key).is_some());
         if unsupported {
             return None;
         }
@@ -4598,6 +4723,7 @@ pub(crate) fn parse_scene(id: Option<i64>, value: &Value) -> Option<ScriptedScen
         id,
         name: value.get("name")?.as_str()?.into(),
         steps,
+        continues_to,
     })
 }
 
@@ -4881,6 +5007,7 @@ pub fn parse_step_mechanics(value: &Value) -> Option<StepMechanics> {
         None => None,
         Some(cannon) => Some(parse_cannon(cannon)?),
     };
+    let ride = parse_ride(value.get("after"))?;
     let slide = match value.get("slide") {
         None => None,
         Some(slide) => Some(parse_slide(slide)?),
@@ -4904,6 +5031,7 @@ pub fn parse_step_mechanics(value: &Value) -> Option<StepMechanics> {
     Some(StepMechanics {
         guides,
         cannon,
+        ride,
         slide,
         shuffle,
         reaction,
@@ -4911,6 +5039,80 @@ pub fn parse_step_mechanics(value: &Value) -> Option<StepMechanics> {
         seek,
         clear_policy: SceneClearPolicy::default(),
     })
+}
+
+fn parse_ride(value: Option<&Value>) -> Option<Option<Ride>> {
+    let Some(value) = value else {
+        return Some(None);
+    };
+    let object = value.as_object()?;
+    if object.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "ride" | "drive" | "alone" | "speed" | "teleport" | "hold" | "why"
+        )
+    }) {
+        return None;
+    }
+    parse_why(value)?;
+    let route = match object.get("ride") {
+        None => 0,
+        Some(route) => {
+            let route = route.as_i64()?;
+            if route < 0 {
+                return None;
+            }
+            route
+        }
+    };
+    let drive_to = match object.get("drive") {
+        None => 0,
+        Some(drive) => {
+            let drive = drive.as_i64()?;
+            if drive < 0 {
+                return None;
+            }
+            drive
+        }
+    };
+    let alone = match object.get("alone") {
+        None => false,
+        Some(alone) => alone.as_bool()?,
+    };
+    let speed_percent = match object.get("speed") {
+        None => 100,
+        Some(speed) => json_i32(speed)?,
+    };
+    for key in ["teleport", "hold"] {
+        if object
+            .get(key)
+            .is_some_and(|value| value.as_i64().is_none_or(|id| id < 0))
+        {
+            return None;
+        }
+    }
+    if object
+        .get("hold")
+        .and_then(Value::as_i64)
+        .is_some_and(|hold| hold > 60_000)
+    {
+        return None;
+    }
+    if route == 0 && drive_to == 0 {
+        if alone || object.contains_key("speed") {
+            return None;
+        }
+        return Some(None);
+    }
+    if alone && route == 0 || speed_percent <= 0 {
+        return None;
+    }
+    Some(Some(Ride {
+        route,
+        drive_to,
+        alone,
+        speed_percent,
+    }))
 }
 
 fn parse_cannon(value: &Value) -> Option<Cannon> {
@@ -5241,17 +5443,35 @@ mod tests {
     fn embedded_catalog_tracks_remaining_script_gaps() {
         let catalog = ScriptedCatalog::load();
         for scene in [
-            1000201, 1000401, 1000501, 1010601, 1022001, 1051001, 3120402, 3120702, 3120703,
-            1011301, 3120802,
+            1000201, 1000301, 1000401, 1000501, 1010601, 1022001, 1051001, 3120402, 3120702,
+            3120703, 1011301, 3120802,
         ] {
             assert!(
                 catalog.get(scene).is_some(),
                 "supported scene {scene} rejected"
             );
         }
-        assert!(
-            catalog.is_rejected(1000301),
-            "blocked scene 1000301 admitted"
+        assert!(!catalog.is_rejected(1000301));
+        let deniro = catalog.get(1000301).unwrap();
+        assert_eq!(deniro.continues_to, 1000401);
+        assert_eq!(deniro.continue_after_ms(), 3_000);
+        assert_eq!(
+            deniro.steps[2].mechanics.ride,
+            Some(Ride {
+                route: 35,
+                drive_to: 0,
+                alone: true,
+                speed_percent: 150,
+            })
+        );
+        assert_eq!(
+            deniro.steps[3].mechanics.ride,
+            Some(Ride {
+                route: 0,
+                drive_to: 31,
+                alone: false,
+                speed_percent: 150,
+            })
         );
     }
 
@@ -5327,6 +5547,72 @@ mod tests {
         assert_eq!(step.fight[1].route, Some(95));
         assert_eq!(step.fight[2].route, Some(96));
         assert_eq!(step.fight[1].point, 0);
+    }
+
+    #[test]
+    fn rides_parse_strictly_and_validate_route_references() {
+        assert_eq!(
+            parse_ride(Some(&json!({
+                "ride": 35,
+                "alone": true,
+                "speed": 150,
+                "why": "authored"
+            }))),
+            Some(Some(Ride {
+                route: 35,
+                drive_to: 0,
+                alone: true,
+                speed_percent: 150,
+            }))
+        );
+        assert_eq!(
+            parse_ride(Some(&json!({"drive": 31, "speed": 150, "teleport": 31}))),
+            Some(Some(Ride {
+                route: 0,
+                drive_to: 31,
+                alone: false,
+                speed_percent: 150,
+            }))
+        );
+        assert_eq!(
+            parse_ride(Some(&json!({"hold": 1000, "why": "delay"}))),
+            Some(None)
+        );
+        for invalid in [
+            json!({"ride": -1}),
+            json!({"ride": 25.5}),
+            json!({"ride": 25, "speed": 0}),
+            json!({"ride": 25, "speed": 2147483648i64}),
+            json!({"alone": true}),
+            json!({"drive": 31, "alone": true}),
+            json!({"ride": 25, "teleport": -1}),
+            json!({"ride": 25, "hold": 60001}),
+            json!({"ride": 25, "unknown": true}),
+        ] {
+            assert!(parse_ride(Some(&invalid)).is_none(), "accepted {invalid}");
+        }
+        let mut world = test_world();
+        world.guide_routes.insert(35);
+        let mechanics = parse_step_mechanics(&json!({
+            "after": {"ride": 35, "alone": true, "speed": 150},
+            "complete": [{"message": 11}]
+        }))
+        .unwrap();
+        assert!(validate_step_mechanics(
+            &[actor(10, 1, &[])],
+            &mechanics,
+            &world
+        ));
+        let missing = parse_step_mechanics(&json!({
+            "after": {"ride": 99, "alone": true, "speed": 150},
+            "complete": [{"message": 11}]
+        }))
+        .unwrap();
+        assert!(!validate_step_mechanics(
+            &[actor(10, 1, &[])],
+            &missing,
+            &world
+        ));
     }
 
     #[test]
@@ -6627,6 +6913,7 @@ mod tests {
         let mechanics = StepMechanics {
             guides: None,
             cannon: None,
+            ride: None,
             slide: Some(Slide {
                 side_cm: 1,
                 down_cm: 2,
@@ -6644,6 +6931,7 @@ mod tests {
         let bad_mechanics = StepMechanics {
             guides: None,
             cannon: None,
+            ride: None,
             slide: Some(Slide {
                 side_cm: 1,
                 down_cm: 2,
@@ -7399,7 +7687,23 @@ mod tests {
         );
         let mut continued = value.clone();
         continued["continuesTo"] = serde_json::json!(2);
-        assert!(parse_scene(Some(1), &continued).is_none());
+        let continued_scene = parse_scene(Some(1), &continued).unwrap();
+        assert_eq!(continued_scene.continues_to, 2);
+        assert_eq!(continued_scene.continue_after_ms(), 1_000);
+        continued["continueAfterMs"] = serde_json::json!(0);
+        let default_delay = parse_scene(Some(1), &continued).unwrap();
+        assert_eq!(default_delay.continue_after_ms(), 3_000);
+        for invalid in [
+            serde_json::json!(-1),
+            serde_json::json!(1),
+            serde_json::json!(1.5),
+            serde_json::json!("2"),
+            serde_json::json!(null),
+        ] {
+            let mut scene = value.clone();
+            scene["continuesTo"] = invalid;
+            assert!(parse_scene(Some(1), &scene).is_none());
+        }
     }
 
     #[test]
@@ -7577,6 +7881,7 @@ mod tests {
         let mechanics = StepMechanics {
             guides: None,
             cannon: None,
+            ride: None,
             slide: None,
             shuffle: Some(shuffle),
             reaction: Some(StepReaction {

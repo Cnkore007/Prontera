@@ -2,6 +2,8 @@
 
 更新时间：2026-12-23。发布版本为 `v0.0.3`，核对对象为 `main`；v0.0.2 反馈中的公会扣费、队伍标记与 MVP 简报回归已修复。
 
+当前功能分支基于 `v0.0.3`，继续补齐脚本化 ride/drive、companions、续关与 raid trial 静态切片。
+
 本文件是当前进度快照；各切片的实现细节和审计历史保留在 `PARITY_UPDATE_*.md`、`CONTENT_GAP.md` 与 `SCRIPTED_GAPS.md` 中。
 
 与当前 ro3emu C# 服务端的逐系统对比见 [RO3EMU_PARITY_2026-12-22.md](RO3EMU_PARITY_2026-12-22.md)。
@@ -13,6 +15,7 @@
 - 基础服务端链路、生活职业、Rift 权威运行时、Mock Battle 可用性壳、Guild Challenge/Whale/Melody 子集和 Boss 轮转均有自动化测试覆盖。
 - 脚本化 guides 路线已接入，`1000401 Maya's nest` 进入目录并通过实际准入测试。
 - 脚本化 cannon 已接入，`1000501 Airship` 进入目录；登炮、离炮、开火、飞船巡航、远程 AOI 与 10003 击杀进度均有自动化覆盖。
+- 脚本化 ride/drive 已接入，`1000301 Bobo and the Deniro` 进入目录；alone 路线、座位/3C/carry、驾驶区域采样、下车延迟与 `continuesTo=1000401` 均有自动化覆盖。
 - 首章 `101000 → 102016` 的 24 个任务已形成服务端闭环并测试到首次转职；真实导出首章审计零错误，但仍有 3 个客户端追踪点和 2 个任务材料来源缺口，未宣称真实客户端完整跑通。
 - 已修复 v0.0.2 反馈中的公会创建不扣展示材料、队伍标记未接线和野外 MVP 简报缺失/无复活倒计时；相关协议与重连路径已补自动化覆盖。
 - “已实现”仅表示当前服务端与加密协议路径形成闭环，不等于完整上游 parity 或真实客户端显示兼容。
@@ -37,7 +40,7 @@
 | Mock Battle / Leisure Forty | 非可玩可用性壳 | 战场生成、PvP/PvE 计分、虚拟队伍、Madogear 与奖励未实现 |
 | Ilmata / Guild Challenge | 管理、单场景战斗、Whale 迁移与 Melody 90% Harp 已实现 | Melody 30% Opening Movement、声刃、水墙/漩涡、15% 末段、Shadow/Almagia、ChaosCourt、剧情/大厅与拍卖分红未完成 |
 | Boss 技能 | 普通轮转、show 时间轴、增益、召唤、地面物、预警、环带与位移子集已实现 | 仍使用 `HitEffect` 回退，完整 EffectData 表现未移植 |
-| 脚本化副本 | 12 个重建场景中 11 个进入目录；guides、cannon、飞船巡航与远程 AOI 已实现 | 1022001 在 companion 准入阶段关闭；1000301 仍等待 ride/drive 与续关 |
+| 脚本化副本 | 12 个重建场景全部进入目录；guides、cannon、飞船巡航、远程 AOI、ride/drive 与续关已实现 | 1022001 仍在 companion 准入阶段关闭；真实客户端 ride 手感与显示未验证 |
 | 本地化与客户端数据 | 脚手架、校验和只读审计已完成 | 仓库不包含官方素材、导出数据、密钥或运行数据库 |
 
 更细的待办见 [CONTENT_GAP.md](CONTENT_GAP.md) 与 [SCRIPTED_GAPS.md](SCRIPTED_GAPS.md)。
@@ -50,6 +53,10 @@
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过，零警告 |
 | `cargo fmt --all -- --check` | 通过 |
 | `cargo audit` | 通过；保留 5 条既有警告（1 条 unmaintained、4 条 yanked） |
+| `cargo test --workspace` | 1108 passed，0 failed |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过，零警告 |
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo audit` | 通过；5 条既有警告（chrono 未维护与 4 个 yanked 依赖） |
 | `for file in scripts/*.sh; do bash -n "$file"; done` | 通过 |
 | Markdown 本地链接与 `git diff --check` | 通过 |
 | `bash scripts/e2e.sh` | 通过，25 条 kill receipts；包含重启与崩溃恢复 |
@@ -67,6 +74,7 @@
 - 按上游 `RaidTrialsService.Cannon` 接入 CommonCannon：32702 UpperCannon、32703 QuitStatus、31102 技能授权、远程目标与冷却校验及普通战斗伤害。
 - 飞船保留远程 AOI 可见性，击杀通过 dungeon var 10003 更新 `[已击杀, 总数]`；步骤推进、死亡、离场、断线和实例清理会释放炮座与巡航状态。
 - `1000501` 已解锁；guides/cannon 新增 9 个自动化测试，覆盖数据解析、严格规则、远程 AOI、Maya/Airship 实际准入、炮座协议与飞船进度。
+- `1000301` 已解锁；新增路线几何、alone 清 buff/重显、Vehicle 座位/3C/carry、换座/朝向、驾驶区域采样、下车延迟、续关和清理测试。
 - 首章任务补齐根任务退役前置、type 18 自动接受、装备品质目标、提交材料原子扣除与严格后代职业转职判定；场景 `m_kTaskPoints` 并入地图点集和任务 NPC 距离校验。
 - 对导出中缺失几何的主线客户端剧情对话使用严格身份回退；审计区分客户端/服务器动作，UI 追踪动作与追踪点缺失仅保留告警，不再误判服务端不支持。
 
@@ -77,7 +85,7 @@
 - 移除模块级和函数级失效的 `dead_code` 抑制；清理后严格 Clippy 保持零警告。
 - 修正 README、路线图和 parity 文档中的 Schema 版本、失效链接、过期任务描述与断裂项目符号。
 
-本轮 guides/cannon 与首章任务增量没有修改数据库 Schema 或协议字段。
+本轮 ride/drive 与首章任务增量没有修改数据库 Schema 或 protobuf 字段。
 
 按上游 113 个领域 Service 根等权统计，Prontera 当前为 18 个主路径覆盖、48 个部分覆盖、47 个缺失，粗粒度功能覆盖率约 37.2%。该指标只表示功能清单广度，不代表代码质量或客户端兼容率。
 
@@ -86,7 +94,7 @@
 1. 补齐首章真实客户端追踪点与任务材料来源，完成真机 walkthrough。
 2. 补 Rift 三客户端加密 Boss/奖励 E2E，验证多人 readiness、私有房间、结算与重启补发。
 3. 完成 Mock Battle 战场生成与计分，或继续明确维持非可玩壳。
-4. 按 `SCRIPTED_GAPS.md` 的 companions → ride/drive 顺序继续推进脚本副本。
+4. 按 `SCRIPTED_GAPS.md` 继续补齐 companions，解锁 1022001。
 5. 对齐 Guild Challenge 最新增量：Melody 30% Opening Movement、声刃、水墙/漩涡与 ChaosCourt，再补剧情/大厅和拍卖分红。
 
 ## 结构债

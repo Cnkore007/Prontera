@@ -1,19 +1,19 @@
 # 脚本化副本剩余清单
 
-更新时间：2026-12-22。范围仅服务端；客户端逻辑与素材不在本清单内。
+更新时间：2026-12-23。范围仅服务端；客户端逻辑与素材不在本清单内。
 
 ## 当前目录状态
 
 `crates/ro3-world/src/scripted_scenes.json` 共 12 个重建场景：
 
-- 已进入脚本目录：11 个；其中 1022001 仍会在实际 actor 准入阶段因 companion 失败关闭。
-- 目录解析失败关闭：1 个。
+- 已进入脚本目录：12 个；其中 1022001 仍会在实际 actor 准入阶段因 companion 失败关闭。
+- 目录解析失败关闭：0 个。
 - 已进入目录不等于无条件可玩；实际进入仍由 `validate_scripted_scene` 校验地图、NPC、交互、技能、聊天和 actor 数据。
 
 | 场景 | 名称 | 状态 | 剩余阻塞 |
 | --- | --- | --- | --- |
 | 1000201 | Ant Queen's Nest: vortex and egg passage | 已接入 | 无；slide/interaction/continuation 已接线 |
-| 1000301 | Ant Queen's Nest: Bobo and the Deniro | 失败关闭 | ride alone、drive、150% speed、`continuesTo=1000401`；guides 已就绪 |
+| 1000301 | Ant Queen's Nest: Bobo and the Deniro | 已接入 | 无；ride alone、drive、座位/3C/AOI、150% speed 与 `continuesTo=1000401` 已接线 |
 | 1000401 | Maya's nest | 已接入 | 无；step guides 25/33 与 10021 同步已接线 |
 | 1000501 | Airship | 已接入 | 无；cannon、飞船巡航、远程 AOI 与 10003 进度已接线 |
 | 1010601 | Royal Palace ball | 已接入 | 无 |
@@ -52,7 +52,7 @@
 - [x] `guides.routes` 严格解析、正整数校验、去重与场景路线引用校验。
 - [x] 30401 快照和步骤开始/推进的 30404 同步 dungeon var 10021；空列表隐藏路线。
 - [x] 通关发送空列表并清理引导状态；无逐步骤路线的单人场景默认显示全部路线。
-- [x] 1000401 进入脚本目录并通过实际准入测试；1000301 仍等待 ride/drive 与续关。
+- [x] 1000401 进入脚本目录并通过实际准入测试；1000301 的 guides 前置条件已就绪。
 
 依赖：场景编辑器路线数据与现有 30401/30404 下发路径；不需要新战斗系统。
 
@@ -84,19 +84,22 @@
 
 依赖：需要新的 companion runtime 与战斗归属模型，范围最大之一。
 
-### P5：ride/drive + continuesTo — 1000301
+### P5（已完成）：ride/drive + continuesTo — 1000301
 
 上游入口：`ScriptedDungeonService.Ride.cs`。
 
-需要补齐：
+已补齐：
 
-- 复用已解析的 `guides` 路线，实现沿路线移动。
-- `ride` + `alone` 的自动骑行、150% speed、终点停靠。
-- `drive` 的玩家驾驶、座位状态、区域结束与传送。
-- `continuesTo` 的场景间续接、返回点与实例生命周期。
-- 驾驶期间移动校验、AOI、断线/死亡/离场清理。
+- [x] 复用已解析的 `m_kGuidePoints` 路线，按地面 XZ 长度插值，晚 tick 跨越路线拐点。
+- [x] `ride` + `alone` 的自动骑行、150% speed、起点延迟、清 buff、终点停靠与新 UID 重显。
+- [x] `drive` 的玩家驾驶、32702 Vehicle 状态、32704 3C、31036 carry、32708 换座与 31074 驾驶朝向。
+- [x] 驾驶期间绕过普通 nav/speed 校验，按上一位置到新位置的最多 100 个样本检测区域。
+- [x] `DriveAfter` 到达前拒绝下车，到达后下车并等待 2500 ms 再推进步骤/传送。
+- [x] `continuesTo` 默认 3000 ms 续关；显式 `continueAfterMs` 优先，保留 1000201 旧映射。
+- [x] 步骤推进、死亡、离场、断线和实例清理释放座位、carry 与 ride runtime。
+- [x] 1000301 进入脚本目录并通过实际准入、alone 重显、驾驶区域采样、下车延迟与续关测试。
 
-依赖：guides 路线模型、载具控制、场景续接三层能力；当前不能仅靠新增一个 `after.ride` 分支解锁。
+依赖：guides 路线模型、场景 actor/AOI 与既有场景续接。无数据库 Schema 或 protobuf 字段变更；真实客户端显示与手感仍需单独验证。
 
 ## 独立大项
 
@@ -108,5 +111,4 @@
 ## 建议顺序
 
 1. companions：新建 AI 与归属体系，解锁 1022001。
-2. ride/drive + continuesTo：在 guides 基础上补载具与续关，解锁 1000301。
-3. raid trial / tower：作为独立系统重新切片，不混入上述场景修补。
+2. raid trial / tower：作为独立系统重新切片，不混入上述场景修补。
