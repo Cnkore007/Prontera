@@ -1,5 +1,7 @@
 # Prontera / ro3emu parity update — 2026-12-20
 
+后续生活职业、Rift、Mock Battle 与 Guild Challenge 进展见 [PARITY_UPDATE_2026-12-21.md](PARITY_UPDATE_2026-12-21.md)；当前汇总见 [PROJECT_STATUS.md](PROJECT_STATUS.md)。
+
 ## Baselines
 
 - Prontera: `0e610318292451252574177dc9e7d8cf85e4c743`
@@ -33,7 +35,7 @@ A pre-existing timing-sensitive checkpoint retry test was also made deterministi
 
 ## Content-system slice — 2026-12-21
 
-The independent client installation at `/Users/kimmy/Games/Ragnarok3` was decoded read-only with the existing Morroc Lua decoder and an isolated, audited upstream config exporter. The resulting temporary export contains 518 config tables, 381 scene-editor documents, 2,222 skill files and 172 navigation grids. Five navigation names are absent from the client VFS itself. See [CLIENT_DATA_PARITY_2026-12-21.md](CLIENT_DATA_PARITY_2026-12-21.md) for paths, row evidence and audit results.
+The independent client installation at `/Users/kimmy/Documents/ro3/Morroc/vendor/Ragnarok3` was decoded read-only with the existing Morroc Lua decoder and an isolated, audited upstream config exporter. The resulting temporary export contains 518 config tables, 381 scene-editor documents, 2,222 skill files and 172 navigation grids. Five navigation names are absent from the client VFS itself. See [CLIENT_DATA_PARITY_2026-12-21.md](CLIENT_DATA_PARITY_2026-12-21.md) for paths, row evidence and audit results.
 
 Ported in this slice:
 
@@ -43,7 +45,7 @@ Ported in this slice:
 4. **Bonus Time field runtime** — Schema v54 persists the upstream AFK JSON wrapper with CAS; 5035 login sync, 05:00 refill/cap, fractional 10-second kill-monitor accounting, field/ordinary/MVP qualification, environment-1 drops, 434xx panel messages, kill/drop/snapshot history and `106901` committed-second progress are ported. Offline rewards and AFK dungeon start remain explicit refusals.
 5. **Vigor state foundation** — restriction 1004/1005 and the daily runtime persist together, 5018 projects the currency-407-aware usable balance/cap, and `106906` reads committed daily spending. Base forging landed separately in [PARITY_UPDATE_2026-12-21.md](PARITY_UPDATE_2026-12-21.md); gathering and title-skill modifiers remain open.
 
-Full life-job gathering/title skills, OnePiece/Rift, Mock Battle, Ilmata, player market/auction and siege ladder/rampart systems remain separate content slices.
+Full life-job gathering/title skills, the playable Mock Battle arena, Ilmata, player market/auction and siege ladder/rampart systems remain separate content slices.
 
 The follow-up seek audit found and fixed three lifecycle defects before validation: later scene-loaded frames no longer restarted the active seek or began its countdown before all members loaded; dead and reconnect-pending members remain lookup participants; terminal actor destruction now preserves retired-UID tombstones and does not restore stale actor/mechanics snapshots over cleanup or the next step.
 

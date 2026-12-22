@@ -51,7 +51,11 @@ cat > "$tmp/data/config/NPCConfig.json" <<'EOF'
             "_kSkills": [5003301, 5003911, 5003912, 5003913]},
  "150010": {"_iID": 150010, "_iNPCType": 1, "_iLevel": 5, "_iAttribute": 9002,
             "_iAI": 20000005, "_iCamp": 2, "_iElement": 3, "_iRace": 1, "_iSize": 1,
-            "_iDrop": 9010}}
+            "_iDrop": 9010},
+ "9001": {"_iID": 9001, "_iNPCType": 2, "_iNPCSubType": 12,
+          "_iSubTypeValue": 100100, "_kName": [1], "_iCamp": 1,
+          "_iInteractDistance": 3, "_iInteractID": [9002], "_iCTimes": [1, 0],
+          "_iInterval": 0, "_kMultiverseArray": [0]}}
 EOF
 # The kill reward chain: NPCConfig._iDrop -> MultiverseGroupConfig -> NPCDropConfig
 # environment 0 -> DropPoolConfig slot -> DropGroupConfig row. Every kill pays 120 Base EXP
@@ -163,7 +167,14 @@ EOF
 cat > "$tmp/data/config/PublicParamConfig.json" <<'EOF'
 {"EnchantStarsLevel": [[1, 80], [2, 90]], "BaseToJobConversionPercent": 1000,
  "MvpJoinBankCap": 70, "MvpSideBankCap": 42, "VitalityInitCount": 500,
- "VitalityExtraLimit": 5000}
+ "VitalityExtraLimit": 5000, "RelaxGVGStartMMR": 1000}
+EOF
+cat > "$tmp/data/config/DailyActivityConfig.json" <<'EOF'
+{"200": {"_iID": 200, "_kTime": [0, 2400], "_kDay": [1, 2, 3, 4, 5, 6, 7]},
+ "3304": {"_iID": 3304, "_iiLv": 50, "_iFunction": 5903, "_iTimeCtrlId": 1084}}
+EOF
+cat > "$tmp/data/config/TimeLimitConfig.json" <<'EOF'
+{"1": {"_iTimeLimitId": 1084, "_iWeekStart": 0, "_iWeekEnd": 604799, "_strStateName": "Matching"}}
 EOF
 cat > "$tmp/data/config/LifeJobConfig.json" <<'EOF'
 {"2": {"_iID": 2, "_iType": 2, "_iCondition": 0, "_iChangeConsume": []}}
@@ -174,7 +185,28 @@ cat > "$tmp/data/config/LifeFormulaConfig.json" <<'EOF'
 EOF
 cat > "$tmp/data/config/LifeCollectionConfig.json" <<'EOF'
 {"100100": {"_iCollectionId": 100100, "_iJobId": 2, "_iVitalitycost": 7,
-            "_kMultiverseArray": [0]}}
+            "_iCondition": 0, "_iMapIds": [10111], "_iDropId": [],
+            "_iPlayParam": [0, 50], "_iNeedExp": 1, "_kMultiverseArray": [0]}}
+EOF
+cat > "$tmp/data/config/NPCInteractConfig.json" <<'EOF'
+{"9002": {"_iStatusID": 5, "_iNPCCondition": 0, "_iCondition": 0, "_iButtenCond": 0}}
+EOF
+cat > "$tmp/data/config/RefreshInfo.json" <<'EOF'
+{"1": {"_iID": 1, "_kUnitIDs": [[9001, 1]], "_iMinExistUnitNum": 1,
+       "_iUnitNum": 1, "_iRefreshTime": 30}}
+EOF
+cat > "$tmp/data/config/LifeSkillConfig.json" <<'EOF'
+{"1000": {"_iID": 1000, "_iFuctionType": 6, "_iGroup": 1000, "_iLevel": 1,
+          "_iProbability": 10000, "_kFuctionDatas": [1], "_kFuctionExtraData": [],
+          "_kSkillTags": [], "_kMultiverseArray": [0]}}
+EOF
+cat > "$tmp/data/config/LifeSkillSlots.json" <<'EOF'
+{"1": {"_iID": 1, "_iJobId": 2, "_iSort": 1, "_kSkillpool": [[1000, 1000]],
+       "_kRefreshcost": [], "_kMultiverseArray": [0]}}
+EOF
+cat > "$tmp/data/config/LifeJobTitleConfig.json" <<'EOF'
+{"2": {"_iID": 2, "_iJobId": 2, "_iLevel": 2, "_iSlotId": 1,
+       "_iCondition": 0, "_kUnlockcost": [], "_kMultiverseArray": [0]}}
 EOF
 cat > "$tmp/data/config/Enchantment.json" <<'EOF'
 {"7001": {"_iID": 7001, "_iItem": [621], "_kEquipType": [4], "_iStars": 1,
@@ -233,7 +265,7 @@ EOF
 cat > "$tmp/data/config/AIConfig.json" <<'EOF'
 {"20000001": {"_iID": 20000001, "_iRoamDis": 500, "_iRoamTime": 2000,
               "_iViewRange": 800, "_iChaseDistance": 1800},
- "20000004": {"_iID": 20000004, "_iViewRange": 800, "_iChaseDistance": 1800,
+ "20000004": {"_iID": 20000004, "_iViewRange": 1800, "_iChaseDistance": 1800,
               "_iUnFightParam": [1800, 0]},
  "20000005": {"_iID": 20000005, "_iRoamDis": 0, "_iRoamTime": 2000,
               "_iViewRange": 0, "_iChaseDistance": 0}}
@@ -414,7 +446,7 @@ cat > "$tmp/data/sceneeditor/south_gate_e2e.json" <<'EOF'
     "1": {"Id": 1, "monsterGroupId": 9, "m_kConfigIds": [150001],
           "position": {"x": 200.0, "y": 0.0, "z": 210.0}, "direction": 270.0},
     "2": {"Id": 2, "monsterGroupId": 10, "m_kConfigIds": [150002],
-          "position": {"x": 160.0, "y": 0.0, "z": 192.0}, "direction": 180.0},
+          "position": {"x": 168.0, "y": 0.0, "z": 192.0}, "direction": 135.0},
     "3": {"Id": 3, "monsterGroupId": 11, "m_kConfigIds": [150003],
           "position": {"x": 170.0, "y": 0.0, "z": 195.0}, "direction": 180.0},
     "4": {"Id": 4, "monsterGroupId": 12, "m_kConfigIds": [150003],
@@ -422,7 +454,9 @@ cat > "$tmp/data/sceneeditor/south_gate_e2e.json" <<'EOF'
     "5": {"Id": 5, "monsterGroupId": 13, "m_kConfigIds": [150010],
           "position": {"x": 178.0, "y": 0.0, "z": 202.0}, "direction": 180.0},
     "6": {"Id": 6, "monsterGroupId": 14, "m_kConfigIds": [150004],
-          "position": {"x": 165.0, "y": 0.0, "z": 193.0}, "direction": 180.0}
+          "position": {"x": 165.0, "y": 0.0, "z": 193.0}, "direction": 180.0},
+    "7": {"Id": 7, "monsterGroupId": 15, "m_iRefreshId": 1, "useRefreshInfo": true,
+          "position": {"x": 157.0, "y": 0.0, "z": 193.0}, "direction": 180.0}
   },
   "m_kWorldMonsterSpawnGroups": {
     "9": {"Id": 9, "m_bUseMaxMinRefreshId": false,
@@ -436,7 +470,8 @@ cat > "$tmp/data/sceneeditor/south_gate_e2e.json" <<'EOF'
     "13": {"Id": 13, "m_bUseMaxMinRefreshId": false,
            "genNumberRandomRange": {"x": 1.0}, "reSpawnTime": {"x": 7.0}},
     "14": {"Id": 14, "m_bUseMaxMinRefreshId": false,
-           "genNumberRandomRange": {"x": 1.0}, "reSpawnTime": {"x": 7.0}}
+           "genNumberRandomRange": {"x": 1.0}, "reSpawnTime": {"x": 7.0}},
+    "15": {"Id": 15, "useRefreshInfo": true, "m_iRefreshId": 1}
   }
 }
 EOF
@@ -519,6 +554,10 @@ RUST_LOG=info ./target/debug/prontera-bot \
   --expect-mvp-bank 5,3,3,3 \
   --expect-afk \
   --expect-life-forge \
+  --expect-gathering \
+  --expect-life-title \
+  --expect-rift-tracker \
+  --expect-casual-profile \
   --expect-walk-refused \
   --expect-npc "E2E Guide" --stay-seconds 5 2>&1 | tee "$tmp/bot.log"
 
@@ -527,6 +566,10 @@ grep -q "walk refused: teleported back" "$tmp/bot.log"
 grep -q "MVP bank verified: join=5 team=3 first=3 last=3" "$tmp/bot.log"
 grep -q "Bonus Time verified:" "$tmp/bot.log"
 grep -q "Life forge verified:" "$tmp/bot.log"
+grep -q "Gathering verified:" "$tmp/bot.log"
+grep -q "Life title verified:" "$tmp/bot.log"
+grep -q "Rift tracker verified:" "$tmp/bot.log"
+grep -q "Mock Battle profile verified: mmr=1000" "$tmp/bot.log"
 grep -q "npc visible: E2E Guide" "$tmp/bot.log"
 
 RUST_LOG=info ./target/debug/prontera-bot \
@@ -542,8 +585,10 @@ grep -q "monster visible: 150001" "$tmp/bot-monster.log"
 
 # Roam AI: AIConfig 20000001 walks the monster around its home point while a player is in
 # the scene (the observer only sees 31081 walks). Aggro: the second spawn point puts
-# 20000004's monster 4 m from the born point; it notices the player and walks into reach,
-# and its template tells that walk apart from the roamer's (--expect-monster-chase).
+# 20000004's monster 12 m from the born point, inside its 18 m view range. The observer
+# walks to x=164 after loading, four metres from its home, so the chase is observable even
+# when earlier observers left the monster returning home. Its template tells that walk
+# apart from the roamer's (--expect-monster-chase).
 RUST_LOG=info ./target/debug/prontera-bot \
   --http "http://127.0.0.1:$http_port" \
   --micro "127.0.0.1:$micro_port" \
@@ -551,7 +596,8 @@ RUST_LOG=info ./target/debug/prontera-bot \
   --identity "e2e-roam-$$" \
   --credential "e2e-password" \
   --create-role RoamWatch \
-  --stay-seconds 6 --expect-monster-move --expect-monster-chase 150002 \
+  --walk-x 164 \
+  --stay-seconds 10 --expect-monster-move --expect-monster-chase 150002 \
   --expect-hit 2>&1 | tee "$tmp/bot-roam.log"
 
 grep -q "monster movement seen:" "$tmp/bot-roam.log"

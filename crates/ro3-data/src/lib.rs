@@ -22,6 +22,7 @@ use tracing::{debug, info, warn};
 use crate::nav::NavGrid;
 
 pub mod audit;
+pub mod boss_skill_effects;
 pub mod boss_skills;
 pub mod catalog;
 pub mod localization;
@@ -242,6 +243,20 @@ pub struct SpawnGroup {
     pub points: Vec<SpawnPoint>,
 }
 
+/// An authored gathering point behind a RefreshInfo group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GatheringSpawnPoint {
+    pub id: i32,
+    pub group_id: i32,
+    pub refresh_id: i32,
+    pub point: MapPoint,
+    /// `(npc config id, weight)` from `RefreshInfo._kUnitIDs`.
+    pub candidates: Vec<(i32, i32)>,
+    pub minimum_population: i32,
+    pub target_population: i32,
+    pub refresh_seconds: i32,
+}
+
 /// A scene-editor trigger region (`m_kRegins`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapRegion {
@@ -298,9 +313,14 @@ pub struct MapWorld {
     pub revive: Option<MapPoint>,
     pub npcs: Vec<WorldNpc>,
     pub points: HashMap<i64, MapPoint>,
+    /// Editor point ids whose `monsterType` is the ordinary monster value (0).
+    pub monster_points: HashSet<i64>,
     /// Editor point ids explicitly marked `isOnGround=false`.
     pub off_ground_points: Vec<i64>,
     pub spawn_groups: Vec<SpawnGroup>,
+    /// Scene-editor point groups (`m_kGroups`), used by authored dungeon scripts.
+    pub scene_groups: HashMap<i32, Vec<i64>>,
+    pub gathering_points: Vec<GatheringSpawnPoint>,
     pub regions: HashMap<i64, MapRegion>,
 }
 
@@ -327,7 +347,7 @@ impl MapWorld {
     }
 
     /// Ground on nav when available, otherwise preserve the authored point (inferred upstream fallback).
-    fn standable(&self, mut point: MapPoint) -> MapPoint {
+    pub fn standable(&self, mut point: MapPoint) -> MapPoint {
         let Some(nav) = &self.nav else {
             return point;
         };
@@ -1190,6 +1210,9 @@ impl WorldData {
                 if let Some(position) = point_at(point, "direction") {
                     map.points.insert(id, position);
                 }
+                if point.get("monsterType").and_then(int_value).unwrap_or(0) == 0 {
+                    map.monster_points.insert(id);
+                }
                 if point.get("isOnGround").and_then(Value::as_bool) == Some(false) {
                     map.off_ground_points.push(id);
                 }
@@ -1197,11 +1220,14 @@ impl WorldData {
         }
         self.load_npcs(&document, scene, &mut map);
         map.spawn_groups = load_spawn_groups(&document);
+        map.scene_groups = load_scene_groups(&document);
+        map.gathering_points = self.load_gathering_points(&document, scene);
         info!(
             scene,
             name = %self.data.map_name(scene),
             npcs = map.npcs.len(),
             spawn_groups = map.spawn_groups.len(),
+            gathering_points = map.gathering_points.len(),
             born = map.born.is_some(),
             nav_width = map.nav.as_ref().map_or(0, |nav| nav.width()),
             nav_height = map.nav.as_ref().map_or(0, |nav| nav.height()),
@@ -1236,6 +1262,100 @@ impl WorldData {
                 None
             }
         }
+    }
+
+    /// Gathering points are refresh-info monster-spawn points whose candidates are
+    /// gathering NPCs for a collection available on this map (`WorldData.Gathering`).
+    fn load_gathering_points(&self, document: &Value, scene: i64) -> Vec<GatheringSpawnPoint> {
+        let Some(Value::Object(groups)) = document.get("m_kWorldMonsterSpawnGroups") else {
+            return Vec::new();
+        };
+        let Some(Value::Object(points)) = document.get("m_kWorldMonsterSpawnPoints") else {
+            return Vec::new();
+        };
+        let mut result = Vec::new();
+        for point in points.values() {
+            let group_id = int(point, "monsterGroupId") as i32;
+            let Some(group) = groups.get(&group_id.to_string()) else {
+                continue;
+            };
+            if group.get("useRefreshInfo").and_then(Value::as_bool) != Some(true)
+                || point.get("useRefreshInfo").and_then(Value::as_bool) == Some(false)
+            {
+                continue;
+            }
+            let mut refresh_id = int(point, "m_iRefreshId") as i32;
+            if refresh_id == 0 {
+                refresh_id = int(group, "m_iRefreshId") as i32;
+            }
+            let Some(refresh) = self.data.row("RefreshInfo", i64::from(refresh_id)) else {
+                continue;
+            };
+            let Some(units) = refresh.get("_kUnitIDs").and_then(Value::as_array) else {
+                continue;
+            };
+            let Some(position) = point.get("position") else {
+                continue;
+            };
+            let mut candidates = Vec::new();
+            for unit in units {
+                let Some(unit) = unit.as_array().filter(|unit| unit.len() >= 2) else {
+                    continue;
+                };
+                let npc_id = int_value(&unit[0]).unwrap_or(0) as i32;
+                let weight = int_value(&unit[1]).unwrap_or(0) as i32;
+                if weight <= 0 {
+                    continue;
+                }
+                let Some(npc) = self.data.row("NPCConfig", i64::from(npc_id)) else {
+                    continue;
+                };
+                if int(npc, "_iNPCType") != 2
+                    || int(npc, "_iNPCSubType") != 12
+                    || !current_gathering_row(npc)
+                {
+                    continue;
+                }
+                let collection_id = int(npc, "_iSubTypeValue");
+                let Some(collection) = self.data.row("LifeCollectionConfig", collection_id) else {
+                    continue;
+                };
+                if !current_gathering_row(collection)
+                    || !collection
+                        .get("_iMapIds")
+                        .and_then(Value::as_array)
+                        .is_some_and(|maps| maps.iter().any(|map| int_value(map) == Some(scene)))
+                {
+                    continue;
+                }
+                candidates.push((npc_id, weight));
+            }
+            let id = int(point, "Id") as i32;
+            if id <= 0
+                || candidates.is_empty()
+                || result
+                    .iter()
+                    .any(|known: &GatheringSpawnPoint| known.id == id)
+            {
+                continue;
+            }
+            result.push(GatheringSpawnPoint {
+                id,
+                group_id,
+                refresh_id,
+                point: MapPoint {
+                    x: float(position, "x"),
+                    y: float(position, "y"),
+                    z: float(position, "z"),
+                    face: float(point, "direction"),
+                },
+                candidates,
+                minimum_population: int(refresh, "_iMinExistUnitNum") as i32,
+                target_population: int(refresh, "_iUnitNum") as i32,
+                refresh_seconds: int(refresh, "_iRefreshTime") as i32,
+            });
+        }
+        result
     }
 
     fn load_npcs(&self, document: &Value, scene: i64, map: &mut MapWorld) {
@@ -1368,6 +1488,40 @@ fn point_at(point: &Value, face_field: &str) -> Option<MapPoint> {
         z: float(position, "z"),
         face: float(point, face_field),
     })
+}
+
+fn current_gathering_row(row: &Value) -> bool {
+    let books = numbers(row, "_kMultiverseArray");
+    books.is_empty() || books.iter().any(|book| *book == 0.0 || *book == 101.0)
+}
+
+/// Loads scene-editor point groups (`m_kGroups`). Each group's item ids name
+/// entries in `m_kAllPoints`; malformed or missing entries are ignored.
+fn load_scene_groups(document: &Value) -> HashMap<i32, Vec<i64>> {
+    let Some(groups) = document.get("m_kGroups").and_then(Value::as_object) else {
+        return HashMap::new();
+    };
+    let Some(points) = document.get("m_kAllPoints").and_then(Value::as_object) else {
+        return HashMap::new();
+    };
+    let mut result = HashMap::new();
+    for group in groups.values() {
+        let id = int(group, "Id") as i32;
+        let Some(items) = group.get("itemIdList").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut points_in_group = items
+            .iter()
+            .filter_map(int_value)
+            .filter(|point| points.contains_key(&point.to_string()))
+            .collect::<Vec<_>>();
+        points_in_group.sort_unstable();
+        points_in_group.dedup();
+        if !points_in_group.is_empty() {
+            result.insert(id, points_in_group);
+        }
+    }
+    result
 }
 
 fn load_spawn_groups(document: &Value) -> Vec<SpawnGroup> {
@@ -1714,6 +1868,19 @@ mod tests {
     }
 
     #[test]
+    fn loads_scene_point_groups_and_drops_missing_points() {
+        let groups = load_scene_groups(&json!({
+            "m_kAllPoints": {"72":{"Id":72},"73":{"Id":73},"74":{"Id":74}},
+            "m_kGroups": {
+                "71":{"Id":71,"itemIdList":[74,72,72,999]},
+                "72":{"Id":72,"itemIdList":[999]},
+                "73":{"Id":73,"itemIdList":[]}
+            }
+        }));
+        assert_eq!(groups, HashMap::from([(71, vec![72, 74])]));
+    }
+
+    #[test]
     fn parses_scene_regions_and_measures_nearby_reports() {
         let regions = load_regions(&json!({
             "m_kRegins": {
@@ -1753,6 +1920,54 @@ mod tests {
         assert!(circle.contains([3.0, 0.0, 3.9]));
         assert!(!circle.contains([4.0, 0.0, 4.0]));
         assert!(!circle.contains([5.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn loads_gathering_points_from_refresh_info_candidates() {
+        let root = sample_root();
+        write(
+            &root.join("config/NPCConfig.json"),
+            &json!({
+                "7010001": {"_iID": 7010001, "_iNPCType": 2, "_iNPCSubType": 12,
+                           "_iSubTypeValue": 100100, "_kMultiverseArray": [0]},
+                "7010002": {"_iID": 7010002, "_iNPCType": 2, "_iNPCSubType": 12,
+                           "_iSubTypeValue": 100200, "_kMultiverseArray": [101]},
+                "7010003": {"_iID": 7010003, "_iNPCType": 2, "_iNPCSubType": 12,
+                           "_iSubTypeValue": 999999, "_kMultiverseArray": [0]}
+            }),
+        );
+        write(
+            &root.join("config/LifeCollectionConfig.json"),
+            &json!({
+                "100100": {"_iCollectionId": 100100, "_iMapIds": [10111], "_kMultiverseArray": [0]},
+                "100200": {"_iCollectionId": 100200, "_iMapIds": [10111], "_kMultiverseArray": [101]}
+            }),
+        );
+        write(
+            &root.join("config/RefreshInfo.json"),
+            &json!({"77": {"_iMinExistUnitNum": 1, "_iUnitNum": 3, "_iRefreshTime": 12,
+                           "_kUnitIDs": [[7010001, 1000], [7010002, 500], [7010003, 100]]}}),
+        );
+        let scene_path = root.join("sceneeditor/south_gate.json");
+        let mut scene: Value =
+            serde_json::from_slice(&std::fs::read(&scene_path).unwrap()).unwrap();
+        scene["m_kWorldMonsterSpawnPoints"]["77"] = json!({
+            "Id": 77, "monsterGroupId": 77, "m_iRefreshId": 77,
+            "position": {"x": 12.0, "y": 0.0, "z": 13.0}, "direction": 45.0
+        });
+        scene["m_kWorldMonsterSpawnGroups"]["77"] = json!({
+            "Id": 77, "useRefreshInfo": true, "m_iRefreshId": 77
+        });
+        write(&scene_path, &scene);
+        let world = WorldData::new(Arc::new(GameData::load(&root)));
+        let points = &world.map(10111).gathering_points;
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].id, 77);
+        assert_eq!(points[0].candidates, vec![(7010001, 1000), (7010002, 500)]);
+        assert_eq!(points[0].target_population, 3);
+        assert_eq!(points[0].minimum_population, 1);
+        assert_eq!(points[0].refresh_seconds, 12);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

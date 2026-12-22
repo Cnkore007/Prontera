@@ -73,6 +73,22 @@ pub fn resolve(
     if award <= 0 {
         return Err(Error::Resolution);
     }
+    resolve_award(data, award, level, career, open_day, rng)
+}
+
+/// Resolves an already selected `AwardConfig` id. Callers that map a season or
+/// playbook-specific `MultiverseGroupConfig` value can share the same validation.
+pub fn resolve_award(
+    data: &GameData,
+    award: i64,
+    level: i32,
+    career: i32,
+    open_day: i32,
+    rng: &mut impl Rng,
+) -> Result<Plan> {
+    if award <= 0 {
+        return Err(Error::Resolution);
+    }
     let rows = data
         .row("AwardConfig", award)
         .and_then(Value::as_array)

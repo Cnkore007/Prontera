@@ -2,7 +2,7 @@
 
 ## Source and safety
 
-The independent client installation at `/Users/kimmy/Games/Ragnarok3` was inspected read-only. No client executable, managed DLL, recovered Lua chunk, or downloaded exporter was run from inside the client directory.
+The independent client installation at `/Users/kimmy/Documents/ro3/Morroc/vendor/Ragnarok3` was inspected read-only. No client executable, managed DLL, recovered Lua chunk, or downloaded exporter was run from inside the client directory.
 
 The recovered Lua payload uses the custom `0x1E Lua 0x54` bytecode format. It is not plaintext Lua or JSON. The existing Morroc decoder (`scripts/decode_lua_chunks.py`, documented by `Ro3Emu.DataExport.LuaChunkDecoder`) decoded all 13,517 modules successfully into a new temporary directory. Config tables were then evaluated by an isolated .NET 8 build of the audited upstream `LuaConfigExporter`, with the decoded tree and output directory passed as arguments. The client VFS was read through the audited read-only `Vfs`/`NavExporter` implementation.
 
@@ -56,4 +56,4 @@ The 17 `MVPConfig` rows expose `_iFirstDamageAward`, `_iLastDamageAward`, `_iPar
 
 ## Content audit
 
-Running `ro3-data audit` against the normalized export read 2,740 tables/skill files, 121 maps, 1,072 tasks, 1,289 equipment rows, 102 crafting recipes, 192 enchantments, and 959 special effects. It reported 191 errors and 3,996 warnings. The task engine currently marks all 1,072 tasks unsupported because the full task/script action set is not ported; this is a known capability gap, not evidence that the client rows are unreadable. The audit remains a reference-integrity report and does not by itself prove gameplay parity.
+Running `ro3-data audit` against the normalized export read 2,740 tables/skill files, 121 maps, 1,072 tasks, 1,289 equipment rows, 102 crafting recipes, 192 enchantments, and 959 special effects. It reported 191 errors and 3,996 warnings. The task engine supports only the ported condition/target/action subset, so tasks outside that subset remain unsupported; this is a known capability gap, not evidence that the client rows are unreadable. The audit remains a reference-integrity report and does not by itself prove gameplay parity.

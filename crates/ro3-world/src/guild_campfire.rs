@@ -28,7 +28,7 @@
 //! buff draw is a single inferred random draw (the upstream probability export is empty),
 //! and fuel 32702 follows `GuildCampfireService.Bonus.cs`. Persisted state follows `GuildCampfirePlans.cs`
 //! (`guild_campfire(guild_id, state BLOB)`): the `StateData` subset is stored as upstream
-//! PascalCase JSON (protobuf round-trip helpers are also available). Corrupt blobs fail
+//! PascalCase JSON (with test-only protobuf round-trip coverage). Corrupt blobs fail
 //! closed instead of resetting. `TimeLimitConfig`
 //! intersections and `_iTimeCtrlId` segmented schedules are not read; rows with those
 //! fields are treated as unscheduled (closed) rather than falling back to invented windows.
@@ -115,7 +115,6 @@ pub(crate) const CAMPFIRE_FIRE_REACH: f32 = 10.0;
 pub(crate) const OVER_STAGE: i64 = i32::MAX as i64;
 pub(crate) const STAGE_START_ACTION: i64 = 0;
 pub(crate) const STAGE_END_ACTION: i64 = 19;
-#[allow(dead_code)]
 pub(crate) const SPAWN_NPC_ACTION: i64 = 1;
 pub(crate) const PRIZE_DRAW_ACTION: i64 = 5;
 pub(crate) const KILL_AWARD_ACTION: i64 = 6;
@@ -350,10 +349,45 @@ pub(crate) fn current_or_next_window(
     server_open_secs: i64,
     now_secs: i64,
 ) -> Option<ActivityWindow> {
+    current_or_next_window_within(
+        data,
+        activity_id,
+        offset_seconds,
+        server_open_secs,
+        now_secs,
+        2,
+    )
+}
+
+/// Custom activity weeks can omit an activity entirely; callers with such
+/// schedules choose a wider search horizon than the daily campfire default.
+pub(crate) fn current_or_next_window_within(
+    data: &GameData,
+    activity_id: i64,
+    offset_seconds: i64,
+    server_open_secs: i64,
+    now_secs: i64,
+    horizon_days: i64,
+) -> Option<ActivityWindow> {
     let row = data.row("DailyActivityConfig", activity_id)?;
     let today = local_day(now_secs, offset_seconds);
+    let horizon_days = if int(row, "_iIsCustome") != 0 {
+        let opening_day = local_day(server_open_secs, offset_seconds);
+        let custom_weeks = data
+            .table("DailyActivityCustomConfig")
+            .values()
+            .map(|custom| int(custom, "_iOpenedWeek"))
+            .max()
+            .unwrap_or(0);
+        let fallback = monday(opening_day)
+            .saturating_add((custom_weeks.saturating_add(1)).saturating_mul(7))
+            .saturating_sub(today);
+        horizon_days.max(fallback).max(8)
+    } else {
+        horizon_days
+    };
     let mut nearest: Option<ActivityWindow> = None;
-    for day in (today - 1)..=(today + 2) {
+    for day in (today - 1)..=(today + horizon_days) {
         for window in windows_for_day(
             data,
             row,
@@ -903,7 +937,6 @@ fn campfire_room_uid(instance_id: i64, point: i32) -> i64 {
     CAMPFIRE_FIRE_UID_PREFIX | ((instance_id & 0x00FF_FFFF) << 12) | i64::from(point & 0xFFF)
 }
 
-#[allow(dead_code)]
 fn campfire_uid_point(instance_id: i64, uid: i64) -> Option<i32> {
     if (uid & !0xFFF) != campfire_room_uid(instance_id, 0) {
         return None;
@@ -1105,12 +1138,14 @@ pub(crate) struct GuildCampfireState {
     pub carried_seed_buffs: HashMap<i64, i32>,
 }
 
+#[cfg(test)]
 #[derive(Clone, PartialEq, prost::Message)]
 struct CampfireSeedPointsProto {
     #[prost(int32, repeated, tag = "1")]
     points: Vec<i32>,
 }
 
+#[cfg(test)]
 #[derive(Clone, PartialEq, prost::Message)]
 struct CampfireBuffAwardProto {
     #[prost(int64, tag = "1")]
@@ -1119,6 +1154,7 @@ struct CampfireBuffAwardProto {
     buff_id: i64,
 }
 
+#[cfg(test)]
 #[derive(Clone, PartialEq, prost::Message)]
 struct GuildCampfireStateProto {
     #[prost(int64, tag = "1")]
@@ -1216,18 +1252,7 @@ impl GuildCampfireState {
         serde_json::to_vec(self)
     }
 
-    /// Canonical persisted codec (upstream JSON).
-    #[allow(dead_code)]
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        Self::decode_json(bytes)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn encode(&self) -> Result<Vec<u8>, serde_json::Error> {
-        self.encode_json()
-    }
-
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn decode_proto(bytes: &[u8]) -> Result<Self, String> {
         let proto = GuildCampfireStateProto::decode(bytes).map_err(|error| error.to_string())?;
         let state = Self {
@@ -1264,7 +1289,7 @@ impl GuildCampfireState {
         Ok(state)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn encode_proto(&self) -> Result<Vec<u8>, &'static str> {
         self.validate()?;
         let proto = GuildCampfireStateProto {
@@ -1388,11 +1413,6 @@ pub(crate) struct CampfireRuntime {
 impl CampfireRuntime {
     pub(crate) fn state(&self, guild_id: i64) -> Option<&GuildCampfireState> {
         self.guilds.get(&guild_id)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn state_mut(&mut self, guild_id: i64) -> &mut GuildCampfireState {
-        self.guilds.entry(guild_id).or_default()
     }
 
     pub(crate) fn set_state(&mut self, guild_id: i64, state: GuildCampfireState) {
@@ -1655,18 +1675,7 @@ impl LoopState {
         Self::campfire_player_info_of(state.as_ref(), role.row.id)
     }
 
-    /// 83244 `CampFirePlayerInfo` (client request with `NullArg`; also pushed after blessings).
-    #[allow(dead_code)]
-    pub(crate) async fn guild_campfire_player_info(
-        &mut self,
-        session_id: u64,
-        body: &[u8],
-    ) -> Result<(), String> {
-        self.guild_campfire_player_info_at(session_id, body, crate::now_secs() as i64)
-            .await
-    }
-
-    /// Clock-injected form of [`Self::guild_campfire_player_info`] for tests.
+    /// 83244 `CampFirePlayerInfo` with an explicit clock for routing and tests.
     pub(crate) async fn guild_campfire_player_info_at(
         &mut self,
         session_id: u64,
@@ -3273,34 +3282,7 @@ impl LoopState {
         );
     }
 
-    /// Bridge for the world kill path (reported `lib.rs` wiring): an NPC template fruit
-    /// monster or the campfire boss just died.
-    #[allow(dead_code)]
-    pub(crate) async fn guild_campfire_monster_killed(
-        &mut self,
-        killer_session_id: u64,
-        monster_uid: i64,
-    ) -> bool {
-        self.guild_campfire_monster_killed_at(
-            killer_session_id,
-            monster_uid,
-            crate::now_secs() as i64,
-        )
-        .await
-    }
-
-    #[allow(dead_code)]
-    pub(crate) async fn guild_campfire_on_monster_killed_at(
-        &mut self,
-        killer_session_id: u64,
-        monster_uid: i64,
-        now_secs: i64,
-    ) -> bool {
-        self.guild_campfire_monster_killed_at(killer_session_id, monster_uid, now_secs)
-            .await
-    }
-
-    /// Clock-injected kill bridge for tests.
+    /// Clock-injected world kill bridge for fruit monsters and the campfire boss.
     pub(crate) async fn guild_campfire_monster_killed_at(
         &mut self,
         killer_session_id: u64,
@@ -5947,7 +5929,7 @@ mod tests {
     }
 
     #[test]
-    fn state_codec_round_trips_json_and_protobuf_and_rejects_corrupt() {
+    fn state_codec_round_trips_json_and_test_protobuf_and_rejects_corrupt() {
         let state = GuildCampfireState {
             day: DAY_NUMBER,
             exp: 20,
@@ -5976,8 +5958,6 @@ mod tests {
         assert_eq!(value["FuelCount"]["11"], 2);
         assert_eq!(value["BossDead"], true);
         assert_eq!(GuildCampfireState::decode_json(&json).unwrap(), state);
-        assert_eq!(GuildCampfireState::decode(&json).unwrap(), state);
-        assert_eq!(state.encode().unwrap(), json);
 
         let proto = state.encode_proto().unwrap();
         assert!(!proto.is_empty());

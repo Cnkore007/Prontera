@@ -224,6 +224,7 @@ async fn make_fixture_with_limit(base_exp: i64, initial_exp: i64, base_limit: i3
         &Default::default(),
         &[],
         &[],
+        &[],
     );
     let role_id = created.id;
     let hp = crate::property_value(&properties, crate::attr::HP).max(1);

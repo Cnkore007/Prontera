@@ -103,6 +103,264 @@ fn one_skill_book(rows: Vec<Value>) -> Option<Arc<BossSkillBook>> {
 }
 
 #[test]
+fn boss_skill_area_shapes_match_upstream_release_mapping() {
+    for (release, range_type, expected) in [
+        (1, 2, BossSkillArea::AroundTarget),
+        (3, 2, BossSkillArea::Rect),
+        (5, 2, BossSkillArea::Rect),
+        (6, 2, BossSkillArea::Rect),
+        (7, 2, BossSkillArea::Rect),
+        (8, 2, BossSkillArea::AroundTarget),
+    ] {
+        let row = with(
+            skill(10, "Test_Shape", 4_000),
+            &[
+                ("_iRelease", json!(release)),
+                ("_iRangeType", json!(range_type)),
+                ("_kRange", json!([500, 300])),
+            ],
+        );
+        let book = one_skill_book(vec![row]).unwrap();
+        assert_eq!(book.skills[0].area, expected, "release {release}");
+    }
+    let row = with(
+        skill(10, "Test_TargetCircle", 4_000),
+        &[
+            ("_iRelease", json!(8)),
+            ("_iRangeType", json!(2)),
+            ("_iDistanceMax", json!(1_500)),
+            ("_kRange", json!([0])),
+        ],
+    );
+    let book = one_skill_book(vec![row]).unwrap();
+    assert_eq!(book.skills[0].area, BossSkillArea::AroundTarget);
+    assert_eq!(book.skills[0].reach_m, 15.0);
+}
+
+#[test]
+fn script_skill_resolves_rows_outside_the_generic_rotation() {
+    let data = load_data(
+        table(vec![npc(1, 1, 4, vec![10])]),
+        table(vec![
+            with(skill(10, "Melody_Harp", 1_000), &[("_iRelease", json!(8))]),
+            with(
+                skill(11, "NormalAttack", 4_000),
+                &[("_iIsNormalAtk", json!(1))],
+            ),
+            with(skill(12, "NoTiming", 4_000), &[("_iActionTime", json!(0))]),
+            with(skill(13, "NoShow", 4_000), &[("_iScriptShow", json!(0))]),
+        ]),
+        &[(1, json!({"1": {"m_kAtkPoints": [0.7]}}))],
+    );
+    let sets = BossSkillSets::new(&data, BossSkillOptions::default());
+    let skill = sets.script_skill(10).unwrap();
+    assert_eq!(skill.id, 10);
+    assert_eq!(skill.logic, "Melody_Harp");
+    assert_eq!(skill.cd_ms, 1_000);
+    assert_eq!(skill.area, BossSkillArea::AroundTarget);
+    assert!(skill.damages);
+    assert!(skill.hits_players);
+    assert!(sets.script_skill(11).is_none());
+    assert!(sets.script_skill(12).is_none());
+    assert!(sets.script_skill(13).is_none());
+    assert!(sets.script_skill(99).is_none());
+}
+
+#[test]
+fn boss_skill_buffs_split_self_hostile_damage_and_player_hits() {
+    let root = std::env::temp_dir().join(format!(
+        "ro3-boss-buffs-{}-{}",
+        std::process::id(),
+        NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+    ));
+    write(
+        &root.join("config/NPCConfig.json"),
+        &table(vec![npc(1, 1, 4, vec![10, 11, 12])]),
+    );
+    write(
+        &root.join("config/SkillConfig.json"),
+        &table(vec![
+            with(
+                skill(10, "SelfBuff", 4_000),
+                &[
+                    ("_kDamageParam1", json!([])),
+                    ("_kBuff1", json!([[100, 10_000, 4_000]])),
+                    ("_kBuff2", json!([[100, 5_000, 3_000]])),
+                ],
+            ),
+            with(
+                skill(11, "HostileDamage", 4_000),
+                &[("_kBuff2", json!([[200, 10_000, 2_000]]))],
+            ),
+            with(
+                skill(12, "HostileOnly", 4_000),
+                &[
+                    ("_kDamageParam1", json!([])),
+                    ("_kBuff2", json!([[200, 10_000, 2_000]])),
+                ],
+            ),
+        ]),
+    );
+    write(
+        &root.join("config/BuffConfig.json"),
+        &json!({
+            "100":{"_iID":100,"_iType":1,"_iTime":5000},
+            "200":{"_iID":200,"_iType":2,"_iTime":5000}
+        }),
+    );
+    let data = GameData::load(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    let book = BossSkillSets::new(&data, BossSkillOptions::default())
+        .for_npc(1, 0)
+        .unwrap();
+    let self_buff = book.skills.iter().find(|skill| skill.id == 10).unwrap();
+    assert!(!self_buff.damages);
+    assert!(!self_buff.hits_players);
+    assert_eq!(self_buff.self_buffs.len(), 2);
+    assert!(self_buff.self_buffs.iter().all(|buff| buff.id == 100));
+    assert!(self_buff.hostile_buffs.is_empty());
+    let hostile_damage = book.skills.iter().find(|skill| skill.id == 11).unwrap();
+    assert!(hostile_damage.damages);
+    assert!(hostile_damage.hits_players);
+    assert_eq!(hostile_damage.hostile_buffs[0].id, 200);
+    let hostile_only = book.skills.iter().find(|skill| skill.id == 12).unwrap();
+    assert!(!hostile_only.damages);
+    assert!(hostile_only.hits_players);
+}
+
+#[test]
+fn boss_skill_summon_resolves_npc_count_life_and_blast() {
+    let root = std::env::temp_dir().join(format!(
+        "ro3-boss-summon-{}-{}",
+        std::process::id(),
+        NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+    ));
+    write(
+        &root.join("config/NPCConfig.json"),
+        &table(vec![
+            npc(1, 1, 4, vec![10, 5_209_701]),
+            with(
+                npc(2, 1, 4, vec![]),
+                &[
+                    ("_kRespawnSkill", json!(11)),
+                    ("_kBornEventBuff", json!([[5002801, 5_000, 1, 10_000]])),
+                ],
+            ),
+            with(
+                npc(5_001_035, 1, 4, vec![]),
+                &[("_kRespawnSkill", json!(21))],
+            ),
+        ]),
+    );
+    write(
+        &root.join("config/SkillConfig.json"),
+        &table(vec![
+            with(
+                skill(10, "Summon", 4_000),
+                &[
+                    ("_kLogicData", json!([2])),
+                    ("_kDescData", json!(["", "4"])),
+                    ("_kDamageParam1", json!([])),
+                ],
+            ),
+            skill(11, "Blast", 4_000),
+            with(
+                skill(5_209_701, "ReconstructedSummon", 4_000),
+                &[("_kDamageParam1", json!([]))],
+            ),
+            with(
+                skill(21, "TimedBlast", 4_000),
+                &[
+                    ("_iActionTime", json!(16_000)),
+                    ("_kDescData", json!(["", "15"])),
+                ],
+            ),
+        ]),
+    );
+    let data = GameData::load(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    let book = BossSkillSets::new(&data, BossSkillOptions::default())
+        .for_npc(1, 0)
+        .unwrap();
+    let summon = &book.skills[0];
+    assert_eq!(summon.summon_npc, 2);
+    assert_eq!(summon.summon_count, 4);
+    assert_eq!(summon.summon_life_ms, 5_000);
+    assert_eq!(summon.summon_blast, 11);
+    assert!(!summon.hits_players);
+    let reconstructed = book
+        .skills
+        .iter()
+        .find(|skill| skill.id == 5_209_701)
+        .unwrap();
+    assert_eq!(reconstructed.summon_npc, 5_001_035);
+    assert_eq!(reconstructed.summon_life_ms, 15_000);
+    assert_eq!(reconstructed.summon_blast, 21);
+}
+
+#[test]
+fn boss_skill_ground_resolves_reconstructed_npc_life_and_blast() {
+    let root = std::env::temp_dir().join(format!(
+        "ro3-boss-ground-{}-{}",
+        std::process::id(),
+        NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+    ));
+    write(
+        &root.join("config/NPCConfig.json"),
+        &table(vec![
+            npc(1, 1, 3, vec![5_210_601, 5_207_101]),
+            with(
+                npc(5_001_042, 4, 0, vec![]),
+                &[("_kRespawnSkill", json!(5_214_901))],
+            ),
+            npc(5_001_031, 4, 0, vec![]),
+        ]),
+    );
+    write(
+        &root.join("config/SkillConfig.json"),
+        &table(vec![
+            with(
+                skill(5_210_601, "ReconstructedGround", 4_000),
+                &[
+                    ("_iActionTime", json!(5_000)),
+                    ("_kDamageParam1", json!([])),
+                ],
+            ),
+            with(
+                skill(5_207_101, "ShortGround", 4_000),
+                &[
+                    ("_iActionTime", json!(1_000)),
+                    ("_kDamageParam1", json!([])),
+                ],
+            ),
+            skill(5_214_901, "GravestoneBlast", 4_000),
+        ]),
+    );
+    let data = GameData::load(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    let book = BossSkillSets::new(&data, BossSkillOptions::default())
+        .for_npc(1, 0)
+        .unwrap();
+    let tombstone = book
+        .skills
+        .iter()
+        .find(|skill| skill.id == 5_210_601)
+        .unwrap();
+    assert_eq!(tombstone.ground_npc, 5_001_042);
+    assert_eq!(tombstone.ground_life_ms, 5_000);
+    assert_eq!(tombstone.ground_blast, 5_214_901);
+    assert!(!tombstone.hits_players);
+    let horong = book
+        .skills
+        .iter()
+        .find(|skill| skill.id == 5_207_101)
+        .unwrap();
+    assert_eq!(horong.ground_npc, 5_001_031);
+    assert_eq!(horong.ground_life_ms, 3_000);
+    assert_eq!(horong.ground_blast, 0);
+}
+
+#[test]
 fn boss_skill_subtype_gate_accepts_only_npc_type_1_subtypes_3_4_6() {
     for subtype in 0..=7 {
         let data = load_data(
@@ -303,7 +561,11 @@ fn boss_skill_reach_uses_target_distance_or_area_radius() {
 
     let area = one_skill_book(vec![with(
         skill(1, "Area", 4000),
-        &[("_iRangeType", json!(2)), ("_kRange", json!([800]))],
+        &[
+            ("_iRangeType", json!(2)),
+            ("_iRelease", json!(0)),
+            ("_kRange", json!([800])),
+        ],
     )])
     .unwrap();
     assert_eq!(area.skills[0].radius_m, 8.0);
@@ -490,4 +752,121 @@ fn boss_skill_missing_or_malformed_data_degrades_to_none() {
         ],
     )]);
     assert!(no_timing.is_none());
+}
+
+#[test]
+fn ilmata_whaleback_rotation_comes_from_ai_blocks_not_empty_npc_skill_lists() {
+    let data = load_data(
+        table(vec![
+            with(
+                npc(6100000, 1, 6, vec![]),
+                &[("_iAISpecial", json!("kunBenSecStat"))],
+            ),
+            with(
+                npc(6100024, 1, 6, vec![]),
+                &[("_iAISpecial", json!("kunBenSecStatEasy"))],
+            ),
+            npc(6090001, 1, 0, vec![]),
+        ]),
+        table(vec![
+            skill(6100000, "S01_gve01_Stat2_skill01_1", 45_000),
+            skill(6100100, "S01_gve01_Stat2_skill02_1", 45_000),
+            skill(6100700, "S01_gve01_Stat2_skill08_1", 45_000),
+            skill(6101100, "S01_gve01_Stat2_skill12_1", 2_166),
+            with(
+                skill(6102700, "S01_gve01_Stat2_skill25_1", 1_000),
+                &[("_iScriptShow", json!(0))],
+            ),
+            with(
+                skill(6103400, "S01_gve01_Stat2_skill32_1", 45_000),
+                &[("_iScriptShow", json!(0)), ("_iActionTime", json!(0))],
+            ),
+            skill(6104400, "SeaMonsterATk6", 45_000),
+            with(
+                skill(6104500, "S01_gve01_Stat2_skill45_1", 35_000),
+                &[("_iScriptShow", json!(0)), ("_iActionTime", json!(0))],
+            ),
+            skill(6104600, "S01_gve01_Stat2_skill46_1", 45_000),
+            with(
+                skill(6105500, "S01_gve01_Stat2_skill55_1", 45_000),
+                &[("_iScriptShow", json!(0)), ("_iActionTime", json!(0))],
+            ),
+            skill(6106100, "S01_gve01_Stat2_skill61_1", 45_000),
+        ]),
+        &[],
+    );
+    let sets = BossSkillSets::new(&data, BossSkillOptions::default());
+    let hard = sets.for_npc(6100000, 6101100).unwrap();
+    assert_eq!(hard.family, "Ilmata kunBenSecStat");
+    assert_eq!(
+        hard.skills.iter().map(|skill| skill.id).collect::<Vec<_>>(),
+        vec![6100000, 6100100, 6100700]
+    );
+    assert_eq!(hard.skills[0].from_phase, 0);
+    assert_eq!(hard.skills[1].from_phase, 0);
+    assert!(hard.skills[2..]
+        .iter()
+        .all(|skill| skill.from_phase == usize::MAX));
+    let mut runtime = BossSkillRuntime::new(hard, BossSkillOptions::default());
+    assert!(runtime.tick(0, 100, 100, 0.0).is_none());
+    assert_eq!(
+        runtime.tick(3_000, 100, 100, 0.0).unwrap().skill_id,
+        6100000
+    );
+
+    let easy = sets.for_npc(6100024, 6101100).unwrap();
+    assert_eq!(easy.family, "Ilmata kunBenSecStatEasy");
+    assert_eq!(
+        easy.skills.iter().map(|skill| skill.id).collect::<Vec<_>>(),
+        vec![6104600, 6106100]
+    );
+    assert_eq!(easy.skills[0].from_phase, 0);
+    assert!(easy.skills[1..]
+        .iter()
+        .all(|skill| skill.from_phase == usize::MAX));
+}
+
+#[test]
+fn ilmata_variants_select_the_difficulty_rows_and_keep_script_casts_out_of_rotation() {
+    let data = load_data(
+        table(vec![
+            with(
+                npc(6000021, 1, 6, vec![]),
+                &[("_iAISpecial", json!("KunBenBoss_GVE_Easy"))],
+            ),
+            with(
+                npc(6000040, 1, 6, vec![]),
+                &[("_iAISpecial", json!("KunBenBoss_GVE_Normal"))],
+            ),
+        ]),
+        table(vec![
+            skill(6001000, "S01_gve01_skill01_1", 45_000),
+            skill(6001001, "S01_gve01_skill02_1", 45_000),
+            skill(6001002, "S01_gve01_skill02_1_2", 45_000),
+            skill(6001003, "S01_gve01_skill02_1_3", 45_000),
+            skill(6008000, "S01_gve01_skill08_1", 45_000),
+            skill(6008001, "S01_gve01_skill08_1_2", 45_000),
+            skill(6008002, "S01_gve01_skill08_1_3", 45_000),
+            skill(6021000, "S01_gve01kun_skill01_1", 45_000),
+        ]),
+        &[],
+    );
+    let sets = BossSkillSets::new(&data, BossSkillOptions::default());
+    let easy = sets.for_npc(6000021, 0).unwrap();
+    assert_eq!(
+        easy.skills.iter().map(|skill| skill.id).collect::<Vec<_>>(),
+        vec![6001000, 6001002, 6008001]
+    );
+    assert_eq!(easy.skills[0].from_phase, 0);
+    assert_eq!(easy.skills[2].from_phase, usize::MAX);
+    let normal = sets.for_npc(6000040, 0).unwrap();
+    assert_eq!(
+        normal
+            .skills
+            .iter()
+            .map(|skill| skill.id)
+            .collect::<Vec<_>>(),
+        vec![6001000, 6001003, 6008002]
+    );
+    assert_eq!(normal.skills[2].from_phase, usize::MAX);
 }
