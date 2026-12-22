@@ -1,6 +1,6 @@
 # Upstream content parity inventory — 2026-12-21
 
-当前汇总见 [PROJECT_STATUS.md](PROJECT_STATUS.md)。
+当前汇总见 [PROJECT_STATUS.md](PROJECT_STATUS.md)；按上游最新提交重新核对的全量对比见 [RO3EMU_PARITY_2026-12-22.md](RO3EMU_PARITY_2026-12-22.md)。
 
 ## Baselines
 

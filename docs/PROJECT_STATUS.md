@@ -1,12 +1,14 @@
 # 项目进度核对
 
-更新时间：2026-12-22。核对对象为 `fix/ro3emu-parity` 当前工作区，HEAD 为 `54e3820`。
+更新时间：2026-12-22。核对对象为 `fix/ro3emu-parity`，当前提交为 `9790750`，已推送至 `origin/fix/ro3emu-parity`。
 
 本文件是当前进度快照；各切片的实现细节和审计历史保留在 `PARITY_UPDATE_*.md`、`CONTENT_GAP.md` 与 `SCRIPTED_GAPS.md` 中。
 
+与当前 ro3emu C# 服务端的逐系统对比见 [RO3EMU_PARITY_2026-12-22.md](RO3EMU_PARITY_2026-12-22.md)。
+
 ## 结论
 
-- 工作区包含大量尚未提交的 parity 功能改动。本轮只做整理、清理和验证，没有提交、重置或覆盖这些改动。
+- parity 功能改动与整理结果已提交并推送；本轮没有重置或覆盖既有功能改动。
 - 当前数据库 Schema 为 **v58**，工作区包含 12 个 crate，输出 `prontera-server` 与 `prontera-bot`。
 - 基础服务端链路、生活职业、Rift 权威运行时、Mock Battle 可用性壳、Guild Challenge/Whale/Melody 子集和 Boss 轮转均有自动化测试覆盖。
 - “已实现”仅表示当前服务端与加密协议路径形成闭环，不等于完整上游 parity 或真实客户端显示兼容。
@@ -19,7 +21,7 @@
 | 生活职业、锻造、采集、称号、活力药剂、魔法食物 | 已实现 | Type 35 因缺少 recipe 20054 保持排除，与上游一致 |
 | OnePiece / Rift | 权威公共地图与私有房间已实现 | 三客户端加密 Boss/奖励 E2E 仍待补 |
 | Mock Battle / Leisure Forty | 非可玩可用性壳 | 战场生成、PvP/PvE 计分、虚拟队伍、Madogear 与奖励未实现 |
-| Ilmata / Guild Challenge | 管理、单场景战斗、Whale 迁移与 Melody 90% Harp 已实现 | Melody 15% 末段、Shadow/Almagia、Water Wall/Vortex/Movement、ChaosCourt、剧情/大厅与拍卖分红未完成 |
+| Ilmata / Guild Challenge | 管理、单场景战斗、Whale 迁移与 Melody 90% Harp 已实现 | Melody 30% Opening Movement、声刃、水墙/漩涡、15% 末段、Shadow/Almagia、ChaosCourt、剧情/大厅与拍卖分红未完成 |
 | Boss 技能 | 普通轮转、show 时间轴、增益、召唤、地面物、预警、环带与位移子集已实现 | 仍使用 `HitEffect` 回退，完整 EffectData 表现未移植 |
 | 脚本化副本 | 12 个重建场景中 9 个进入目录 | 1022001 在 companion 准入阶段关闭；guides、cannon、companions、ride/drive 与续关仍待补 |
 | 本地化与客户端数据 | 脚手架、校验和只读审计已完成 | 仓库不包含官方素材、导出数据、密钥或运行数据库 |
@@ -49,12 +51,14 @@
 
 本轮没有修改数据库 Schema、协议字段或玩法规则。
 
+按上游 113 个领域 Service 根等权统计，Prontera 当前为 18 个主路径覆盖、48 个部分覆盖、47 个缺失，粗粒度功能覆盖率约 37.2%。该指标只表示功能清单广度，不代表代码质量或客户端兼容率。
+
 ## 后续优先
 
 1. 补 Rift 三客户端加密 Boss/奖励 E2E，验证多人 readiness、私有房间、结算与重启补发。
 2. 完成 Mock Battle 战场生成与计分，或继续明确维持非可玩壳。
 3. 按 `SCRIPTED_GAPS.md` 的 guides → cannon → companions → ride/drive 顺序推进脚本副本。
-4. 继续 Guild Challenge 的 Melody 15% 末段与 ChaosCourt，再补剧情/大厅和拍卖分红。
+4. 对齐 Guild Challenge 最新增量：Melody 30% Opening Movement、声刃、水墙/漩涡与 ChaosCourt，再补剧情/大厅和拍卖分红。
 
 ## 结构债
 
