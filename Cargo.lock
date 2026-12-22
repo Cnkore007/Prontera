@@ -1186,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "ro3-bot"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1207,7 +1207,7 @@ dependencies = [
 
 [[package]]
 name = "ro3-crypto"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "flate2",
  "prost",
@@ -1222,7 +1222,7 @@ dependencies = [
 
 [[package]]
 name = "ro3-data"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "csv",
  "serde",
@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "ro3-db"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "hex",
  "parking_lot",
@@ -1250,7 +1250,7 @@ dependencies = [
 
 [[package]]
 name = "ro3-http"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "axum",
  "hex",
@@ -1268,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "ro3-metrics"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "parking_lot",
  "serde",
@@ -1276,7 +1276,7 @@ dependencies = [
 
 [[package]]
 name = "ro3-micro"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64",
  "bytes",
@@ -1300,7 +1300,7 @@ dependencies = [
 
 [[package]]
 name = "ro3-net"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "bytes",
  "ro3-crypto",
@@ -1314,14 +1314,14 @@ dependencies = [
 
 [[package]]
 name = "ro3-private-files"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "ro3-proto"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "prost",
  "prost-build",
@@ -1331,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "ro3-server"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -1356,7 +1356,7 @@ dependencies = [
 
 [[package]]
 name = "ro3-world"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "bytes",
  "hex",

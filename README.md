@@ -1,16 +1,18 @@
 # Prontera
 
-Prontera 是面向 *Ragnarok Online 3: Genesis* 协议的独立 Rust 游戏服务端（`v0.0.1`），包含 HTTP 登录与运维接口、MicroGate、GameGate、单线程权威世界模拟循环、SQLite WAL 持久化以及无头协议测试机器人。
+Prontera 是面向 *Ragnarok Online 3: Genesis* 协议的独立 Rust 游戏服务端（`v0.0.2`），包含 HTTP 登录与运维接口、MicroGate、GameGate、单线程权威世界模拟循环、SQLite WAL 持久化以及无头协议测试机器人。
 
 本仓库仅包含服务端源码、测试与本地化脚手架，**不包含**官方客户端、美术资源、配置表导出、密钥文件、运行数据库或任何游戏原文/译文。
 
-## v0.0.1 亮点
+## v0.0.2 亮点
 
 - 12 个 crate 组成的模块化 Rust 工作区，主服务端输出单一可执行文件 `prontera-server`，测试机器人输出 `prontera-bot`。
-- 玩家角色 ID 自增下限提升至 `100_000_001`（Schema v51 引入，当前 Schema v58），与客户端本地 NPC ID（`1, 2, 3, ...`）及服务端 NPC/怪物命名空间（`1 << 40` / `1 << 41`）彻底隔离。
-- 怪物刷怪坐标自动吸附至导航网格可行走高度（`walk_height`），避免平层场景编辑器坐标导致的怪物浮空。
-- 重连任务快照同步改为 `DbTaskInfoIncrement`（`sync_all_mark = true`）格式，与客户端协议预期一致。
-- 运维面与配置命名统一为 `prontera.toml`、`prontera.db`、`/prontera/*`、`x-prontera-operator` 与 `PRONTERA_OPERATOR_TOKEN`。
+- OnePiece/Rift 权威运行时：公共地图石柱、轮次 tracker、队伍 ready check、私有 Boss 房间、超时/团灭与持久化奖励。
+- Ilmata/Guild Challenge 子集：公会管理、权威单场景战斗、Whale 跨场景迁移与鲸背战斗、Melody 90% Harp/Lope。
+- Bonus Time 与生活职业：野外计时/奖励池、生活职业切换与配方学习、锻造、生活称号与技能修正。
+- 脚本化副本目录从 9/12 提升到 11/12，新增 seek、shelter、slide/shuffle、guides、cannon、飞船巡航与远程 AOI。
+- 首章 `101000 → 102016` 共 24 个任务形成服务端闭环，并覆盖到首次转职 `1000 → 1100`。
+- 数据库 Schema 升级至 v58，启动时自动迁移；升级前请备份 `prontera.db`。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 功能概览
 
@@ -25,7 +27,7 @@ Prontera 是面向 *Ragnarok Online 3: Genesis* 协议的独立 Rust 游戏服�
 - **领土与战备**：区域层级与阶段时钟、持久归属、拍卖/自动竞价、战斗队列、据点占领、战争机器/载具/炮弹/残骸、赛季荣耀榜单与护送运行时。
 - **运维与工具**：SQLite WAL（`synchronous=FULL`）与提交后回复、`/prontera/status`、`/prontera/metrics`、`/prontera/online`、本地化覆盖层校验与导出工具（`l10n`）、无头测试客户端 `prontera-bot` 及 E2E 脚本集。
 
-当前进度与验证边界见 [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)，与 ro3emu 的完整度对比见 [docs/RO3EMU_PARITY_2026-12-22.md](docs/RO3EMU_PARITY_2026-12-22.md)。设计细节见 [docs/architecture.md](docs/architecture.md) 与 [docs/protocol.md](docs/protocol.md)，内容缺口见 [docs/CONTENT_GAP.md](docs/CONTENT_GAP.md) 与 [docs/SCRIPTED_GAPS.md](docs/SCRIPTED_GAPS.md)。
+当前进度与验证边界见 [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)，发布记录见 [CHANGELOG.md](CHANGELOG.md)，与 ro3emu 的完整度对比见 [docs/RO3EMU_PARITY_2026-12-22.md](docs/RO3EMU_PARITY_2026-12-22.md)。设计细节见 [docs/architecture.md](docs/architecture.md) 与 [docs/protocol.md](docs/protocol.md)，内容缺口见 [docs/CONTENT_GAP.md](docs/CONTENT_GAP.md) 与 [docs/SCRIPTED_GAPS.md](docs/SCRIPTED_GAPS.md)。
 
 ## 工作区结构
 
