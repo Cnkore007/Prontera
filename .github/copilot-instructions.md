@@ -4,7 +4,7 @@ Read `AGENTS.md` first. These instructions add Copilot-specific context and do n
 
 ## Build and test
 
-- Rust workspace, minimum supported Rust version: 1.88.
+- Rust workspace, minimum supported Rust version: 1.89.
 - Format: `cargo fmt --all -- --check`
 - Lint: `cargo clippy --workspace --all-targets --locked -- -D warnings`
 - Test: `cargo test --workspace --locked`
