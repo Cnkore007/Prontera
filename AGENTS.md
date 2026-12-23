@@ -35,6 +35,8 @@ bash scripts/e2e.sh
 - Create a branch from `main`; never push directly to `main`.
 - Open a PR and keep it focused on one coherent change.
 - Do not force-push shared branches, move published tags, or create releases without maintainer approval.
+- After every release, GitHub must retain only the `main` remote branch. Audit open PRs and remote branches, close stale PRs, and delete all non-`main` remote branches after confirming no needed unmerged work remains.
+- Local branches may be retained unless the maintainer explicitly asks to delete them.
 - Update `README.md`, relevant files under `docs/`, and `CHANGELOG.md` when behavior or public contracts change.
 - Preserve the GPL-3.0-or-later license.
 
