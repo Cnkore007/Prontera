@@ -21,7 +21,3 @@
 - [ ] Schema migration and backward compatibility considered
 - [ ] Protocol changes include bot/E2E coverage
 - [ ] World-loop changes avoid blocking or unbounded work
-
-## Agent notes
-
-<!-- If an agent opened this PR, list commands run and any checks not run. -->

@@ -20,7 +20,7 @@
 ## v0.0.3 修复与 v0.0.2 反馈状态
 
 - 已修：公会创建按 `GuildCreateCostShow` 扣费；42015 队伍标记支持 10 槽并同步/重连恢复；43009 野外 MVP 简报返回全部配置 MVP 和复活倒计时。
-- 已接入：CI、Dependabot、`cargo audit`、Secret Scanning、Push Protection、Agent 规则与 PR 检查清单。
+- 已接入：CI、Dependabot、`cargo audit`、Secret Scanning、Push Protection 与 PR 检查清单。
 - 待独立功能切片：魔物征讨计数、图鉴、精灵之塔、完整衣橱持久化与交互。
 - 待真实客户端复现：进入世界时的连接失败/重连提示、新手主线客户端追踪点。
 - 协议边界：当前普通队伍为 5 人；客户端协议没有 6 人队伍类型，不能把 Issue 中的“6 人队伍”直接映射为现有 `TeamTypeFive`。
