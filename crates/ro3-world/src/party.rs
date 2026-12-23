@@ -5,12 +5,13 @@ use std::collections::HashMap;
 
 use ro3_db::{PartyMember, PartyRow, PARTY_CAPACITY};
 use ro3_proto::romsg::{
-    TeamMemberBattleInfo, TeamMemberChangeResp, TeamMemberDetailInfo, TeamMemberOnlineState,
-    TeamTitleType, TeamTotalDetailInfo, TeamTotalSimpleInfo, TeamType,
+    TeamFlagInfo, TeamFlagType, TeamMemberBattleInfo, TeamMemberChangeResp, TeamMemberDetailInfo,
+    TeamMemberOnlineState, TeamTitleType, TeamTotalDetailInfo, TeamTotalSimpleInfo, TeamType,
 };
 
 pub const NO_TARGET: i64 = 1001;
 pub const INVITE_LIFETIME_MS: u64 = 30_000;
+pub const TEAM_FLAG_SLOTS: i32 = 10;
 
 pub const ERROR_ALREADY_IN_PARTY: i32 = 1201;
 pub const ERROR_PARTY_MISSING: i32 = 1202;
@@ -39,6 +40,7 @@ pub struct PartyChange {
 pub struct PartyService {
     pub rows: HashMap<i64, PartyRow>,
     pub invites: HashMap<(i64, i64), Invite>,
+    pub flags: HashMap<i64, HashMap<i32, TeamFlagInfo>>,
 }
 
 impl PartyService {
@@ -237,6 +239,16 @@ impl PartyService {
         }
     }
 
+    pub fn set_flag(&mut self, actor: i64, slot: i32, flag: TeamFlagInfo) -> Result<i64, i32> {
+        let party = self.team_of(actor).ok_or(ERROR_NOT_IN_PARTY)?;
+        if !(1..=TEAM_FLAG_SLOTS).contains(&slot) || !valid_flag(&flag) {
+            return Err(ERROR_PARAMETER);
+        }
+        let team_id = party.team_id;
+        self.flags.entry(team_id).or_default().insert(slot, flag);
+        Ok(team_id)
+    }
+
     fn removed(&mut self, mut before: PartyRow, guid: i64) -> PartyChange {
         let team_id = before.team_id;
         before.members.retain(|member| member.guid != guid);
@@ -260,11 +272,29 @@ impl PartyService {
                 .is_none_or(|after| after.team_id != before.team_id)
             {
                 self.rows.remove(&before.team_id);
+                self.flags.remove(&before.team_id);
             }
         }
         if let Some(after) = change.after {
             self.rows.insert(after.team_id, after);
         }
+    }
+}
+
+fn valid_flag(flag: &TeamFlagInfo) -> bool {
+    match flag.r#type {
+        value if value == TeamFlagType::None as i32 => true,
+        value if value == TeamFlagType::Position as i32 => {
+            flag.scene_id > 0
+                && flag.map_id > 0
+                && flag.position.as_ref().is_some_and(|position| {
+                    position.x.is_finite() && position.y.is_finite() && position.z.is_finite()
+                })
+        }
+        value if value == TeamFlagType::Npc as i32 || value == TeamFlagType::Player as i32 => {
+            flag.target_guid > 0
+        }
+        _ => false,
     }
 }
 
@@ -291,13 +321,24 @@ pub fn simple(party: &PartyRow) -> ro3_proto::romsg::TeamSimpleInfo {
     }
 }
 
-pub fn all(party: &PartyRow, details: HashMap<i64, TeamMemberDetailInfo>) -> TeamTotalDetailInfo {
+pub fn all(
+    party: &PartyRow,
+    details: HashMap<i64, TeamMemberDetailInfo>,
+    flags: Option<&HashMap<i32, TeamFlagInfo>>,
+) -> TeamTotalDetailInfo {
     let mut info = ro3_proto::romsg::TeamDetailInfo {
         info: Some(simple(party)),
         ..Default::default()
     };
-    // LC_DAL_Team indexes flagList[0] without a guard.
-    info.flag_list.insert(0, Default::default());
+    for slot in 1..=TEAM_FLAG_SLOTS {
+        info.flag_list.insert(
+            slot,
+            flags
+                .and_then(|flags| flags.get(&slot))
+                .cloned()
+                .unwrap_or_default(),
+        );
+    }
     TeamTotalDetailInfo {
         info: Some(info),
         member_list: details,
@@ -496,8 +537,47 @@ mod tests {
             .iter()
             .map(|m| (m.guid, detail(party, m)))
             .collect();
-        let all = all(party, details);
-        assert!(all.info.unwrap().flag_list.contains_key(&0));
+        let all = all(party, details, None);
+        let info = all.info.unwrap();
+        assert_eq!(info.flag_list.len(), TEAM_FLAG_SLOTS as usize);
+        assert!(info.flag_list.contains_key(&1));
         assert_eq!(simple_members(party).member_list, vec![1]);
+    }
+
+    #[test]
+    fn team_flags_use_ten_client_slots_and_clear_with_the_party() {
+        let mut service = PartyService::default();
+        create(&mut service, 1);
+        let party_id = service.team_id_of(1);
+        let flag = ro3_proto::romsg::TeamFlagInfo {
+            r#type: TeamFlagType::Position as i32,
+            position: Some(ro3_proto::romsg::Vec3 {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            }),
+            scene_id: 10111,
+            map_id: 10111,
+            ..Default::default()
+        };
+        assert_eq!(service.set_flag(1, 1, flag), Ok(party_id));
+        assert_eq!(service.set_flag(1, 0, flag), Err(ERROR_PARAMETER));
+        assert_eq!(
+            service.set_flag(1, TEAM_FLAG_SLOTS + 1, flag),
+            Err(ERROR_PARAMETER)
+        );
+        assert_eq!(service.set_flag(2, 1, flag), Err(ERROR_NOT_IN_PARTY));
+        let party = service.team_of(1).unwrap();
+        let details = party
+            .members
+            .iter()
+            .map(|member| (member.guid, detail(party, member)))
+            .collect();
+        let all = all(party, details, service.flags.get(&party_id));
+        assert_eq!(all.info.unwrap().flag_list[&1], flag);
+
+        let change = service.leave(1).unwrap();
+        service.apply(change);
+        assert!(!service.flags.contains_key(&party_id));
     }
 }

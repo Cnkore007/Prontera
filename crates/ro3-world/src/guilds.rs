@@ -1319,22 +1319,27 @@ impl LoopState {
         Ok(())
     }
 
-    fn guild_creation_cost(&self, key: &str) -> Result<Option<(i32, i64)>, ()> {
-        let Some(row) = self.world_data.data().table("GuildSettingConfig").get(key) else {
-            return Ok(None);
-        };
-        let Some(value) = row.get("_kValue").and_then(serde_json::Value::as_array) else {
-            return Err(());
-        };
-        if value.len() < 2 {
-            return Err(());
+    fn guild_creation_cost(data: &ro3_data::GameData) -> Result<Option<(i32, i64)>, ()> {
+        for key in ["GuildCreateCostShow", "GuildCreateCost"] {
+            let Some(row) = data.table("GuildSettingConfig").get(key) else {
+                continue;
+            };
+            let Some(value) = row.get("_kValue").and_then(serde_json::Value::as_array) else {
+                return Err(());
+            };
+            if value.len() < 2 {
+                return Err(());
+            }
+            let entry = value[0].as_i64().ok_or(())?;
+            let count = value[1].as_i64().ok_or(())?;
+            if entry < 0 || count < 0 || entry > i64::from(i32::MAX) {
+                return Err(());
+            }
+            if entry > 0 && count > 0 {
+                return Ok(Some((entry as i32, count)));
+            }
         }
-        let entry = value[0].as_i64().ok_or(())?;
-        let count = value[1].as_i64().ok_or(())?;
-        if entry < 0 || count < 0 || entry > i64::from(i32::MAX) {
-            return Err(());
-        }
-        Ok((entry > 0 && count > 0).then_some((entry as i32, count)))
+        Ok(None)
     }
 
     fn guild_setting_i64(&self, key: &str, default: i64, min: i64, max: i64) -> i64 {
@@ -1390,11 +1395,7 @@ impl LoopState {
             return Ok(());
         }
         let founding = self.config.guild_founding == crate::GuildFoundingMode::Responders;
-        let cost = match self.guild_creation_cost(if founding {
-            "GuildCreateCostShow"
-        } else {
-            "GuildCreateCost"
-        }) {
+        let cost = match Self::guild_creation_cost(self.world_data.data()) {
             Ok(cost) => cost,
             Err(()) => {
                 self.send_game(
@@ -3705,6 +3706,43 @@ impl LoopState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creation_cost_prefers_the_client_visible_entry_and_falls_back_to_legacy() {
+        let root = std::env::temp_dir().join(format!(
+            "ro3-guild-create-cost-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            root.join("config/GuildSettingConfig.json"),
+            br#"{"GuildCreateCost":{"_kValue":[501,2]},"GuildCreateCostShow":{"_kValue":[1250714,1]}}"#,
+        )
+        .unwrap();
+        let data = ro3_data::GameData::load(&root);
+        assert_eq!(
+            LoopState::guild_creation_cost(&data),
+            Ok(Some((1250714, 1)))
+        );
+
+        std::fs::write(
+            root.join("config/GuildSettingConfig.json"),
+            br#"{"GuildCreateCost":{"_kValue":[501,2]}}"#,
+        )
+        .unwrap();
+        let data = ro3_data::GameData::load(&root);
+        assert_eq!(LoopState::guild_creation_cost(&data), Ok(Some((501, 2))));
+
+        std::fs::write(
+            root.join("config/GuildSettingConfig.json"),
+            br#"{"GuildCreateCost":{"_kValue":[0,0]},"GuildCreateCostShow":{"_kValue":[0,0]}}"#,
+        )
+        .unwrap();
+        let data = ro3_data::GameData::load(&root);
+        assert_eq!(LoopState::guild_creation_cost(&data), Ok(None));
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn default_rights_include_only_positions_with_detail_at_least_two() {

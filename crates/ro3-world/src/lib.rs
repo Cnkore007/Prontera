@@ -84,8 +84,8 @@ use ro3_proto::romsg::{
     SwitchSceneReasonType, SwitchSceneSourceType, SyncClientPlayerReviveInfoNtf, TaskInfo,
     TeamCreateReq, TeamCreateResp, TeamMemberBattleInfo, TeamMemberBattleInfoChangeRes,
     TeamMemberDetailInfo, TeamMemberOnlineState, TeamOperateNotify, TeamOperateReq,
-    TeamOperateResp, TeamOperationType, TeamType, UseInSkillInfo, UserLoginReconnectRsp, Vec3,
-    WalkReq, WatchState,
+    TeamOperateResp, TeamOperationType, TeamSetFlagReq, TeamSetFlagResp, TeamType, UseInSkillInfo,
+    UserLoginReconnectRsp, Vec3, WalkReq, WatchState,
 };
 use ro3_proto::romsg::{item_attr_value::Val as ItemAttrVal, EnchantAttr};
 use ro3_proto::romsg::{ImsdkUserSigRsp, JoinChatChannelReq, JoinChatChannelRsp};
@@ -364,6 +364,7 @@ pub mod msg_id {
     pub const TEAM_INVITEE_RESP: u32 = 42006;
     pub const TEAM_OPERATE: u32 = 42007;
     pub const TEAM_OPERATE_BROADCAST: u32 = 42008;
+    pub const TEAM_SETFLAG: u32 = 42015;
     pub const TEAM_NEW_MEMBER: u32 = 42026;
     pub const TEAM_BROADCAST_LEAVE: u32 = 42037;
     pub const TEAM_ALL: u32 = 42048;
@@ -2602,6 +2603,7 @@ impl LoopState {
                     | msg_id::TEAM_INVITE
                     | msg_id::TEAM_INVITEE_RESP
                     | msg_id::TEAM_OPERATE
+                    | msg_id::TEAM_SETFLAG
             )
         {
             return Err("party state unavailable".into());
@@ -3177,6 +3179,7 @@ impl LoopState {
             msg_id::TEAM_INVITE => self.party_invite(session_id, &body).await?,
             msg_id::TEAM_INVITEE_RESP => self.party_respond(session_id, &body).await?,
             msg_id::TEAM_OPERATE => self.party_operate(session_id, &body).await?,
+            msg_id::TEAM_SETFLAG => self.party_set_flag(session_id, &body).await?,
             _ => {
                 debug!(
                     session_id,
@@ -3271,7 +3274,11 @@ impl LoopState {
         self.send_game(
             session_id,
             msg_id::TEAM_ALL,
-            &party::all(party, self.party_details(party)),
+            &party::all(
+                party,
+                self.party_details(party),
+                self.parties.flags.get(&party.team_id),
+            ),
         );
     }
 
@@ -3747,6 +3754,63 @@ impl LoopState {
             self.sync_party_roster(&party);
         } else {
             self.sync_party_identity(request.target_guid);
+        }
+        Ok(())
+    }
+
+    async fn party_set_flag(&mut self, session_id: u64, body: &[u8]) -> Result<(), String> {
+        let request = TeamSetFlagReq::decode(body).map_err(|_| "bad TeamSetFlagReq")?;
+        let actor = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+            .map(|role| role.row.id)
+            .ok_or("session has no role")?;
+        let flag = request.flag_info.unwrap_or_default();
+        if request.oper_guid != 0 && request.oper_guid != actor {
+            self.send_game(
+                session_id,
+                msg_id::TEAM_SETFLAG,
+                &TeamSetFlagResp {
+                    result: ERROR_PARAMETER,
+                    slot: request.slot,
+                    flag_info: Some(flag),
+                    oper_guid: actor,
+                },
+            );
+            return Ok(());
+        }
+        let mut next = self.parties.clone();
+        match next.set_flag(actor, request.slot, flag) {
+            Ok(_) => {
+                self.parties = next;
+                let Some(party) = self.parties.team_of(actor).cloned() else {
+                    return Ok(());
+                };
+                let response = TeamSetFlagResp {
+                    result: 0,
+                    slot: request.slot,
+                    flag_info: Some(flag),
+                    oper_guid: actor,
+                };
+                for member in &party.members {
+                    if let Some(target) = self.role_owner.get(&member.guid) {
+                        self.send_game(*target, msg_id::TEAM_SETFLAG, &response);
+                    }
+                }
+            }
+            Err(code) => {
+                self.send_game(
+                    session_id,
+                    msg_id::TEAM_SETFLAG,
+                    &TeamSetFlagResp {
+                        result: code,
+                        slot: request.slot,
+                        flag_info: Some(flag),
+                        oper_guid: actor,
+                    },
+                );
+            }
         }
         Ok(())
     }
@@ -21003,31 +21067,55 @@ impl LoopState {
         Ok(())
     }
 
-    /// 43009: current basic MVP state. Authored spawn groups remain the refresh owner.
+    /// 43009: all configured wild MVPs, with live state and the client-side reborn clock.
     async fn mvp_brief_info(&mut self, session_id: u64, body: &[u8]) -> Result<(), String> {
         let Ok(_req) = MvpBriefInfoReq::decode(body) else {
             return Ok(());
         };
         let now = now_ms();
-        let infos = self
-            .monsters
-            .values()
-            .filter_map(|unit| {
-                let mvp = unit.mvp?;
-                Some(MvpBriefInfo {
-                    cfg_id: mvp.cfg_id,
-                    state: if unit.life == MonsterLife::Alive {
-                        MvpState::Born
-                    } else {
-                        MvpState::Dead
-                    } as i32,
-                    state_time: if unit.life == MonsterLife::Alive {
-                        unit.born_time_ms as i64
-                    } else {
-                        now as i64
+        let infos = mvp::briefs(self.world_data.data())
+            .into_iter()
+            .map(|brief| {
+                let unit = self
+                    .monsters
+                    .values()
+                    .filter(|unit| {
+                        unit.instance_id == 0
+                            && unit.mvp.is_some_and(|mvp| mvp.cfg_id == brief.cfg_id)
+                    })
+                    .min_by_key(|unit| {
+                        let respawn_at = match unit.life {
+                            MonsterLife::Alive => unit.born_time_ms,
+                            MonsterLife::Dead { remove_at_ms } => remove_at_ms
+                                .saturating_add(u64::from(unit.respawn_seconds.max(1)) * 1000),
+                            MonsterLife::Gone { respawn_at_ms } => respawn_at_ms,
+                        };
+                        (unit.life != MonsterLife::Alive, respawn_at)
+                    });
+                let (state, state_time) = match unit {
+                    Some(unit) => match unit.life {
+                        MonsterLife::Alive => (MvpState::Born, unit.born_time_ms as i64),
+                        MonsterLife::Dead { remove_at_ms } => (
+                            MvpState::Reborn,
+                            mvp::reborn_state_time(
+                                remove_at_ms
+                                    .saturating_add(u64::from(unit.respawn_seconds.max(1)) * 1000),
+                                brief.refresh_seconds,
+                            ),
+                        ),
+                        MonsterLife::Gone { respawn_at_ms } => (
+                            MvpState::Reborn,
+                            mvp::reborn_state_time(respawn_at_ms, brief.refresh_seconds),
+                        ),
                     },
-                    level: mvp.ui_level,
-                })
+                    None => (MvpState::Reborn, now as i64),
+                };
+                MvpBriefInfo {
+                    cfg_id: brief.cfg_id,
+                    state: state as i32,
+                    state_time,
+                    level: brief.ui_level,
+                }
             })
             .collect();
         self.send_game(

@@ -63,10 +63,11 @@ use ro3_proto::romsg::{
     SkillHitInfo, SkillLoadOperation, SkillLoadReq, SkillLoadResp, StartMatchReq, StartMatchResp,
     StorageholeChangeNameReq, StorageholeChangeNameResp, StrengthenEquipmentReq,
     StrengthenEquipmentRsp, SwitchLifeJobReq, SwitchLifeJobResp, SwitchSceneLineResp,
-    TeamCreateReq, TeamCreateResp, TeamMemberChangeResp, TeamOperateReq, TeamOperateResp,
-    TeamTotalDetailInfo, TeamType, TerritoryWarsGetGuildDataReq, TerritoryWarsGetGuildDataResp,
+    TeamCreateReq, TeamCreateResp, TeamFlagInfo, TeamFlagType, TeamMemberChangeResp,
+    TeamOperateReq, TeamOperateResp, TeamSetFlagReq, TeamSetFlagResp, TeamTotalDetailInfo,
+    TeamType, TerritoryWarsGetGuildDataReq, TerritoryWarsGetGuildDataResp,
     TerritoryWarsGetMapDataReq, TerritoryWarsGetMapDataResp, UpGradeJobTileReq, UpGradeJobTileResp,
-    WalkReq, WildAfkInfoReq, WildAfkInfoRsp,
+    Vec3, WalkReq, WildAfkInfoReq, WildAfkInfoRsp,
 };
 use ro3_proto::tencent_im::{
     DeleteHistoryMessageRequest, DeleteHistoryMessageResponse, GetHistoryMessageRequest,
@@ -5953,6 +5954,47 @@ async fn party_e2e(
     }
     next_party_message(game, 42026, timeout).await?;
 
+    let flag = TeamFlagInfo {
+        r#type: TeamFlagType::Position as i32,
+        position: Some(Vec3 {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+        }),
+        scene_id: peer_scene,
+        map_id: peer_scene,
+        ..Default::default()
+    };
+    game.send_raw(
+        42015,
+        &TeamSetFlagReq {
+            slot: 1,
+            flag_info: Some(flag),
+            oper_guid: role.id,
+        },
+    )
+    .await?;
+    let flag_response =
+        TeamSetFlagResp::decode(next_party_message(game, 42015, timeout).await?.as_slice())?;
+    ensure!(
+        flag_response.result == 0
+            && flag_response.slot == 1
+            && flag_response.flag_info.as_ref() == Some(&flag),
+        "party flag response was not authoritative"
+    );
+    let peer_flag_response = TeamSetFlagResp::decode(
+        next_party_message(&mut peer_game, 42015, timeout)
+            .await?
+            .as_slice(),
+    )?;
+    ensure!(
+        peer_flag_response.result == 0
+            && peer_flag_response.slot == 1
+            && peer_flag_response.flag_info.as_ref() == Some(&flag),
+        "party flag did not reach the peer"
+    );
+    info!("party flag sync passed");
+
     let party_group = format!("3_{}", created.team_id);
     for wire in [&mut *game, &mut peer_game] {
         let (result, replay) = party_chat_join(wire, &party_group, timeout).await?;
@@ -6044,6 +6086,14 @@ async fn party_e2e(
     {
         bail!("reconnect did not resync durable party");
     }
+    ensure!(
+        restored
+            .info
+            .as_ref()
+            .and_then(|info| info.flag_list.get(&1))
+            == Some(&flag),
+        "reconnect did not resync the party flag"
+    );
     info!("party reconnect resync passed");
     let (result, replay) = party_chat_join(game, &party_group, timeout).await?;
     ensure!(
