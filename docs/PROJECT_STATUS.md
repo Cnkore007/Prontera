@@ -1,6 +1,6 @@
 # 项目进度核对
 
-更新时间：2026-12-23。发布版本为 `v0.0.2`，核对对象为 `main`；scripts guides/cannon 与首章任务增量已纳入发布。
+更新时间：2026-12-23。发布版本为 `v0.0.3`，核对对象为 `main`；v0.0.2 反馈中的公会扣费、队伍标记与 MVP 简报回归已修复。
 
 本文件是当前进度快照；各切片的实现细节和审计历史保留在 `PARITY_UPDATE_*.md`、`CONTENT_GAP.md` 与 `SCRIPTED_GAPS.md` 中。
 
@@ -8,7 +8,7 @@
 
 ## 结论
 
-- parity 功能改动与发布整理已合并到本地 `main`；本轮没有重置或覆盖既有功能改动。
+- v0.0.3 发布整理与 Issue #9 修复已合并到 `main`；本轮没有重置或覆盖既有功能改动。
 - 当前数据库 Schema 为 **v58**，工作区包含 12 个 crate，输出 `prontera-server` 与 `prontera-bot`。
 - 基础服务端链路、生活职业、Rift 权威运行时、Mock Battle 可用性壳、Guild Challenge/Whale/Melody 子集和 Boss 轮转均有自动化测试覆盖。
 - 脚本化 guides 路线已接入，`1000401 Maya's nest` 进入目录并通过实际准入测试。
@@ -17,9 +17,10 @@
 - 已修复 v0.0.2 反馈中的公会创建不扣展示材料、队伍标记未接线和野外 MVP 简报缺失/无复活倒计时；相关协议与重连路径已补自动化覆盖。
 - “已实现”仅表示当前服务端与加密协议路径形成闭环，不等于完整上游 parity 或真实客户端显示兼容。
 
-## v0.0.2 问题反馈
+## v0.0.3 修复与 v0.0.2 反馈状态
 
 - 已修：公会创建按 `GuildCreateCostShow` 扣费；42015 队伍标记支持 10 槽并同步/重连恢复；43009 野外 MVP 简报返回全部配置 MVP 和复活倒计时。
+- 已接入：CI、Dependabot、`cargo audit`、Secret Scanning、Push Protection、Agent 规则与 PR 检查清单。
 - 待独立功能切片：魔物征讨计数、图鉴、精灵之塔、完整衣橱持久化与交互。
 - 待真实客户端复现：进入世界时的连接失败/重连提示、新手主线客户端追踪点。
 - 协议边界：当前普通队伍为 5 人；客户端协议没有 6 人队伍类型，不能把 Issue 中的“6 人队伍”直接映射为现有 `TeamTypeFive`。
@@ -41,17 +42,19 @@
 
 更细的待办见 [CONTENT_GAP.md](CONTENT_GAP.md) 与 [SCRIPTED_GAPS.md](SCRIPTED_GAPS.md)。
 
-## 本轮验证
+## v0.0.3 发布验证
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --workspace` | 1099 passed，0 failed |
-| `cargo test --workspace --release` | 1099 passed，0 failed |
-| `cargo clippy --workspace --all-targets -- -D warnings` | 通过，零警告 |
+| `cargo test --workspace --locked` | 1103 passed，0 failed |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过，零警告 |
 | `cargo fmt --all -- --check` | 通过 |
+| `cargo audit` | 通过；保留 5 条既有警告（1 条 unmaintained、4 条 yanked） |
 | `for file in scripts/*.sh; do bash -n "$file"; done` | 通过 |
 | Markdown 本地链接与 `git diff --check` | 通过 |
 | `bash scripts/e2e.sh` | 通过，25 条 kill receipts；包含重启与崩溃恢复 |
+| `bash scripts/e2e-party.sh` | 通过，覆盖队伍标记同步与重连恢复 |
+| `bash scripts/e2e-guild.sh` | 通过，覆盖公会创建与扣费 |
 
 测试主要使用合成配置与加密协议机器人；真实客户端的完整显示和玩法兼容性仍需单独验证。
 
