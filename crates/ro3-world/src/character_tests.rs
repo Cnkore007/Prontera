@@ -634,6 +634,54 @@ async fn mvp_killing_blow_award_commits_before_death_and_result_notifications() 
 }
 
 #[tokio::test]
+async fn mvp_brief_info_returns_configured_wild_mvps_before_their_scenes_load() {
+    let mut fixture = fixture().await;
+    std::fs::write(
+        fixture.root.join("config/NPCConfig.json"),
+        br#"{"1":{"_iID":1,"_iLevel":40},"2":{"_iID":2,"_iLevel":50}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.root.join("config/MVPConfig.json"),
+        br#"[
+            {"_iID":9,"_iNPCID":2,"_iMapID":10220,"_iRefreshTime":3600,"_iLevelDiff":5},
+            {"_iID":2,"_iNPCID":1,"_iMapID":10153,"_iRefreshTime":1800,"_iLevelDiff":0}
+        ]"#,
+    )
+    .unwrap();
+    fixture.state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
+        &fixture.root,
+    ))));
+    fixture
+        .state
+        .mvp_brief_info(
+            1,
+            &ro3_proto::romsg::MvpBriefInfoReq { area: 0 }.encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    let frames = frames(&mut fixture.frames);
+    let response = frames
+        .iter()
+        .find(|(id, _)| *id == msg_id::MVP_BRIEF_INFO)
+        .unwrap();
+    let response = ro3_proto::romsg::MvpBriefInfoRsp::decode(response.1.as_slice()).unwrap();
+    assert_eq!(response.result, 0);
+    assert_eq!(
+        response
+            .infos
+            .iter()
+            .map(|info| (info.cfg_id, info.state, info.level))
+            .collect::<Vec<_>>(),
+        vec![
+            (2, MvpState::Reborn as i32, 40),
+            (9, MvpState::Reborn as i32, 55),
+        ]
+    );
+    assert!(response.infos.iter().all(|info| info.state_time > 0));
+}
+
+#[tokio::test]
 async fn mvp_award_num_projects_and_persists_banks_before_reply() {
     let mut fixture = fixture().await;
     std::fs::write(
