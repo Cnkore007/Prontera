@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-12-23
+
 ### Added
 
 - GitHub Actions CI for formatting, shell syntax, Clippy, and workspace tests.
@@ -18,12 +20,27 @@
 - Upgraded the `rsa` crate from 0.9 to 0.10 to address RUSTSEC-2023-0071 / CVE-2023-49092.
 - Raised the minimum supported Rust version to 1.89 for the patched RSA and SQLite dependency stacks.
 - Upgraded `rusqlite` and `serde_json` to resolve RUSTSEC-2026-0459, RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659.
+- Advanced the workspace version to `0.0.3`; the database schema remains v58.
 
 ### Fixed
 
 - Guild founding now charges the client-visible `GuildCreateCostShow` item cost for both instant and responder flows, with legacy `GuildCreateCost` fallback.
 - Party markers now accept, synchronize, and resync the ten `TeamSetFlag` slots for all online party members.
 - Wild MVP briefs now include every configured MVP and report alive or reborn state with a client-compatible respawn countdown.
+
+### Validation
+
+- `cargo fmt --all -- --check`：通过。
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`：通过，零警告。
+- `cargo test --workspace --locked`：1103 passed。
+- `cargo audit`：通过；保留 5 条既有警告（1 条 unmaintained、4 条 yanked）。
+- Shell 语法检查、`bash scripts/e2e.sh`、`bash scripts/e2e-party.sh` 与 `bash scripts/e2e-guild.sh`：通过。
+
+### Known boundaries
+
+- Issue #9 中的精灵之塔、魔物征讨计数、完整衣橱与图鉴仍需独立功能切片；进入世界重连提示和新手主线仍需真实客户端复现。
+- 当前普通队伍仍为 5 人；现有协议没有 6 人队伍类型，不能直接映射 Issue 中的“6 人队伍”。
+- 仓库不包含官方客户端素材、配置导出、密钥或运行数据库，真实客户端完整兼容性仍需单独验证。
 
 ## [0.0.2] - 2026-12-22
 

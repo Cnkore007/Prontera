@@ -16,9 +16,11 @@ HTTP 登录与运维接口 · MicroGate · GameGate · 权威世界循环 · SQL
 
 > 本仓库仅包含服务端源码、测试与本地化脚手架，**不包含**官方客户端、美术资源、配置表导出、密钥文件、运行数据库或任何游戏原文/译文。
 
-## ✨ v0.0.2 亮点
+## ✨ v0.0.3 亮点
 
 - **12 个 crate** 组成模块化 Rust workspace，输出 `prontera-server` 与 `prontera-bot`。
+- **v0.0.2 反馈修复**：公会创建按 `GuildCreateCostShow` 扣费，队伍标记支持 10 槽同步与重连恢复，野外 MVP 简报补齐全部配置 MVP 和复活倒计时。
+- **仓库安全与 Agent 工作流**：CI、Dependabot、依赖审计、Secret Scanning 与统一 Agent 规则已接入。
 - **OnePiece / Rift** 权威运行时：公共地图石柱、ready check、私有 Boss 房间、超时/团灭与持久化奖励。
 - **Ilmata / Guild Challenge**：公会管理、单场景战斗、Whale 跨场景迁移、鲸背战斗与 Melody 90% Harp/Lope。
 - **Bonus Time 与生活职业**：野外计时、奖励池、配方学习、锻造、称号与技能修正。
