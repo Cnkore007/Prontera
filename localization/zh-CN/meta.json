@@ -10,7 +10,7 @@
   "translation": {
     "authors": [],
     "reviewers": [],
-    "license": "GPL-3.0-or-later",
+    "license": "GPL-3.0-or-later OR LicenseRef-MITNC-1.0",
     "upstream_refs": [
       {
         "project": "PandasWS/Pandas",

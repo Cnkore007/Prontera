@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Replace the MIT option with [MIT + NO CLAUDE (MITNC-1.0)](LICENSE-MITNC), a source-available license that excludes Anthropic, PBC and related parties. Existing GPL licensing and prior releases remain unchanged.
+
 ## [0.0.3] - 2026-12-23
 
 ### Added
