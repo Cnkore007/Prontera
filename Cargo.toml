@@ -19,7 +19,7 @@ members = [
 version = "0.0.3"
 edition = "2021"
 rust-version = "1.89"
-license = "GPL-3.0-or-later OR MIT"
+license = "GPL-3.0-or-later OR LicenseRef-MITNC-1.0"
 authors = ["Prontera contributors"]
 repository = "https://github.com/Cnkore007/Prontera"
 

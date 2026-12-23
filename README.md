@@ -6,7 +6,7 @@
 
 [![Release](https://img.shields.io/github/v/release/Cnkore007/Prontera?style=flat-square)](https://github.com/Cnkore007/Prontera/releases)
 [![CI](https://github.com/Cnkore007/Prontera/actions/workflows/ci.yml/badge.svg)](https://github.com/Cnkore007/Prontera/actions/workflows/ci.yml)
-[![License: GPL-3.0-or-later OR MIT](https://img.shields.io/badge/License-GPL--3.0--or--later%20OR%20MIT-blue.svg?style=flat-square)](LICENSE)
+[![License: GPL-3.0-or-later OR MITNC-1.0](https://img.shields.io/badge/License-GPL--3.0--or--later%20OR%20MITNC--1.0-blue.svg?style=flat-square)](LICENSE)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange?style=flat-square)](https://www.rust-lang.org/)
 [![Issues](https://img.shields.io/github/issues/Cnkore007/Prontera?style=flat-square)](https://github.com/Cnkore007/Prontera/issues)
 
@@ -188,4 +188,4 @@ bash scripts/e2e.sh
 
 ## 📄 许可
 
-本项目采用 [GPL-3.0-or-later](LICENSE) 或 [MIT](LICENSE-MIT) 双许可发布，可自行选择其中一种。请勿提交或分发受版权保护的官方客户端资源、导出数据、本地配置、数据库文件或私钥。
+本项目采用 [GPL-3.0-or-later](LICENSE) 或 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE-MITNC) 双许可发布，可自行选择其中一种。MITNC-1.0 沿用 MIT 式许可，但明确排除 Anthropic, PBC 及相关实体，属于源码可用许可，不是 OSI 开源许可。已发布的 v0.0.3 及更早版本仍受其发布时的许可证约束。请勿提交或分发受版权保护的官方客户端资源、导出数据、本地配置、数据库文件或私钥。
