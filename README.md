@@ -6,7 +6,7 @@
 
 [![Release](https://img.shields.io/github/v/release/Cnkore007/Prontera?style=flat-square)](https://github.com/Cnkore007/Prontera/releases)
 [![CI](https://github.com/Cnkore007/Prontera/actions/workflows/ci.yml/badge.svg)](https://github.com/Cnkore007/Prontera/actions/workflows/ci.yml)
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg?style=flat-square)](LICENSE)
+[![License: GPL-3.0-or-later OR MIT](https://img.shields.io/badge/License-GPL--3.0--or--later%20OR%20MIT-blue.svg?style=flat-square)](LICENSE)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange?style=flat-square)](https://www.rust-lang.org/)
 [![Issues](https://img.shields.io/github/issues/Cnkore007/Prontera?style=flat-square)](https://github.com/Cnkore007/Prontera/issues)
 
@@ -20,7 +20,7 @@ HTTP 登录与运维接口 · MicroGate · GameGate · 权威世界循环 · SQL
 
 - **12 个 crate** 组成模块化 Rust workspace，输出 `prontera-server` 与 `prontera-bot`。
 - **v0.0.2 反馈修复**：公会创建按 `GuildCreateCostShow` 扣费，队伍标记支持 10 槽同步与重连恢复，野外 MVP 简报补齐全部配置 MVP 和复活倒计时。
-- **仓库安全与 Agent 工作流**：CI、Dependabot、依赖审计、Secret Scanning 与统一 Agent 规则已接入。
+- **仓库安全与维护工作流**：CI、Dependabot、依赖审计与 Secret Scanning 已接入。
 - **OnePiece / Rift** 权威运行时：公共地图石柱、ready check、私有 Boss 房间、超时/团灭与持久化奖励。
 - **Ilmata / Guild Challenge**：公会管理、单场景战斗、Whale 跨场景迁移、鲸背战斗与 Melody 90% Harp/Lope。
 - **Bonus Time 与生活职业**：野外计时、奖励池、配方学习、锻造、称号与技能修正。
@@ -171,16 +171,6 @@ bash scripts/e2e.sh
 - 运行数据与 `prontera.toml` 已被 `.gitignore` 排除。
 - 仓库启用 Secret Scanning、Push Protection、Dependabot，并通过 CI 执行 `cargo audit`。
 - 安全漏洞请通过 [Private Vulnerability Reporting](https://github.com/Cnkore007/Prontera/security/advisories/new) 私下报告，详见 [SECURITY.md](SECURITY.md)。
-- Agent 不得读取或外传生产 Secret，不得自行发布 Release 或修改仓库安全设置。
-
-## 🤖 Agent 协作
-
-本项目使用 [AGENTS.md](AGENTS.md) 作为跨 Agent 的统一规则，Copilot 额外读取 [.github/copilot-instructions.md](.github/copilot-instructions.md)。
-
-- 从 `main` 创建功能分支，所有改动通过 PR。
-- 提交前完成格式、Clippy、测试和相关 E2E 验证。
-- 协议、数据库 Schema、世界循环改动必须补充回归测试和文档。
-- 合并、打 tag、发布 Release、部署生产环境由维护者确认。
 
 ## 📚 文档
 
@@ -194,9 +184,8 @@ bash scripts/e2e.sh
 | [RO3EMU_PARITY_2026-12-22.md](docs/RO3EMU_PARITY_2026-12-22.md) | 与 ro3emu 的完整度对比 |
 | [CONTENT_GAP.md](docs/CONTENT_GAP.md) | 内容缺口 |
 | [SCRIPTED_GAPS.md](docs/SCRIPTED_GAPS.md) | 脚本副本剩余事项 |
-| [AGENTS.md](AGENTS.md) | Agent 工作规则 |
 | [SECURITY.md](SECURITY.md) | 安全报告与支持版本 |
 
 ## 📄 许可
 
-本项目基于 [GPL-3.0-or-later](LICENSE) 许可发布。请勿提交或分发受版权保护的官方客户端资源、导出数据、本地配置、数据库文件或私钥。
+本项目采用 [GPL-3.0-or-later](LICENSE) 或 [MIT](LICENSE-MIT) 双许可发布，可自行选择其中一种。请勿提交或分发受版权保护的官方客户端资源、导出数据、本地配置、数据库文件或私钥。
