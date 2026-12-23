@@ -19,6 +19,12 @@
 - Raised the minimum supported Rust version to 1.89 for the patched RSA and SQLite dependency stacks.
 - Upgraded `rusqlite` and `serde_json` to resolve RUSTSEC-2026-0459, RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659.
 
+### Fixed
+
+- Guild founding now charges the client-visible `GuildCreateCostShow` item cost for both instant and responder flows, with legacy `GuildCreateCost` fallback.
+- Party markers now accept, synchronize, and resync the ten `TeamSetFlag` slots for all online party members.
+- Wild MVP briefs now include every configured MVP and report alive or reborn state with a client-compatible respawn countdown.
+
 ## [0.0.2] - 2026-12-22
 
 ### 新增

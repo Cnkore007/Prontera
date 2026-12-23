@@ -58,6 +58,13 @@ pub(crate) struct Marker {
     pub ui_level: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Brief {
+    pub cfg_id: i64,
+    pub refresh_seconds: i64,
+    pub ui_level: i32,
+}
+
 pub(crate) fn marker(data: &GameData, npc_id: i32) -> Option<Marker> {
     data.table("MVPConfig")
         .values()
@@ -141,6 +148,34 @@ pub(crate) fn stored_bank(stored: MvpInfo) -> Option<[i64; 4]> {
             stored.last_remain.unwrap_or(0),
         ]
     })
+}
+
+pub(crate) fn briefs(data: &GameData) -> Vec<Brief> {
+    let mut rows = data
+        .table("MVPConfig")
+        .values()
+        .filter_map(|row| {
+            let cfg_id = int(row, "_iID");
+            let npc_id = int(row, "_iNPCID");
+            let map_id = int(row, "_iMapID");
+            let npc = data.row("NPCConfig", npc_id)?;
+            (cfg_id > 0 && npc_id > 0 && map_id > 0).then_some(Brief {
+                cfg_id,
+                refresh_seconds: int(row, "_iRefreshTime").max(0),
+                ui_level: (int(npc, "_iLevel") + int(row, "_iLevelDiff")) as i32,
+            })
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|row| row.cfg_id);
+    rows.dedup_by_key(|row| row.cfg_id);
+    rows
+}
+
+pub(crate) fn reborn_state_time(respawn_at_ms: u64, refresh_seconds: i64) -> i64 {
+    let refresh_ms = i128::from(refresh_seconds.max(0)).saturating_mul(1000);
+    i128::from(respawn_at_ms)
+        .saturating_sub(refresh_ms)
+        .clamp(0, i128::from(i64::MAX)) as i64
 }
 
 fn game_day_number(now_ms: u64, utc_offset_seconds: i64) -> i64 {
@@ -472,6 +507,52 @@ mod tests {
             })
         );
         assert_eq!(marker(&data, 2), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn briefs_include_all_configured_wild_mvps_in_cfg_order() {
+        let root = std::env::temp_dir().join(format!(
+            "ro3-mvp-brief-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            root.join("config/NPCConfig.json"),
+            br#"{"1":{"_iID":1,"_iLevel":40},"2":{"_iID":2,"_iLevel":50}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config/MVPConfig.json"),
+            br#"[
+                {"_iID":9,"_iNPCID":2,"_iMapID":10220,"_iRefreshTime":3600,"_iLevelDiff":5},
+                {"_iID":2,"_iNPCID":1,"_iMapID":10153,"_iRefreshTime":1800,"_iLevelDiff":0},
+                {"_iID":3,"_iNPCID":1,"_iMapID":0,"_iRefreshTime":1800,"_iLevelDiff":0}
+            ]"#,
+        )
+        .unwrap();
+        let data = GameData::load(&root);
+        assert_eq!(
+            briefs(&data),
+            vec![
+                Brief {
+                    cfg_id: 2,
+                    refresh_seconds: 1800,
+                    ui_level: 40,
+                },
+                Brief {
+                    cfg_id: 9,
+                    refresh_seconds: 3600,
+                    ui_level: 55,
+                },
+            ]
+        );
+        assert_eq!(reborn_state_time(10_000_000, 3600), 6_400_000);
+        assert_eq!(reborn_state_time(1_000, 3600), 0);
         let _ = std::fs::remove_dir_all(root);
     }
 }

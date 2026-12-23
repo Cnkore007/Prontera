@@ -314,6 +314,7 @@ pub fn core_routes() -> Result<MessageRoutes, String> {
     routes.map(msg_id::TEAM_INVITE, "team/invite", Role)?;
     routes.map(msg_id::TEAM_INVITEE_RESP, "team/invite-response", Role)?;
     routes.map(msg_id::TEAM_OPERATE, "team/operate", Role)?;
+    routes.map(msg_id::TEAM_SETFLAG, "team/set-flag", Role)?;
     routes.map(msg_id::GUILD_ENTER_HOME, "guilds/home", Role)?;
     routes.map(msg_id::GUILD_CONVENE, "guilds/rally", Economic)?;
     routes.map(msg_id::GUILD_CONFIRM_CONVENE, "guilds/rally", Economic)?;
