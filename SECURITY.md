@@ -25,9 +25,3 @@ We aim to acknowledge reports within 7 days.
 ## Scope
 
 This repository contains server source code, tests, and localization scaffolding only. It does not contain official client assets, exported client data, private keys, runtime databases, or production credentials.
-
-## Agent rules
-
-- Agents must not request, print, copy, or store production secrets.
-- Agents must not open public issues for suspected vulnerabilities.
-- Agents may prepare a fix on a branch, but must not publish it or create a release without maintainer approval.
