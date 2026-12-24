@@ -1,12 +1,12 @@
 # Prontera 与 ro3emu 完整度对比
 
-更新时间：2026-12-23。
+更新时间：2026-12-25。
 
 ## 对比基线
 
 | 项目 | 提交 |
 | --- | --- |
-| Prontera | [`8ae9dec`](https://github.com/Cnkore007/Prontera/commit/8ae9dec) + 本地技能净化切片（基于 `main` `9545d36` / `v0.0.3`） |
+| Prontera | [`8031083`](https://github.com/Cnkore007/Prontera/commit/8031083) + 本地 Melody 30% / ChaosCourt 切片（基于 `v0.0.3`） |
 | ro3emu C# 服务端 | [`0e45b36570be414754f04f7493675e5425a0a12b`](https://github.com/aethai/ro3emu-server/commit/0e45b36570be414754f04f7493675e5425a0a12b)（`v1.0.42`） |
 | 上次 C# 审计基线 | `b2b6fba77e618e612ed79c5e0fe09031959c68f6` |
 | Rust 参考仓库 | [`8a387c9da158e7b1b4d9035f9c6394bebf10a4be`](https://github.com/Cnkore007/ro3emu-rs/commit/8a387c9da158e7b1b4d9035f9c6394bebf10a4be) |
@@ -16,10 +16,10 @@
 ## 结论
 
 - Prontera 的核心服务端骨架已接近 ro3emu：登录、双 Gate、单线程世界循环、SQLite WAL、场景/AOI、战斗、背包装备、社交、公会、领土与生活职业均有可运行路径。
-- 内容广度仍有明显差距。按上游 113 个领域 `*Service.cs` 根等权统计：**18 个主路径覆盖、48 个部分覆盖、47 个缺失**。
-- 以“主路径覆盖 = 1、部分覆盖 = 0.5、缺失 = 0”计算，粗粒度覆盖率为 **37.2%**；其中至少存在可玩路径的服务占 **58.4%**。该数字只衡量功能清单广度，不代表代码质量、代码行覆盖率或真实客户端兼容率。
-- 最大缺口集中在：宠物/坐骑/图腾/时装、Paragon/Starshatter、交易/摊位/普通拍卖、冒险/酒馆/语音、Survivor/Chicken 等活动、Tower/Valhalla/Realm of Gods、完整攻城与阵营世界，以及 Ilmata 30% 音符阶段等最新脚本逻辑。
-- ro3emu `v1.0.42` 相对上次审计基线主要新增登录、生命周期、tick recorder、dormancy 与 combat stats 性能优化；Prontera 已补齐 Ride 路线与驾驶切片、companions、6 脚本/8 静态 raid trial 及技能 cleanse，Melody 30% 与 ChaosCourt 仍未覆盖。
+- 内容广度仍有明显差距。按上游 113 个领域 `*Service.cs` 根等权统计：**18 个主路径覆盖、50 个部分覆盖、45 个缺失**。
+- 以“主路径覆盖 = 1、部分覆盖 = 0.5、缺失 = 0”计算，粗粒度覆盖率为 **38.1%**；其中至少存在可玩路径的服务占 **60.2%**。该数字只衡量功能清单广度，不代表代码质量、代码行覆盖率或真实客户端兼容率。
+- 最大缺口集中在：宠物/坐骑/图腾/时装、Paragon/Starshatter、交易/摊位/普通拍卖、冒险/酒馆/语音、Survivor/Chicken 等活动、Tower/Valhalla/Realm of Gods、完整攻城与阵营世界，以及 Ilmata 声刃、水墙/漩涡和 15% 末段等脚本逻辑。
+- ro3emu `v1.0.42` 相对上次审计基线主要新增登录、生命周期、tick recorder、dormancy 与 combat stats 性能优化；Prontera 已补齐 Ride 路线与驾驶切片、companions、6 脚本/8 静态 raid trial、技能 cleanse、Melody 30% 与 ChaosCourt 服务端闭环。
 
 ## 统计口径
 
@@ -56,7 +56,7 @@
 | 脚本化剧情副本 | 12 个重建场景及 Ride、Cannon、Companion、Raid Trials 等 | 12 个目录场景全部进入目录；guides、cannon、飞船巡航、seek/shelter/slide/shuffle、ride/drive、companions 与续关已接入；6 个 raid 脚本、8 个静态 `stand`/`avoid`/`spread`/`shelter` trial 已接入 | 部分覆盖；其余 10 个 raid 脚本、42 个 trial 未移植，真实客户端 companion 与 raid trial 表现未验证 |
 | OnePiece / Rift | 公共地图、队伍 ready check、私有 Boss、奖励与 tracker | 公共石柱、轮次、ready check、私有房间、超时/团灭、持久化奖励 | 主路径覆盖；三客户端加密 E2E 待补 |
 | Mock Battle / Survivor | Mock 40v40、Survivor 职业/观战/商店/遭遇/周任务 | Mock 仅活动阶段、报名、取消和 5070 资料壳；Survivor 缺失 | Mock 部分覆盖；Survivor 缺失 |
-| Ilmata / Guild Challenge | 管理、单/多场景、Whale、Melody 90%/30%、ChaosCourt、剧情与拍卖 | 管理、单场景、Whale 迁移/鲸背、Melody 90% Harp、个人奖励 | 部分覆盖；30% 音符、声刃、水墙/漩涡、ChaosCourt、剧情/拍卖缺失 |
+| Ilmata / Guild Challenge | 管理、单/多场景、Whale、Melody 90%/30%、ChaosCourt、剧情与拍卖 | 管理、单场景、Whale 迁移/鲸背、Melody 90% Harp/30% Opening Movement、ChaosCourt、个人奖励 | 部分覆盖；声刃、水墙/漩涡、15% 末段、Shadow/Almagia、剧情/拍卖缺失；真实客户端兼容未验证 |
 | 公会 | 创建、科技、建筑、之家、篝火、商队、黑市、联赛、招募、弹劾、合并、狩猎、语音 | 创建、科技、建筑、之家、篝火、商队、黑市、联赛、邮件、召集 | 部分覆盖；弹劾、合并、狩猎、语音、雕像和精英赛制缺失 |
 | 领土、攻城、阵营 | 领土战、拍卖、战争机器、护送、荣耀、完整攻城与阵营日常 | 领土层级、拍卖、队列、据点、机器/载具/炮弹、护送、赛季荣耀 | 部分覆盖；攻城器械/城墙/弓箭/召唤台及阵营世界缺失 |
 | 交易与经济 | 玩家交易、摊位、世界/公会/活动拍卖、礼物码、付费商品 | NPC/点/公会商店、货币兑换、公会黑市、领土拍卖、邮件 | 部分覆盖；玩家交易、摊位、普通拍卖、礼物码缺失 |
@@ -70,10 +70,10 @@
 
 | 上游增量 | 上游入口 | Prontera 状态 |
 | --- | --- | --- |
-| Melody 30% Opening Movement：52 秒音符阶段、红蓝变身、三轮音符、击退与爆炸 | `MelodyStaffService.cs` | 缺失 |
+| Melody 30% Opening Movement：52 秒音符阶段、红蓝变身、三轮音符、击退与爆炸 | `MelodyStaffService.cs` | 已接入服务端闭环、重连补发与 Boss 隐藏/重建；真实客户端表现未验证 |
 | Bagpipe 声刃、三角/方形/环形弹道、水墙与漩涡 | `MelodyBulletsService.cs` | 缺失 |
 | Ride 路线长度/采样/拐点提取与房间循环生命周期修复 | `RideRoute.cs`、`ScriptedDungeonService.Ride.cs` | 已接入路线、alone、drive、座位与续关；真实客户端手感未验证 |
-| ChaosCourt 改为房间循环调度，修复离场玩家 buff 清理和并发运行状态 | `ChaosCourtService*.cs` | 整个 ChaosCourt 缺失 |
+| ChaosCourt 改为房间循环调度，修复离场玩家 buff 清理和并发运行状态 | `ChaosCourtService*.cs` | 已接入三阶段、血量地板/跳阶段、预警数据、随机选择、Kun/灯光/音乐盒/音符与清理；inferred 规则及真实客户端表现未验证 |
 | 技能 cleanse：Silence/Blind/Stun/Frozen/Petrify 与毒类 debuff 清理 | `SkillCleanse.cs` | 已接入锁定、范围与治疗命中；含 +50/+79 副本、不可驱散限制及 Detoxify 持续毒免疫 |
 | Whale 迁移、逃脱与鲸背脚本修复 | `ScriptedDungeonService.Whale*.cs`、`WhaleBackService.cs` | 已有 Whale 子集，需要逐条回归对齐 |
 | 场景可见性、社交 owner cache、UserData/Mail 所有权修复 | `World.Visibility.cs`、`SocialOwnerCache.cs`、`UserDataService.cs` | 部分具备同类机制，未按最新语义对齐 |
@@ -96,6 +96,8 @@
 - 按 `RaidTrialsService.RaidTrials.cs`、`RaidTrialVerdict.cs` 与 `raid-trials.json` 的 `nasha` 接入第一块 raid trial：多人副本 Boss 触发、25 秒计时、每玩家 type-4 圈点、倒计时提示、15 秒 Boss hold/show、圈内 Perfect State、圈外 35% 最大生命伤害、AOI 重同步与中断/实例清理；未支持规则失败关闭。
 - 按上游静态规则扩展到 Maya、Osiris、Pharaoh、Orc Hero 与 Baphomet：玩家脚下圈点在启动时冻结，`shelter` 使用 Boss→掩体阴影，`spread` 标记玩家及附近玩家并去重；每个 trial 独立重复调度，结束后保留 6 秒安静间隔。
 - 按 `SkillCleanse.cs` 与 `CombatEffectsService.ApplyFriendlyRecipientsAsync` 接入技能净化：锁定、范围和治疗命中均先处理 Buff/治疗，再按 `_kLogicData` 类别及 +50/+79 副本驱散；保留友方、无关类别与 `_iDisperse=0` 的控制。Antidote/Detoxify 额外清除不可驱散的毒类副本，Detoxify 的 15011 组 Buff 存续期间拒绝外部毒 Buff。
+- 按 `MelodyStaffService.cs` 接入 30% Opening Movement：52 秒阶段、三轮 15 秒音符、红蓝形态、4 米同色触碰、异色击退、30% 最大生命爆炸、场景/镜头/BGM 恢复、重连补发，以及先 31037 移除、1.5 秒后重建 Boss 的两步协议序列。
+- 按 `ChaosCourtService*.cs` 接入三阶段脚本：70%/40% 血量地板与跨阈值跳阶段、Almagia/8 雕像、EffectData `m_kWarningRange` 时长/圆形/环带/矩形几何、每场独立种子随机目标、红蓝音符、Kun 吸/推/俯冲/漩涡、灯光、音乐盒水柱、冲击波和脚本单位伤害/奖励隔离；大量判定仍继承上游 inferred 边界。
 
 ## Service 根覆盖统计
 
@@ -105,12 +107,12 @@
 | Character | 4 | 12 | 9 | 25 |
 | Combat | 0 | 5 | 1 | 6 |
 | Core | 6 | 1 | 0 | 7 |
-| Dungeon | 1 | 6 | 7 | 14 |
+| Dungeon | 1 | 8 | 5 | 14 |
 | Guild | 3 | 5 | 3 | 11 |
 | Market | 0 | 1 | 4 | 5 |
 | Social | 1 | 4 | 6 | 11 |
 | Territory | 1 | 2 | 2 | 5 |
-| **合计** | **18** | **48** | **47** | **113** |
+| **合计** | **18** | **50** | **45** | **113** |
 
 ### 领域明细
 
@@ -118,7 +120,7 @@
 - **Character**：主路径 `AppraisalService`、`EnchantService`、`GatheringService`、`LifeJobService`；部分 `AwardService`、`CardService`、`CharacterInventoryService`、`CharacterService`、`CharacterStatsService`、`EquipmentService`、`FunctionService`、`ItemBoxService`、`PowerService`、`RewardService`、`SkillService`、`TitleService`；缺失 `CareerSpecialService`、`EmblemService`、`GenreService`、`MountService`、`ParagonService`、`PetFollowerService`、`PetService`、`TotemService`、`WardrobeService`。
 - **Combat**：主路径 无；部分 `BuffService`、`CombatEffectsService`、`CombatService`、`MonsterService`、`SkillCastingService`；缺失 `PetCombatService`。
 - **Core**：主路径 `ReconnectService`、`RoleSessionService`、`SceneService`、`WorldCommonService`、`WorldCoreService`、`WorldInteractionService`；部分 `WorldEffectsService`；缺失 无。
-- **Dungeon**：主路径 `InstanceService`；部分 `DungeonMatchService`、`DungeonService`、`DungeonStatisticsService`、`RaidTrialsService`、`ScriptedDungeonService`、`WhaleBackService`；缺失 `ChaosCourtService`、`MelodyBulletsService`、`MelodyStaffService`、`RealmOfGodsService`、`TowerService`、`TrainingService`、`ValhallaService`。
+- **Dungeon**：主路径 `InstanceService`；部分 `ChaosCourtService`、`DungeonMatchService`、`DungeonService`、`DungeonStatisticsService`、`MelodyStaffService`、`RaidTrialsService`、`ScriptedDungeonService`、`WhaleBackService`；缺失 `MelodyBulletsService`、`RealmOfGodsService`、`TowerService`、`TrainingService`、`ValhallaService`。
 - **Guild**：主路径 `GuildCampfireService`、`GuildCaravanService`、`GuildTechService`；部分 `GuildChallengeService`、`GuildHomeService`、`GuildLeagueService`、`GuildService`、`GuildWartimeService`；缺失 `DraculaWeddingService`、`GuildHuntingService`、`GuildVoiceService`。
 - **Market**：主路径 无；部分 `ShopService`；缺失 `AuctionService`、`GiftCodeService`、`StallsService`、`TradeService`。
 - **Social**：主路径 `MailService`；部分 `ChatService`、`FriendExtraService`、`PersonalService`、`TeamService`；缺失 `AdventureGroupService`、`EmojiService`、`FeedbackService`、`PraiseService`、`SocialOutfitService`、`TavernService`。
@@ -126,7 +128,7 @@
 
 ## 优先建议
 
-1. **先对齐最新 Ilmata 增量**：Opening Movement、声刃、水墙/漩涡、ChaosCourt，直接缩小与当前上游的可见差距。
+1. **继续对齐 Ilmata 增量**：声刃、水墙/漩涡与 15% 末段，直接缩小与当前上游的可见差距。
 2. **补脚本副本基础能力**：companions、ride/drive 与 raid trial 静态规则已完成；继续占位/击杀和移动组合规则，tower 保持独立切片。
 3. **补 Mock Battle 与 Survivor**：从当前 Mock 壳进入真实战场生成、计分、结算和奖励。
 4. **补经济闭环**：玩家交易、摊位、普通拍卖和礼物码，优先于新的外围活动。

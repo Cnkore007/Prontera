@@ -219,6 +219,23 @@ impl crate::LoopState {
         is_lope_skill(skill) && self.guild_challenge_lope_active(session_id)
     }
 
+    pub(super) fn guild_challenge_lope_air(&self, session_id: u64, now: u64) -> bool {
+        self.melody_lope_air
+            .get(&session_id)
+            .is_some_and(|until| *until >= now)
+            || self.guild_challenge.sliding.contains(&session_id)
+                && self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|session| session.role.as_ref())
+                    .is_some_and(|role| {
+                        role.allowance
+                            .carry
+                            .as_ref()
+                            .is_some_and(|carry| carry.end_ms >= now)
+                    })
+    }
+
     pub(super) fn guild_challenge_sliding(&self, session_id: u64) -> bool {
         self.whale_chute_active(session_id)
             && self.sessions.get(&session_id).is_some_and(|session| {
@@ -468,6 +485,14 @@ impl crate::LoopState {
             .is_some_and(|actors| actors.get(uid as u64).is_some())
     }
 
+    pub(super) fn guild_challenge_chaos_script_unit(&self, instance_id: i64, uid: i64) -> bool {
+        self.chaos_court_runs
+            .get(&instance_id)
+            .is_some_and(|runtime| {
+                runtime.script_units.contains(&uid) || runtime.summoned.contains(&uid)
+            })
+    }
+
     pub(super) fn guild_challenge_boss_hp(&self, run: &guild_challenge::Run) -> i64 {
         self.monsters
             .values()
@@ -485,6 +510,9 @@ impl crate::LoopState {
     /// Clamp a hit before HP publication, so the phase floor is authoritative for
     /// normal attacks, skills and area damage alike.
     pub(super) fn guild_challenge_damage(&self, instance_id: i64, uid: i64, damage: i64) -> i64 {
+        if let Some(damage) = self.guild_challenge_chaos_court_damage(instance_id, uid, damage) {
+            return damage;
+        }
         if let Some(damage) = self.guild_challenge_melody_damage(instance_id, uid, damage) {
             return damage;
         }
@@ -516,9 +544,27 @@ impl crate::LoopState {
         damage.min(unit.hp.saturating_sub(floor).max(0))
     }
 
+    pub(super) fn guild_challenge_damage_for_session(
+        &self,
+        instance_id: i64,
+        uid: i64,
+        session_id: u64,
+        damage: i64,
+    ) -> i64 {
+        let damage =
+            self.guild_challenge_chaos_court_note_damage(instance_id, uid, session_id, damage);
+        if self.guild_challenge_chaos_script_unit(instance_id, uid) {
+            return damage;
+        }
+        self.guild_challenge_damage(instance_id, uid, damage)
+    }
+
     /// Periodic damage reaches the same floor without going through the swing
     /// resolver. Refuse the death instead of letting a phase-II/IV boss die.
     pub(super) fn guild_challenge_blocks_death(&self, instance_id: i64, uid: i64) -> bool {
+        if let Some(blocked) = self.guild_challenge_chaos_court_blocks_death(instance_id, uid) {
+            return blocked;
+        }
         if let Some(blocked) = self.guild_challenge_melody_blocks_death(instance_id, uid) {
             return blocked;
         }

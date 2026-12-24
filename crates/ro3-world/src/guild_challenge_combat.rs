@@ -470,6 +470,8 @@ impl crate::LoopState {
         } else {
             self.send_guild_challenge_base(&run, i32::from(run.started_ms.is_some()));
             self.sync_guild_challenge_melody_lope(session_id);
+            self.sync_guild_challenge_melody_staff(session_id);
+            self.sync_guild_challenge_chaos_court(session_id);
             self.tell_guild_challenge_whale_back_jellies(run_id);
             if run
                 .whale
@@ -605,6 +607,7 @@ impl crate::LoopState {
                 unit.instance_id == instance_id
                     && unit.life == crate::MonsterLife::Alive
                     && !self.guild_challenge_whale_back_script_spawned(instance_id, unit.uid)
+                    && !self.guild_challenge_chaos_script_unit(instance_id, unit.uid)
                     && self
                         .guild_challenge_actors
                         .get(&instance_id)
@@ -708,6 +711,7 @@ impl crate::LoopState {
                             self.begin_guild_challenge_whale(run_id);
                         } else {
                             self.begin_guild_challenge_melody(run_id);
+                            self.begin_guild_challenge_chaos_court(run_id);
                             self.send_guild_challenge_base(&started, 1);
                         }
                         for member in loaded {
@@ -858,6 +862,8 @@ impl crate::LoopState {
         }
         self.cleanup_instance_monsters(run_id);
         self.cleanup_guild_challenge_melody(run_id);
+        self.cleanup_guild_challenge_melody_staff(run_id);
+        self.cleanup_guild_challenge_chaos_court(run_id);
         if run.members.is_empty() {
             self.guild_challenge.runs.remove(&run_id);
         }
@@ -1333,6 +1339,8 @@ impl crate::LoopState {
             }
             if run.started_ms.is_some() {
                 self.tick_guild_challenge_melody(run_id);
+                self.tick_guild_challenge_melody_staff(run_id);
+                self.tick_guild_challenge_chaos_court(run_id);
                 self.tick_guild_challenge_whale_back(run_id);
                 let present = self.guild_challenge_present(&run);
                 let all_dead = !present.is_empty()

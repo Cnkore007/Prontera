@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Melody's 30% Opening Movement stage, including three note rounds, red/blue transformations, matching-note removal, opposing-note knockback, remaining-note explosions, camera/BGM/scenery restoration, reconnect resync, and the two-step Boss hide/rebuild sequence.
+- Nightmare ChaosCourt's authoritative three-phase script, including HP floors and phase skipping, Almagia and statue placement, data-driven warning timing and geometry, seeded random targets, note colours, Kun actions, stage lights, music-box pillars, shockwaves, cleanup, and script-unit damage/reward isolation.
+
 ### Changed
 
 - Replace the MIT option with [MIT + NO CLAUDE (MITNC-1.0)](LICENSE-MITNC), a source-available license that excludes Anthropic, PBC and related parties. Existing GPL licensing and prior releases remain unchanged.

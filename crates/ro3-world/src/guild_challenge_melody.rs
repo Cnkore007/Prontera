@@ -2,7 +2,8 @@
 //!
 //! Upstream `ScriptedDungeonService.MelodyPhases.cs`. This slice owns the
 //! authoritative hold/guard state and the 90% Harp/Lope beat; Shadow, Almagia,
-//! Water Wall, Vortex, Movement and the last Harp remain separate encounter work.
+//! Water Wall, Vortex and the last Harp remain separate encounter work. The
+//! 30% Movement lives in `guild_challenge_melody_staff`.
 
 use ro3_proto::romsg::{
     custom_param, CustomData, CustomDataChange, CustomParam, MsgSource, SystemBoardCastMsgNtf,
@@ -45,6 +46,7 @@ pub struct MelodyRun {
     pub harp_until_ms: u64,
     pub harp_cast_serial: i64,
     pub harp_started: bool,
+    pub movement_started: bool,
 }
 
 impl MelodyRun {
@@ -66,6 +68,7 @@ impl MelodyRun {
             harp_until_ms: 0,
             harp_cast_serial: 0,
             harp_started: false,
+            movement_started: false,
         };
         run.guard_hp = next_hold(&run, max_hp);
         run
@@ -107,6 +110,11 @@ impl MelodyRun {
         // Lope window and an already-cast Harp keep running; the next 90% beat
         // may open a new window/cast once this one is over.
         self.harp_started = false;
+        self.movement_started = false;
+    }
+
+    pub fn reached_movement(&self) -> bool {
+        self.next >= 5
     }
 
     pub fn start_countdown(&mut self, now: u64) {
@@ -157,12 +165,11 @@ impl MelodyRun {
     pub fn advance(&mut self, hp: i64, max_hp: i64, now: u64) -> (Vec<i32>, Option<i64>) {
         let mut chats = Vec::new();
         let mut healed = None;
+        if self.hold_until_ms > 0 && self.hold_until_ms > now {
+            return (chats, healed);
+        }
         if self.hold_until_ms > 0 {
-            if now < self.hold_until_ms {
-                return (chats, healed);
-            }
             self.hold_until_ms = 0;
-            self.guard_triggered.set(false);
             self.guard_hp = next_hold(self, max_hp);
         }
         while self.next < THRESHOLDS.len() && self.hold_until_ms == 0 {
@@ -278,6 +285,7 @@ impl crate::LoopState {
         };
         let Some(unit) = self.monsters.get(&melody.boss).cloned() else {
             self.melody_runs.remove(&run_id);
+            self.cleanup_guild_challenge_melody_staff(run_id);
             return;
         };
         if run.settled || unit.life != crate::MonsterLife::Alive {
@@ -290,6 +298,7 @@ impl crate::LoopState {
         }
         for session_id in self.guild_challenge_room_members(&run) {
             self.sync_guild_challenge_melody_lope_form(session_id);
+            self.sync_guild_challenge_melody_staff_form(session_id);
         }
         if unit.target.is_none() && (melody.next > 0 || melody.hold_until_ms > 0) {
             let scene = unit.scene;
@@ -303,6 +312,7 @@ impl crate::LoopState {
             let melody = self.melody_runs.get_mut(&run_id).unwrap();
             melody.restart(max_hp);
             self.sync_melody_bar(run_id, uid, now);
+            self.cleanup_guild_challenge_melody_staff(run_id);
             return;
         }
         if unit.target.is_some() || unit.hp < unit.template.max_hp {
@@ -312,6 +322,7 @@ impl crate::LoopState {
                 .start_countdown(now);
         }
         let previous_next = melody.next;
+        let movement_ready = melody.next == 4 && melody.guard_triggered.get();
         let (chats, healed) =
             self.melody_runs
                 .get_mut(&run_id)
@@ -329,6 +340,11 @@ impl crate::LoopState {
         }
         if previous_next == 0 && self.melody_runs[&run_id].next > 0 {
             self.open_melody_lope_window(run_id, now, 35_000);
+        }
+        if (self.melody_runs[&run_id].movement_started || movement_ready)
+            && !self.melody_staff_runs.contains_key(&run_id)
+        {
+            self.begin_guild_challenge_melody_staff(run_id, now);
         }
         if self.melody_runs[&run_id].next > 0 && !self.melody_runs[&run_id].harp_started {
             self.cast_melody_harp(run_id, now);
@@ -547,9 +563,14 @@ impl crate::LoopState {
         }
     }
 
+    pub(super) fn cleanup_melody_lope_window(&mut self, run_id: i64) {
+        self.close_melody_lope_window(run_id);
+    }
+
     pub(super) fn cleanup_guild_challenge_melody(&mut self, run_id: i64) {
         self.close_melody_lope_window(run_id);
         self.melody_runs.remove(&run_id);
+        self.cleanup_guild_challenge_melody_staff(run_id);
     }
 
     pub(super) fn guild_challenge_melody_evades(

@@ -116,8 +116,10 @@ pub mod gathering;
 pub mod guild_campfire;
 pub mod guild_caravan;
 pub mod guild_challenge;
+mod guild_challenge_chaos_court;
 pub mod guild_challenge_combat;
 mod guild_challenge_melody;
+mod guild_challenge_melody_staff;
 #[cfg(test)]
 mod guild_challenge_tests;
 mod guild_challenge_whale;
@@ -1959,6 +1961,9 @@ struct LoopState {
     guild_challenge_actors: HashMap<i64, scripted::SceneActors>,
     whale_back: HashMap<i64, guild_challenge_whale_back::WhaleBackRuntime>,
     melody_runs: HashMap<i64, guild_challenge_melody::MelodyRun>,
+    melody_staff_runs: HashMap<i64, guild_challenge_melody_staff::StaffRun>,
+    melody_staff_rebuilds: HashMap<i64, (i64, u64, i32, Vec<u64>)>,
+    chaos_court_runs: HashMap<i64, guild_challenge_chaos_court::ChaosRun>,
     melody_lope_air: HashMap<u64, u64>,
     melody_lope_form: HashSet<u64>,
     scripted_mechanics: scripted::MechanicsRuntime,
@@ -2126,6 +2131,9 @@ impl LoopState {
             guild_challenge_actors: HashMap::new(),
             whale_back: HashMap::new(),
             melody_runs: HashMap::new(),
+            melody_staff_runs: HashMap::new(),
+            melody_staff_rebuilds: HashMap::new(),
+            chaos_court_runs: HashMap::new(),
             melody_lope_air: HashMap::new(),
             melody_lope_form: HashSet::new(),
             scripted_mechanics: scripted::MechanicsRuntime::default(),
@@ -11014,7 +11022,12 @@ impl LoopState {
                 let damage = if guild_challenge_whale::is_lope_skill(swing.skill) {
                     0
                 } else {
-                    self.guild_challenge_damage(instance_id, uid, damage)
+                    self.guild_challenge_damage_for_session(
+                        instance_id,
+                        uid,
+                        swing.session_id.try_into().unwrap_or(0),
+                        damage,
+                    )
                 };
                 let hp = (unit.hp - damage).max(0);
                 hits.push((uid, damage, result, hp, template));
@@ -19124,6 +19137,8 @@ impl LoopState {
         // and airtime immediately so a later scene load can publish them afresh.
         self.melody_lope_form.remove(&session_id);
         self.melody_lope_air.remove(&session_id);
+        self.clear_guild_challenge_melody_staff_form(session_id);
+        self.sync_guild_challenge_chaos_court_forms(session_id);
         if let Some((role_id, scene)) = self
             .sessions
             .get(&session_id)
@@ -19985,7 +20000,7 @@ impl LoopState {
             .map_or(0, |role| role.instance_id);
         let template = unit.template.clone();
         let now = now_ms();
-        let amount = self.guild_challenge_damage(instance_id, uid, amount);
+        let amount = self.guild_challenge_damage_for_session(instance_id, uid, session_id, amount);
         let hp = unit.hp.saturating_sub(amount);
         if amount > 0 {
             self.record_territory_stat(instance_id, source.uid, 0, amount);
@@ -20008,7 +20023,9 @@ impl LoopState {
         };
         self.broadcast_monster(scene, source.uid, 0, msg_id::SKILL_HIT, &hit);
         if hp == 0 {
-            if !self.guild_challenge_whale_back_script_spawned(instance_id, uid) {
+            if !self.guild_challenge_whale_back_script_spawned(instance_id, uid)
+                && !self.guild_challenge_chaos_script_unit(instance_id, uid)
+            {
                 self.pending_kill_rewards.push(PendingKill {
                     role: source.uid,
                     monster_uid: uid,

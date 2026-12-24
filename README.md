@@ -24,7 +24,7 @@ HTTP 登录与运维接口 · MicroGate · GameGate · 权威世界循环 · SQL
 - **v0.0.2 反馈修复**：公会创建按 `GuildCreateCostShow` 扣费，队伍标记支持 10 槽同步与重连恢复，野外 MVP 简报补齐全部配置 MVP 和复活倒计时。
 - **仓库安全与维护工作流**：CI、Dependabot、依赖审计与 Secret Scanning 已接入。
 - **OnePiece / Rift** 权威运行时：公共地图石柱、ready check、私有 Boss 房间、超时/团灭与持久化奖励。
-- **Ilmata / Guild Challenge**：公会管理、单场景战斗、Whale 跨场景迁移、鲸背战斗与 Melody 90% Harp/Lope。
+- **Ilmata / Guild Challenge**：公会管理、单场景战斗、Whale 跨场景迁移、鲸背战斗、Melody 90% Harp/Lope 与 30% Opening Movement、三阶段 ChaosCourt 权威脚本。
 - **Bonus Time 与生活职业**：野外计时、奖励池、配方学习、锻造、称号与技能修正。
 - **脚本化副本 12/12 目录接入**：补齐 seek、shelter、slide/shuffle、guides、cannon、飞船巡航、远程 AOI、ride/drive、companions 与场景续关；1022001 已接入友方 NPC 战斗。
 - **Raid trial 静态切片**：Nasha、Maya、Osiris、Pharaoh、Orc Hero 与 Baphomet 的 8 个静态 trial 已接入，覆盖 `stand`、`avoid`、`spread`、`shelter`、重复调度、标记 buff 与 AOI/实例清理；其余 10 个脚本、42 个 trial 仍未移植。
