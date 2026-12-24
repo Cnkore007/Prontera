@@ -10268,7 +10268,12 @@ impl LoopState {
         let hostile = !hostile_tuples(row).is_empty();
         let friendly =
             data.skill_relation(row, true, true) || data.skill_relation(row, true, false);
-        let buff_only = !normal && !heal && !damaging && (!buff_tuples(row).is_empty() || hostile);
+        let buff_only = !normal
+            && !heal
+            && !damaging
+            && (!buff_tuples(row).is_empty()
+                || hostile
+                || !Self::skill_cleanse_kinds(row).is_empty());
         if buff_only && friendly && release == 8 {
             // `ErrorCodes.SkillRequirements`: an aimed-point friendly-buff area is not ported.
             return refuse(self, 3018);
@@ -10817,6 +10822,7 @@ impl LoopState {
             });
             // Buffs and stat publication apply to every healed ally.
             self.apply_skill_buffs(session_id, target_session, row);
+            self.apply_skill_cleanse(target_session, row);
             self.publish_player_stats(target_session, true);
         }
         if dsts.is_empty() {
@@ -11265,6 +11271,7 @@ impl LoopState {
             self.sync_territory_escort_cart_actors();
         }
         self.apply_skill_buffs(session_id, session_id, &row);
+        self.apply_skill_cleanse(session_id, &row);
     }
 
     /// The monsters an `_iRangeType` 2 row covers around the cast's centre
@@ -18203,6 +18210,99 @@ impl LoopState {
         ))
     }
 
+    /// Upstream `SkillCleanse.Kinds`: Cleanse reads its status kinds from `_kLogicData`,
+    /// while Antidote and Detoxify always remove the Poisoned kind.
+    fn skill_cleanse_kinds(row: &serde_json::Value) -> Vec<i32> {
+        match row
+            .get("_kScriptLogic")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+        {
+            "Cleanse" | "Cleanse2" => ro3_data::numbers(row, "_kLogicData")
+                .into_iter()
+                .map(|kind| kind as i32)
+                .collect(),
+            "PoisonBoom" | "jieduji" => vec![1],
+            _ => Vec::new(),
+        }
+    }
+
+    /// `SkillCleanse.OfKind`: copied statuses retain the kind in the first category,
+    /// offset by +50 or +79 (Silence 6/56/85, Poisoned 1/51/80).
+    fn skill_cleanses_buff(kinds: &[i32], row: &serde_json::Value) -> bool {
+        let Some(kind) = ro3_data::numbers(row, "_kBuffCategory").first().copied() else {
+            return false;
+        };
+        if !kind.is_finite() || kind < i32::MIN as f64 || kind > i32::MAX as f64 {
+            return false;
+        }
+        let kind = kind as i32;
+        ro3_data::int(row, "_iType") == 2
+            && ro3_data::int(row, "_iDisperse") != 0
+            && kinds
+                .iter()
+                .any(|wanted| *wanted == kind || *wanted + 50 == kind || *wanted + 79 == kind)
+    }
+
+    /// `SkillCleanse.Poisons`: Poisoned and its copies, regardless of `_iDisperse`.
+    fn skill_poison_buff(row: &serde_json::Value) -> bool {
+        ro3_data::int(row, "_iType") == 2
+            && ro3_data::numbers(row, "_kBuffCategory")
+                .first()
+                .is_some_and(|kind| matches!(*kind, 1.0 | 51.0 | 80.0))
+    }
+
+    /// `ApplyFriendlyRecipientsAsync` cleanses every recipient after its buff/heal pass.
+    /// Detoxify's Poisoned match is the sole exception to `_iDisperse` (`SkillCleanse.Poisons`).
+    fn apply_skill_cleanse(&mut self, session_id: u64, row: &serde_json::Value) -> bool {
+        let kinds = Self::skill_cleanse_kinds(row);
+        if kinds.is_empty() {
+            return false;
+        }
+        let poison_only = matches!(
+            row.get("_kScriptLogic")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+            "PoisonBoom" | "jieduji"
+        );
+        let data = self.world_data.data();
+        let now = now_ms();
+        let guids: Vec<i64> = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+            .map(|role| {
+                role.buffs
+                    .iter()
+                    .filter(|buff| {
+                        buff.expire_ms > now
+                            && data
+                                .row("BuffConfig", i64::from(buff.config_id))
+                                .is_some_and(|buff_row| {
+                                    Self::skill_cleanses_buff(&kinds, buff_row)
+                                        || poison_only && Self::skill_poison_buff(buff_row)
+                                })
+                    })
+                    .map(|buff| buff.guid)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if guids.is_empty() {
+            return false;
+        }
+        if let Some(role) = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|session| session.role.as_mut())
+        {
+            role.buffs.retain(|buff| !guids.contains(&buff.guid));
+        }
+        self.publish_buff_removed(session_id, &guids);
+        self.rebuild_player_properties(session_id);
+        self.publish_player_stats(session_id, false);
+        true
+    }
+
     /// Rolls and applies a row's `_kBuff1` to one role (`ApplyFriendlyRecipientsAsync`'s
     /// buff loop), then publishes the buffs and the stat change they bring. The caster's
     /// sheet feeds shield amounts; the recipient's sheet is the other side of the formula.
@@ -18626,7 +18726,9 @@ impl LoopState {
             if !self.skill_buff_recipient(&row, swing.role, recipient_id) {
                 continue;
             }
-            if self.apply_skill_buffs(session_id, recipient_session, &row) {
+            let changed = self.apply_skill_buffs(session_id, recipient_session, &row)
+                | self.apply_skill_cleanse(recipient_session, &row);
+            if changed {
                 dsts.push(DamageInfo {
                     dst_id: recipient_id,
                     damage: 0,
@@ -25163,6 +25265,14 @@ fn incoming_player_buff_duration(
     if source == uid {
         return Some(duration);
     }
+    if LoopState::skill_poison_buff(buff_row)
+        && buffs
+            .iter()
+            .filter(|buff| buff.expire_ms > now)
+            .any(|buff| buff.config_id / 100 == 15_011)
+    {
+        return None;
+    }
     if unit_resists_control(data, buffs, buff_row, now) {
         return None;
     }
@@ -28656,6 +28766,7 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    mod skill_cleanse_tests;
     use ro3_db::{Db, DbConfig};
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};

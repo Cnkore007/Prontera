@@ -12,6 +12,7 @@
 
 ### Added
 
+- Skill cleanse support for Cleanse/Cleanse2, Antidote, and Detoxify, including +50/+79 debuff copies, non-dispellable poison removal, delayed poison immunity, protocol notifications, and regression coverage for locked, area, and healing casts.
 - Static raid trials for Maya, Osiris, Pharaoh, Orc Hero, and Baphomet, including frozen player circles, shelter shadows, marked-player spread verdicts, per-trial repeat scheduling, mark-buff cleanup, and maximum-HP failure damage.
 - Nasha's raid `Dance test` (`stand` rule), including multi-dungeon Boss activation, timed trigger circles, countdown tips, Boss hold/show, Perfect State rewards, maximum-HP failure damage, AOI resync, and cleanup.
 - Scripted dungeon companions for `1022001`, including independent target/search/attack AI, participant kill credit, monster retaliation, Boss area hits, AOI isolation, cleanup, and permanent death.

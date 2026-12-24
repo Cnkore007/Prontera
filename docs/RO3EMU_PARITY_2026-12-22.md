@@ -6,7 +6,7 @@
 
 | 项目 | 提交 |
 | --- | --- |
-| Prontera | [`0ab9ff6`](https://github.com/Cnkore007/Prontera/commit/0ab9ff6) + 本地 companions / Nasha raid trial 切片 |
+| Prontera | [`8ae9dec`](https://github.com/Cnkore007/Prontera/commit/8ae9dec) + 本地技能净化切片（基于 `main` `9545d36` / `v0.0.3`） |
 | ro3emu C# 服务端 | [`0e45b36570be414754f04f7493675e5425a0a12b`](https://github.com/aethai/ro3emu-server/commit/0e45b36570be414754f04f7493675e5425a0a12b)（`v1.0.42`） |
 | 上次 C# 审计基线 | `b2b6fba77e618e612ed79c5e0fe09031959c68f6` |
 | Rust 参考仓库 | [`8a387c9da158e7b1b4d9035f9c6394bebf10a4be`](https://github.com/Cnkore007/ro3emu-rs/commit/8a387c9da158e7b1b4d9035f9c6394bebf10a4be) |
@@ -19,7 +19,7 @@
 - 内容广度仍有明显差距。按上游 113 个领域 `*Service.cs` 根等权统计：**18 个主路径覆盖、48 个部分覆盖、47 个缺失**。
 - 以“主路径覆盖 = 1、部分覆盖 = 0.5、缺失 = 0”计算，粗粒度覆盖率为 **37.2%**；其中至少存在可玩路径的服务占 **58.4%**。该数字只衡量功能清单广度，不代表代码质量、代码行覆盖率或真实客户端兼容率。
 - 最大缺口集中在：宠物/坐骑/图腾/时装、Paragon/Starshatter、交易/摊位/普通拍卖、冒险/酒馆/语音、Survivor/Chicken 等活动、Tower/Valhalla/Realm of Gods、完整攻城与阵营世界，以及 Ilmata 30% 音符阶段等最新脚本逻辑。
-- ro3emu `v1.0.42` 相对上次审计基线主要新增登录、生命周期、tick recorder、dormancy 与 combat stats 性能优化；Prontera 已补齐 Ride 路线与驾驶切片，Melody 30%、ChaosCourt 和技能 cleanse 仍未覆盖。
+- ro3emu `v1.0.42` 相对上次审计基线主要新增登录、生命周期、tick recorder、dormancy 与 combat stats 性能优化；Prontera 已补齐 Ride 路线与驾驶切片、companions、6 脚本/8 静态 raid trial 及技能 cleanse，Melody 30% 与 ChaosCourt 仍未覆盖。
 
 ## 统计口径
 
@@ -48,7 +48,7 @@
 | 账号、会话、封禁、重连 | 账号、令牌、封禁、角色会话、断线恢复、关服 drain | PBKDF2、令牌、封禁、同角色重连、grace、最终保存与 drain | 主路径覆盖 |
 | 地图、场景、导航、AOI | 场景、传送、Kafra、wing、频道、区域、可见性、夜景 | 场景、导航高度、传送、Kafra、wing、频道、AOI、区域触发 | 主路径覆盖；夜景和部分最新可见性语义缺失 |
 | 角色成长、技能、天赋 | 等级/职业经验、属性、技能、天赋、共鸣、Paragon、职业专精 | 属性、等级/职业经验、技能、天赋、功能开放、战力 | 部分覆盖；Paragon、共鸣和职业专精不足 |
-| 战斗、Buff、怪物 AI | 伤害/治疗、控制、能量、光环、Boss 技能、召唤、宠物战斗、cleanse | 普攻/技能、Buff/Debuff、护盾、周期效果、光环、控制、Boss 轮转/召唤/地面物/位移 | 部分覆盖；宠物战斗、完整技能族和 cleanse 缺失 |
+| 战斗、Buff、怪物 AI | 伤害/治疗、控制、能量、光环、Boss 技能、召唤、宠物战斗、cleanse | 普攻/技能、Buff/Debuff、护盾、周期效果、光环、控制、技能 cleanse、Boss 轮转/召唤/地面物/位移 | 部分覆盖；宠物战斗与完整技能族仍缺失 |
 | 背包、装备、卡牌、制造 | 装备、鉴定、词条、强化、精炼、卡牌图鉴/闪卡、制造、附魔、时装/坐骑/图腾 | 背包、装备、鉴定、强化、精炼、卡牌镶嵌/升级/方案、制造、附魔、奖励盒 | 部分覆盖；图鉴/闪卡及外观养成缺失 |
 | 生活职业与 Bonus Time | 职业、配方、采集、称号、活力、魔法食物、AFK | 职业、锻造、采集/小游戏、称号/技能修正、活力药剂、魔法食物、季节重置、Bonus Time | 主路径覆盖；Type 35 同样明确排除 |
 | 任务、日常、活动 | 47 个 NewActivity 行、任务域、活动通行证、月卡、抽卡、探索、Journey、Season Eve 等 | 任务子集、每日/每周、七日签到、阶段/成长、MVP、Rift、Mock 壳 | 部分覆盖；大量活动系统缺失 |
@@ -74,7 +74,7 @@
 | Bagpipe 声刃、三角/方形/环形弹道、水墙与漩涡 | `MelodyBulletsService.cs` | 缺失 |
 | Ride 路线长度/采样/拐点提取与房间循环生命周期修复 | `RideRoute.cs`、`ScriptedDungeonService.Ride.cs` | 已接入路线、alone、drive、座位与续关；真实客户端手感未验证 |
 | ChaosCourt 改为房间循环调度，修复离场玩家 buff 清理和并发运行状态 | `ChaosCourtService*.cs` | 整个 ChaosCourt 缺失 |
-| 技能 cleanse：Silence/Blind/Stun/Frozen/Petrify 与毒类 debuff 清理 | `SkillCleanse.cs` | 缺失 |
+| 技能 cleanse：Silence/Blind/Stun/Frozen/Petrify 与毒类 debuff 清理 | `SkillCleanse.cs` | 已接入锁定、范围与治疗命中；含 +50/+79 副本、不可驱散限制及 Detoxify 持续毒免疫 |
 | Whale 迁移、逃脱与鲸背脚本修复 | `ScriptedDungeonService.Whale*.cs`、`WhaleBackService.cs` | 已有 Whale 子集，需要逐条回归对齐 |
 | 场景可见性、社交 owner cache、UserData/Mail 所有权修复 | `World.Visibility.cs`、`SocialOwnerCache.cs`、`UserDataService.cs` | 部分具备同类机制，未按最新语义对齐 |
 | Adventure、Festival、Prontera Defense、NewActivity 调整 | 对应 ActivityService | 多数系统缺失 |
@@ -95,6 +95,7 @@
 - 按 `RaidTrialsService.Companions.cs`、`CompanionUnit.cs` 与 `MonsterService.Companions.cs` 接入独立友方 UID/AOI、严格 actor 准入、索敌/技能/追击/回位、玩家优先目标、伤害与击杀信用、普通攻击及 Boss 范围反击、死亡不复活和步骤/实例清理；`1022001` 通过合成客户端数据下的实际准入与运行时测试。
 - 按 `RaidTrialsService.RaidTrials.cs`、`RaidTrialVerdict.cs` 与 `raid-trials.json` 的 `nasha` 接入第一块 raid trial：多人副本 Boss 触发、25 秒计时、每玩家 type-4 圈点、倒计时提示、15 秒 Boss hold/show、圈内 Perfect State、圈外 35% 最大生命伤害、AOI 重同步与中断/实例清理；未支持规则失败关闭。
 - 按上游静态规则扩展到 Maya、Osiris、Pharaoh、Orc Hero 与 Baphomet：玩家脚下圈点在启动时冻结，`shelter` 使用 Boss→掩体阴影，`spread` 标记玩家及附近玩家并去重；每个 trial 独立重复调度，结束后保留 6 秒安静间隔。
+- 按 `SkillCleanse.cs` 与 `CombatEffectsService.ApplyFriendlyRecipientsAsync` 接入技能净化：锁定、范围和治疗命中均先处理 Buff/治疗，再按 `_kLogicData` 类别及 +50/+79 副本驱散；保留友方、无关类别与 `_iDisperse=0` 的控制。Antidote/Detoxify 额外清除不可驱散的毒类副本，Detoxify 的 15011 组 Buff 存续期间拒绝外部毒 Buff。
 
 ## Service 根覆盖统计
 
@@ -135,5 +136,5 @@
 ## 验证边界
 
 - 本报告是源码级对比，没有在当前机器上运行 ro3emu 的完整 .NET 测试套件，也没有进行官方客户端实测。
-- Prontera 侧已验证：Debug 1,132 个测试通过、严格 Clippy 零警告、`cargo audit` 通过（5 条既有警告）、加密 E2E 通过并记录 25 条 kill receipts，副本专项 E2E 通过。
+- Prontera 侧已验证：Debug 1,138 个测试通过、严格 Clippy 零警告、`cargo audit` 通过（5 条既有警告）、加密 E2E 通过并记录 25 条 kill receipts，副本专项 E2E 通过；新增 6 个技能净化回归测试。
 - 上游大量规则标有 **(inferred)**；其文档也明确说明许多行为未经过原生客户端验证。因此本报告比较的是两套服务端实现，不是原服行为认证。

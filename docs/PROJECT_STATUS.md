@@ -42,6 +42,7 @@
 | Mock Battle / Leisure Forty | 非可玩可用性壳 | 战场生成、PvP/PvE 计分、虚拟队伍、Madogear 与奖励未实现 |
 | Ilmata / Guild Challenge | 管理、单场景战斗、Whale 迁移与 Melody 90% Harp 已实现 | Melody 30% Opening Movement、声刃、水墙/漩涡、15% 末段、Shadow/Almagia、ChaosCourt、剧情/大厅与拍卖分红未完成 |
 | Boss 技能 | 普通轮转、show 时间轴、增益、召唤、地面物、预警、环带与位移子集已实现 | 仍使用 `HitEffect` 回退，完整 EffectData 表现未移植 |
+| 技能净化 | Cleanse/Cleanse2、Antidote 与 Detoxify 已接入锁定、范围与治疗命中路径 | 覆盖指定类别及 +50/+79 副本、可驱散限制与 Detoxify 持续毒免疫；真实客户端表现未验证 |
 | 脚本化副本 | 12 个重建场景全部进入目录；guides、cannon、飞船巡航、远程 AOI、ride/drive、companions 与续关已实现 | 真实客户端 companion 战斗、ride 手感与显示未验证 |
 | Raid trial | 6 个脚本、8 个静态 trial 的 Boss 触发、冻结圈点、阴影、spread 判定、提示、演出、buff、失败百分比伤害与清理已实现 | 其余 10 个脚本、42 个 trial 与真实客户端表现未验证 |
 | 本地化与客户端数据 | 脚手架、校验和只读审计已完成 | 仓库不包含官方素材、导出数据、密钥或运行数据库 |
@@ -52,14 +53,10 @@
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --workspace --locked` | 1103 passed，0 failed |
+| `cargo test --workspace --locked` | 1138 passed，0 failed |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过，零警告 |
 | `cargo fmt --all -- --check` | 通过 |
 | `cargo audit` | 通过；保留 5 条既有警告（1 条 unmaintained、4 条 yanked） |
-| `cargo test --workspace` | 1108 passed，0 failed |
-| `cargo test --workspace` | 1114 passed，0 failed |
-| `cargo test --workspace` | 1123 passed，0 failed |
-| `cargo test --workspace` | 1132 passed，0 failed |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过，零警告 |
 | `cargo fmt --all -- --check` | 通过 |
 | `cargo audit` | 通过；5 条既有警告（chrono 未维护与 4 个 yanked 依赖） |
@@ -85,6 +82,7 @@
 - `1022001` 已解锁；新增 companion 准入、AI/冷却/回位、AOI/不可选中、玩家优先索敌、击杀信用、怪物反击、死亡不复活与清理测试。
 - Nasha raid trial 已接入；新增目录/技能排除、Boss 生成入口、type-4 圈点、倒计时、AOI 重同步、成功/失败判定、中断与缺数据失败关闭测试。
 - raid trial 静态规则已扩展到 Maya、Osiris、Pharaoh、Orc Hero 与 Baphomet；新增动态坐标 actor placement、per-trial 重复调度、shelter 阴影几何、spread 标记去重与 mark buff 清理测试。
+- 技能净化按上游 `SkillCleanse` 规则接入：锁定、范围和治疗命中均移除匹配的负面 Buff，保留不可驱散控制与无关类别；Detoxify 清除不可驱散的毒类副本，并在 Buff 存续期间拒绝外部毒伤害。
 - 首章任务补齐根任务退役前置、type 18 自动接受、装备品质目标、提交材料原子扣除与严格后代职业转职判定；场景 `m_kTaskPoints` 并入地图点集和任务 NPC 距离校验。
 - 对导出中缺失几何的主线客户端剧情对话使用严格身份回退；审计区分客户端/服务器动作，UI 追踪动作与追踪点缺失仅保留告警，不再误判服务端不支持。
 
