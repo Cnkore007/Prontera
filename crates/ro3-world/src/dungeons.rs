@@ -27,6 +27,14 @@ pub struct DungeonState {
     pub first_pass_paid: BTreeSet<String>,
     #[serde(default)]
     pub return_position: Option<DungeonReturnPosition>,
+    #[serde(default)]
+    pub tower: crate::dungeon_specials::TowerState,
+    #[serde(default)]
+    pub valhalla: crate::dungeon_specials::ValhallaState,
+    #[serde(default)]
+    pub training: crate::dungeon_specials::TrainingState,
+    #[serde(default)]
+    pub realm: crate::dungeon_specials::RealmState,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -59,6 +67,25 @@ impl DungeonState {
         if state.play_book < 0
             || state.season_start < 0
             || state.job_position < 0
+            || state.tower.pet_ids.len() > 4
+            || state.tower.cleared_floor < 0
+            || state.tower.layer_config_id < 0
+            || state.tower.last_layer_config_id < 0
+            || state.tower.challenge_time_ms < 0
+            || !(0..=i32::MAX as i64).contains(&i64::from(state.tower.remain_duration))
+            || state.tower.first_pass_claimed_floor < 0
+            || state.valhalla.latest_challenge_id < 0
+            || state.valhalla.statue_level < 0
+            || state.valhalla.statue_exp < 0
+            || state.valhalla.finished_challenges.iter().any(|id| *id < 0)
+            || state.training.max_dps < 0
+            || state.training.claimed_award_ids.iter().any(|id| *id < 0)
+            || state.realm.blessings_seen.keys().any(|id| *id < 0)
+            || state
+                .realm
+                .honors
+                .iter()
+                .any(|(_, honors)| honors.keys().any(|id| *id < 0))
             || state.records.values().any(|record| record.fastest_ms < 0)
             || state
                 .allowances

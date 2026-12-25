@@ -27,9 +27,10 @@ HTTP 登录与运维接口 · MicroGate · GameGate · 权威世界循环 · SQL
 - **Ilmata / Guild Challenge**：公会管理、单场景战斗、Whale 跨场景迁移、鲸背战斗、Melody 90% Harp/Lope 与 30% Opening Movement、三阶段 ChaosCourt 权威脚本。
 - **Bonus Time 与生活职业**：野外计时、奖励池、配方学习、锻造、称号与技能修正。
 - **脚本化副本 12/12 目录接入**：补齐 seek、shelter、slide/shuffle、guides、cannon、飞船巡航、远程 AOI、ride/drive、companions 与场景续关；1022001 已接入友方 NPC 战斗。
-- **Raid trial 静态切片**：Nasha、Maya、Osiris、Pharaoh、Orc Hero 与 Baphomet 的 8 个静态 trial 已接入，覆盖 `stand`、`avoid`、`spread`、`shelter`、重复调度、标记 buff 与 AOI/实例清理；其余 10 个脚本、42 个 trial 仍未移植。
+- **Raid trial 全目录**：16 个脚本、50 个 trial 已接入，覆盖 `stand`、`avoid`、`spread`、`shelter`、`occupy`、`kill`、`collect`、`carry`、`guard`、`charge`、`lure`、`compose`，以及移动、连线、引信、波次和组合回放；Tower/Valhalla 任务进度与副本结算同事务提交；真实客户端表现仍未验证。
+- **特殊副本**：Tower 楼层/宠物战斗/首通奖励、Valhalla 挑战/祈祷、Realm 准备/共享复活/荣誉、Training 倒数/DPS 奖励已接入服务端闭环。
 - **新手首章闭环**：`101000 → 102016` 共 24 个任务，覆盖首次转职 `1000 → 1100`。
-- **Schema v58**：启动自动迁移；升级前请备份 `prontera.db`。详见 [CHANGELOG.md](CHANGELOG.md)。
+- **Schema v64**：启动自动迁移；升级前请备份 `prontera.db`。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 🧭 架构一瞥
 
@@ -38,7 +39,7 @@ flowchart LR
     Client["RO3 Client / prontera-bot"] -->|HTTP SDK| HTTP["ro3-http"]
     Client -->|MicroGate| Micro["ro3-micro"]
     Client -->|GameGate| World["ro3-world"]
-    HTTP --> DB[("SQLite WAL · schema v58")]
+    HTTP --> DB[("SQLite WAL · schema v64")]
     Micro --> DB
     World --> DB
     World --> Data["ro3-data"]
@@ -96,7 +97,7 @@ RUST_LOG=info ./target/release/prontera-server --config prontera.toml
 | `ro3-private-files` | 私钥与敏感运行文件权限保护 |
 | `ro3-net` | TCP 帧编解码、背压、会话与网络计数器 |
 | `ro3-metrics` | 固定直方图与消息指标快照 |
-| `ro3-db` | SQLite WAL 持久化与 Schema 迁移（v58） |
+| `ro3-db` | SQLite WAL 持久化与 Schema 迁移（v64） |
 | `ro3-data` | 游戏配置表、场景编辑器、导航网格、本地化覆盖层与 `l10n` 工具 |
 | `ro3-http` | 登录、区服列表、公钥分发与运维 HTTP 接口 |
 | `ro3-micro` | MicroGate（邮件、社交、排行榜等微服务） |
@@ -116,10 +117,9 @@ RUST_LOG=info ./target/release/prontera-server --config prontera.toml
 - **经济与装备**：货币与掉落、道具使用/合成/分解、装备穿戴/鉴定/强化/精炼/制造/附魔、装备方案、卡牌镶嵌/升级/方案、NPC 商店与奖励盒。
 - **社交与公会**：地图/队伍/私聊/离线消息补发、五人队伍、好友、公会流程（创建/审批/邀请/权限/日志/科技/建筑/公会之家/召集/篝火/商队/黑市/联赛结算）、邮件与全员群发。
 - **生活与日常**：MVP 基础奖励与共享奖励池、七日签到与每日活跃、Bonus Time 野外计时/奖励池/怪物记录/快照、vigor 限制状态、生活职业切换/配方学习/锻造、生活称号与技能修正、活力药剂、魔法食物永久属性与季节重置、采集学习、RefreshInfo 采集节点/小游戏与每日计数同步。
-- **副本与活动**：OnePiece/Rift 公共地图石柱、轮次 tracker、队伍 ready check、私有 Boss 房间、超时/团灭与持久化奖励；Mock Battle 活动阶段/报名/取消与 5070 战绩资料壳；Ilmata/Guild Challenge 可用性、公会管理、权威单场景战斗/结算、个人阶段奖励与 103014 参与任务；Whale 跨场景迁移、70%/40% 逃脱与准备动作、Boss 血量保持、炮台/钩索登背、鲸背速射炮台、鲸背水母/阿尔玛吉亚嘴/飞艇召唤/精英脚本、鲸背云爆/追踪、Boss 单体/圆形/扇形/矩形普通轮转、show 定时多段伤害与自我/敌意增益、怪物召唤/自爆/清理与地面物/到期 blast、服务器地面预警与分段环带、Boss 冲锋/击退/勾拉、Melody 血量阶段守卫、90% Harp/Lope 与 Boss 条、阶段任务链与滑道/Lope；脚本化 companions 独立 AI、玩家优先索敌、伤害/击杀信用、Boss 范围命中与死亡不复活；raid trial 静态 `stand`/`avoid`/`spread`/`shelter`、玩家脚下冻结圈点、阴影遮挡、标记去重、Boss 演出与失败最大生命伤害。
+- **副本与活动**：OnePiece/Rift 公共地图石柱、轮次 tracker、队伍 ready check、私有 Boss 房间、超时/团灭与持久化奖励；Mock Battle 活动阶段/报名/取消与 5070 战绩资料壳；Ilmata/Guild Challenge 可用性、公会管理、权威单场景战斗/结算、个人阶段奖励与 103014 参与任务；Whale 跨场景迁移、70%/40% 逃脱与准备动作、Boss 血量保持、炮台/钩索登背、鲸背速射炮台、鲸背水母/阿尔玛吉亚嘴/飞艇召唤/精英脚本、鲸背云爆/追踪、Boss 单体/圆形/扇形/矩形普通轮转、show 定时多段伤害与自我/敌意增益、怪物召唤/自爆/清理与地面物/到期 blast、服务器地面预警与分段环带、Boss 冲锋/击退/勾拉、Melody 血量阶段守卫、90% Harp/Lope 与 Boss 条、阶段任务链与滑道/Lope；脚本化 companions 独立 AI、玩家优先索敌、伤害/击杀信用、Boss 范围命中与死亡不复活；raid trial 全目录 16 脚本/50 trial、12 种规则、移动/连线/引信/波次/组合回放，以及 Tower/Valhalla/Realm/Training 服务端闭环。
 - **社交与公会**：地图/队伍/私聊/离线消息补发、五人队伍与 10 槽队伍标记、好友、公会流程（创建/审批/邀请/权限/日志/科技/建筑/公会之家/召集/篝火/商队/黑市/联赛结算）、邮件与全员群发。
 - **生活与日常**：MVP 基础奖励与共享奖励池、野外 MVP 存活/复活倒计时简报、七日签到与每日活跃、Bonus Time 野外计时/奖励池/怪物记录/快照、vigor 限制状态、生活职业切换/配方学习/锻造、生活称号与技能修正、活力药剂、魔法食物永久属性与季节重置、采集学习、RefreshInfo 采集节点/小游戏与每日计数同步。
-- **副本与活动**：OnePiece/Rift 公共地图石柱、轮次 tracker、队伍 ready check、私有 Boss 房间、超时/团灭与持久化奖励；Mock Battle 活动阶段/报名/取消与 5070 战绩资料壳；Ilmata/Guild Challenge 可用性、公会管理、权威单场景战斗/结算、个人阶段奖励与 103014 参与任务；Whale 跨场景迁移、70%/40% 逃脱与准备动作、Boss 血量保持、炮台/钩索登背、鲸背速射炮台、鲸背水母/阿尔玛吉亚嘴/飞艇召唤/精英脚本、鲸背云爆/追踪、Boss 单体/圆形/扇形/矩形普通轮转、show 定时多段伤害与自我/敌意增益、怪物召唤/自爆/清理与地面物/到期 blast、服务器地面预警与分段环带、Boss 冲锋/击退/勾拉、Melody 血量阶段守卫、90% Harp/Lope 与 Boss 条、阶段任务链与滑道/Lope；脚本化 companions 独立 AI、玩家优先索敌、伤害/击杀信用、Boss 范围命中与死亡不复活；raid trial 静态 `stand`/`avoid`/`spread`/`shelter`、玩家脚下冻结圈点、阴影遮挡、标记去重、Boss 演出与失败最大生命伤害。
 - **领土与战备**：区域层级与阶段时钟、持久归属、拍卖/自动竞价、战斗队列、据点占领、战争机器/载具/炮弹/残骸、赛季荣耀榜单与护送运行时。
 - **运维与工具**：SQLite WAL（`synchronous=FULL`）与提交后回复、`/prontera/status`、`/prontera/metrics`、`/prontera/online`、本地化覆盖层校验与导出工具（`l10n`）、无头测试客户端 `prontera-bot` 及 E2E 脚本集。
 

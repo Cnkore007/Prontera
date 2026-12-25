@@ -21,7 +21,7 @@ use crate::league::{
 };
 use crate::{msg_id, LoopState, ERROR_PARAMETER};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct LeagueInstance {
     pub round: i32,
     pub pair: i64,
@@ -29,6 +29,30 @@ pub(crate) struct LeagueInstance {
     pub red: i64,
     pub end_time: i64,
     pub settled: bool,
+    pub personal_scores: std::collections::HashMap<i64, i64>,
+    pub player_guilds: std::collections::HashMap<i64, i64>,
+}
+
+fn instance_finish(instance: &LeagueInstance) -> GuildLeagueMatchFinish {
+    let score = |guild| {
+        instance
+            .personal_scores
+            .iter()
+            .filter(|(role, _)| instance.player_guilds.get(role) == Some(guild))
+            .map(|(_, score)| *score)
+            .sum::<i64>()
+            / 10
+    };
+    let blue_score = score(&instance.blue);
+    let red_score = score(&instance.red);
+    if blue_score == 0 && red_score == 0 {
+        GuildLeagueMatchFinish::Timeout
+    } else {
+        GuildLeagueMatchFinish::Scored {
+            blue_score,
+            red_score,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +64,7 @@ pub(crate) struct LeagueMatchSettlementInput {
     pub pair: LeaguePair,
     pub finish: GuildLeagueMatchFinish,
     pub reward_obligations: Vec<RewardObligationInput>,
+    pub participants: Vec<ro3_db::dungeon_auction::GuildLeagueParticipantInput>,
     pub ended_at: i64,
 }
 
@@ -637,13 +662,15 @@ impl LoopState {
         }
         let match_settlement = self
             .guild_league_store
-            .settle_scored_match(
+            .settle_scored_match_with_auction(
                 input.tournament_index,
                 input.round,
                 input.pair.pair_order,
                 input.pair.blue_guild_id,
                 input.pair.red_guild_id,
                 input.finish,
+                input.tier,
+                input.participants.clone(),
                 input.ended_at,
             )
             .await
@@ -787,6 +814,8 @@ impl LoopState {
         }
         let key = (tournament.index as i64, round, pair.0, scene);
         let instance_id = if let Some(instance_id) = self.league_instances.get(&key).copied() {
+            self.record_league_participant(instance_id, role.row.id, guild.id)
+                .await;
             instance_id
         } else {
             let raw = self
@@ -821,8 +850,25 @@ impl LoopState {
                 );
                 return Ok(Some(()));
             };
-            self.next_instance_id = self.next_instance_id.saturating_add(1);
-            let instance_id = self.next_instance_id;
+            let instance_id = self
+                .roles
+                .allocate_instance_id()
+                .await
+                .map_err(|error| error.to_string())?;
+            self.next_instance_id = self.next_instance_id.max(instance_id);
+            self.roles
+                .register_guild_league_match(
+                    tournament.index as i64,
+                    i64::from(round),
+                    pair.0,
+                    group.tier,
+                    pair.1,
+                    pair.2,
+                    round_window(tournament, round).end,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            self.league_schedule_pending = true;
             self.league_instances.insert(key, instance_id);
             self.league_instance_data.insert(
                 instance_id,
@@ -833,6 +879,8 @@ impl LoopState {
                     red: pair.2,
                     end_time: round_window(tournament, round).end,
                     settled: false,
+                    personal_scores: std::collections::HashMap::new(),
+                    player_guilds: std::collections::HashMap::new(),
                 },
             );
             self.instance_started_ms
@@ -842,6 +890,8 @@ impl LoopState {
                 msg_id::DUNGEON_ENTER,
                 &ro3_proto::romsg::EnterDungeonRsp { result: 0 },
             );
+            self.record_league_participant(instance_id, role.row.id, guild.id)
+                .await;
             self.cross_map_travel(session_id, scene, point, instance_id);
             return Ok(Some(()));
         };
@@ -860,8 +910,91 @@ impl LoopState {
             msg_id::DUNGEON_ENTER,
             &ro3_proto::romsg::EnterDungeonRsp { result: 0 },
         );
+        self.record_league_participant(instance_id, role.row.id, guild.id)
+            .await;
         self.cross_map_travel(session_id, scene, point, instance_id);
         Ok(Some(()))
+    }
+
+    async fn record_league_participant(&mut self, instance_id: i64, role_id: i64, guild_id: i64) {
+        if let Some(instance) = self.league_instance_data.get_mut(&instance_id) {
+            instance.personal_scores.entry(role_id).or_insert(0);
+            instance.player_guilds.insert(role_id, guild_id);
+        }
+        let Some((key, _)) = self
+            .league_instances
+            .iter()
+            .find(|(_, id)| **id == instance_id)
+        else {
+            return;
+        };
+        let score = self
+            .league_instance_data
+            .get(&instance_id)
+            .and_then(|instance| instance.personal_scores.get(&role_id))
+            .copied()
+            .unwrap_or(0);
+        if let Err(error) = self
+            .roles
+            .record_guild_league_participant(
+                key.0,
+                i64::from(key.1),
+                key.2,
+                role_id,
+                guild_id,
+                score,
+            )
+            .await
+        {
+            tracing::warn!(instance_id, role_id, %error, "league participant journal deferred");
+        }
+    }
+
+    pub(crate) fn record_league_kill(&mut self, instance_id: i64, role_id: i64, npc_id: i32) {
+        if let Some(instance) = self.league_instance_data.get_mut(&instance_id) {
+            if instance.settled || !instance.player_guilds.contains_key(&role_id) {
+                return;
+            }
+            let _ = npc_id;
+            let score = instance.personal_scores.entry(role_id).or_default();
+            *score = score.saturating_add(20);
+        }
+    }
+
+    pub(crate) async fn persist_league_scores(&self) {
+        let instances = self
+            .league_instance_data
+            .iter()
+            .map(|(id, instance)| (*id, instance.clone()))
+            .collect::<Vec<_>>();
+        for (instance_id, instance) in instances {
+            let Some((key, _)) = self
+                .league_instances
+                .iter()
+                .find(|(_, id)| **id == instance_id)
+            else {
+                continue;
+            };
+            for (role_id, score) in instance.personal_scores {
+                let Some(guild_id) = instance.player_guilds.get(&role_id) else {
+                    continue;
+                };
+                if let Err(error) = self
+                    .roles
+                    .record_guild_league_participant(
+                        key.0,
+                        i64::from(key.1),
+                        key.2,
+                        role_id,
+                        *guild_id,
+                        score,
+                    )
+                    .await
+                {
+                    tracing::warn!(instance_id, role_id, %error, "league score journal deferred");
+                }
+            }
+        }
     }
 
     async fn league_history(
@@ -951,28 +1084,44 @@ impl LoopState {
                 due.insert((key.0, key.1, key.2));
             }
         }
+        if self.league_schedule_pending {
+            match self.guild_league_store.match_schedules().await {
+                Ok(schedules) => {
+                    self.league_schedule_pending = schedules.iter().any(|(_, _, _, _, _, end)| {
+                        *end > now
+                            && !self.league_instances.values().any(|id| {
+                                self.league_instance_data.get(id).is_some_and(|instance| {
+                                    !instance.settled && instance.end_time == *end
+                                })
+                            })
+                    });
+                    for (tournament, round, pair_order, _tier, _group, end_time) in schedules {
+                        if end_time <= now {
+                            due.insert((tournament, round as i32, pair_order));
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.league_schedule_pending = true;
+                    tracing::warn!(%error, "league schedule recovery deferred");
+                }
+            }
+        }
         for (tournament, round, pair_order) in due {
-            let Some((_, instance_id)) = self
+            let instance_id = self
                 .league_instances
                 .iter()
                 .find(|(key, _)| (key.0, key.1, key.2) == (tournament, round, pair_order))
-            else {
-                continue;
-            };
-            let Some(instance) = self.league_instance_data.get(instance_id).copied() else {
-                continue;
-            };
+                .map(|(_, instance_id)| *instance_id)
+                .unwrap_or(0);
             let stored = self
                 .guild_league_store
                 .pairs(tournament)
                 .await
                 .unwrap_or_default();
-            let Some(group) = stored.iter().find(|pair| {
-                pair.blue_guild_id == instance.blue
-                    || pair.red_guild_id == instance.blue
-                    || pair.blue_guild_id == instance.red
-                    || pair.red_guild_id == instance.red
-            }) else {
+            let group = stored.iter().find(|pair| pair.pair_order == pair_order);
+            let live = self.league_instance_data.get(&instance_id).cloned();
+            let Some(group) = group else {
                 tracing::warn!(
                     tournament,
                     round,
@@ -981,6 +1130,17 @@ impl LoopState {
                 );
                 continue;
             };
+            let instance = live.unwrap_or_else(|| LeagueInstance {
+                round,
+                pair: pair_order,
+                blue: group.blue_guild_id,
+                red: group.red_guild_id,
+                end_time: now,
+                settled: false,
+                personal_scores: std::collections::HashMap::new(),
+                player_guilds: std::collections::HashMap::new(),
+            });
+            let finish = instance_finish(&instance);
             let input = LeagueMatchSettlementInput {
                 tournament_index: tournament,
                 tier: group.tier,
@@ -991,8 +1151,19 @@ impl LoopState {
                     blue_guild_id: instance.blue,
                     red_guild_id: instance.red,
                 },
-                finish: GuildLeagueMatchFinish::Timeout,
+                finish,
                 reward_obligations: Vec::new(),
+                participants: instance
+                    .personal_scores
+                    .iter()
+                    .map(
+                        |(role, score)| ro3_db::dungeon_auction::GuildLeagueParticipantInput {
+                            role_id: *role,
+                            guild_id: instance.player_guilds.get(role).copied().unwrap_or(0),
+                            score: *score,
+                        },
+                    )
+                    .collect(),
                 ended_at: now,
             };
             let existing = match self

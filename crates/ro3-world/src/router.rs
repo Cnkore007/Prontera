@@ -175,6 +175,24 @@ pub fn core_routes() -> Result<MessageRoutes, String> {
     routes.map(super::guild_challenge::INFO, "guild-challenge/info", Role)?;
     routes.map(super::guild_challenge::OPEN, "guild-challenge/open", Role)?;
     routes.map(super::guild_challenge::CALL, "guild-challenge/call", Role)?;
+    for id in [
+        super::guild_challenge_auction::QUERY,
+        super::guild_challenge_auction::BID,
+        super::guild_challenge_auction::SELF,
+        super::guild_challenge_auction::QUERY_BONUS,
+        super::guild_challenge_auction::GET_BONUS,
+        super::guild_challenge_auction::GET,
+        super::guild_challenge_auction::COUNT,
+        super::guild_challenge_auction::HISTORY,
+        super::guild_challenge_auction::CANCEL,
+        super::guild_challenge_auction::QUIT,
+        super::guild_challenge_auction::BATCH_BID,
+        super::guild_challenge_auction::BATCH_CANCEL,
+        super::guild_challenge_auction::RESUME,
+        super::guild_challenge_auction::PRESTACK,
+    ] {
+        routes.map(id, "guild-challenge/auction", Economic)?;
+    }
     routes.map(super::life_forge::SWITCH, "life/switch", Role)?;
     routes.map(super::life_forge::START_FORGE, "life/forge", Role)?;
     routes.map(super::life_forge::STUDY_RECIPE, "life/recipe", Role)?;
@@ -237,6 +255,28 @@ pub fn core_routes() -> Result<MessageRoutes, String> {
         "dungeon/first-pass",
         Economic,
     )?;
+    for message in [
+        super::dungeon_specials::TOWER_INFO,
+        super::dungeon_specials::TOWER_SET_PETS,
+        super::dungeon_specials::TOWER_START,
+        super::dungeon_specials::TOWER_FIRST_PASS,
+        super::dungeon_specials::TOWER_CLAIM_FIRST_PASS,
+        super::dungeon_specials::VALHALLA_CHALLENGE,
+        super::dungeon_specials::VALHALLA_PRAY,
+        super::dungeon_specials::TRAINING_MODE,
+        super::dungeon_specials::TRAINING_EXIT,
+        super::dungeon_specials::TRAINING_UPDATE,
+        super::dungeon_specials::TRAINING_RECONNECT,
+        super::dungeon_specials::TRAINING_CHALLENGE_RECONNECT,
+        super::dungeon_specials::TRAINING_RESET,
+        super::dungeon_specials::TRAINING_AIM_AWARD,
+        super::dungeon_specials::REALM_HALL_OF_FAME,
+        super::dungeon_specials::REALM_MARK_BLESSINGS,
+        super::dungeon_specials::REALM_CLAIM_HONOR,
+        super::dungeon_specials::REALM_START_BATTLE,
+    ] {
+        routes.map(message, "dungeon/specials", Role)?;
+    }
     routes.map(msg_id::BUY_COMMODITY, "shop/buy", Role)?;
     routes.map(msg_id::BATCH_BUY_COMMODITY, "shop/batch", Role)?;
     routes.map(super::shop::ITEM_EXCHANGE, "shop/exchange", Role)?;

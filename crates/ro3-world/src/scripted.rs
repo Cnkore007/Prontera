@@ -969,6 +969,71 @@ impl SceneActors {
         &self.active
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_runtime_actor(
+        &mut self,
+        spec: SceneActor,
+        placement: ActorPlacement,
+        resolver: &impl ActorResolver,
+        world: &mut impl SceneActorWorld,
+        scene: i64,
+        instance_id: i64,
+        buff_serial: &mut i64,
+        now: u64,
+    ) -> Option<SceneActorInstance> {
+        let resolved = validate_actors(&[spec], resolver)?.remove(0);
+        if !placement.pos.iter().all(|value| value.is_finite()) || !placement.face.is_finite() {
+            return None;
+        }
+        let uid = self.allocate_uid()?;
+        let instance = SceneActorInstance {
+            uid,
+            id: resolved.id,
+            kind: resolved.kind,
+            buffs: resolved.buffs.clone(),
+            offset: resolved.offset,
+        };
+        let mut buffs = Vec::new();
+        apply_actor_buff_change(
+            &mut buffs,
+            &ActorBuffChange {
+                uid,
+                removed: Vec::new(),
+                added: resolved.buffs,
+            },
+            uid as i64,
+            resolver,
+            buff_serial,
+            now,
+        );
+        self.bodies.insert(
+            uid,
+            ActorBody {
+                placement,
+                buffs: buffs.clone(),
+                born_time_ms: now,
+            },
+        );
+        self.active.push(instance.clone());
+        world.actor_spawned(scene, instance_id, &instance, placement, &buffs);
+        Some(instance)
+    }
+
+    pub(crate) fn remove_runtime_actor(
+        &mut self,
+        uid: u64,
+        world: &mut impl SceneActorWorld,
+        scene: i64,
+        instance_id: i64,
+    ) -> Option<(SceneActorInstance, ActorPlacement)> {
+        let index = self.active.iter().position(|actor| actor.uid == uid)?;
+        let actor = self.active.remove(index);
+        let placement = self.bodies.remove(&uid)?.placement;
+        self.retired.insert(uid);
+        world.actor_destroyed(scene, instance_id, &actor, placement);
+        Some((actor, placement))
+    }
+
     pub fn get(&self, uid: u64) -> Option<&SceneActorInstance> {
         self.active.iter().find(|actor| actor.uid == uid)
     }

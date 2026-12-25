@@ -1,6 +1,6 @@
 # 脚本化副本剩余清单
 
-更新时间：2026-12-23。范围仅服务端；客户端逻辑与素材不在本清单内。
+更新时间：2026-12-26。范围仅服务端；客户端逻辑与素材不在本清单内。
 
 ## 当前目录状态
 
@@ -103,7 +103,7 @@
 
 依赖：guides 路线模型、场景 actor/AOI 与既有场景续接。无数据库 Schema 或 protobuf 字段变更；真实客户端显示与手感仍需单独验证。
 
-### P6（静态切片已完成）：raid trial — stand / avoid / spread / shelter
+### P6（已完成）：raid trial — 全目录
 
 上游入口：`RaidTrialsService.RaidTrials.cs`、`RaidTrialVerdict.cs` 与 `Reconstructed/raid-trials.json` 的 `nasha`。
 
@@ -119,15 +119,37 @@
 - [x] Pharaoh `Marked` 与 Orc Hero `Blade Deflection` 随机标记玩家，窗口结束按半径收集标记者及附近玩家并去重判定 `spread`。
 - [x] Baphomet `Pillar blast` 验证多 trial 到期顺序、安静间隔与静态 `avoid`。
 
-边界：当前加载并执行 6 个脚本、8 个静态 trial；其余 10 个脚本、42 个 trial 未启用，未实现规则失败关闭。带 pull、link、sweep、spin、fuse、warning 重绘或 HP 阶段的 trial 不混入本切片。无数据库 Schema 或 protobuf 字段变更；真实客户端表现仍未验证。
+已完成全部动态规则：
+
+- [x] `occupy`：所有配置区域同时被存活玩家占据，重复 tick、晚到 AOI 与离场均按实时成员判定。
+- [x] `kill`：只要求击杀本 trial 选择的对象，其他对象存活不阻塞；Boss 范围破坏只移除命中对象及其关联怪物。
+- [x] `carry`：携带目标 buff 的玩家命中 Boss 才完成，命中时消费 buff、同步属性并清理。
+- [x] `sweep`：连续移动线段判定，覆盖行进中的横纵波次，不因晚 tick 穿透。
+- [x] `spin`：预警后按绝对启动时间发射激光，旋转扫掠与玩家移动联合采样，每 trial 最多命中一次。
+- [x] `fuse`：trial 启动时初始化，按各自绝对截止时间提前/延后爆炸；先判定命中，再移除 Bell。
+- [x] `charge`：冻结目标于配置截止时刻，沿导航可行走终点冲锋，由 Boss 权威位置/朝向执行并同步最终移动。
+- [x] `waves`：首波在 trial 启动时生成，后续波次各生成一次，结束后标记 gone 并在实例清理时释放 Actor。
+- [x] `pull`/`link`/`approach`/`knock`/`compose`：牵引、双人连线、接近、击退与记录顺序回放均已接入。
+
+边界：`raid_trials.json` 与上游 `0e45b365` 内容一致并附加本仓库元数据，共 16 个脚本、50 个 trial、12 种规则；不支持字段、重复 Boss 或客户端数据缺失仍失败关闭。原生客户端表现与上游标为 **(inferred)** 的规则仍未认证。
+
+### P7（已完成）：Tower / Valhalla / Realm / Training
+
+上游入口：`TowerService.*`、`ValhallaService.cs`、`RealmOfGodsService*.cs`、`TrainingService.cs`。
+
+- [x] Tower：楼层/倍书开放校验、动态难度衰减、宠物编队、战斗属性压制、宠物 AI/支援/护盾、死亡顺位补位、首通奖励与领取；101007/101010 结算计数与 101014/104008 最高楼层目标和奖励同事务提交。
+- [x] Valhalla：挑战准入、私有 Boss 实例、通关/超时、雕像经验、祈祷与野外经验加成；334001 按已通关层配置推进。
+- [x] Realm：准备阶段快照与自动开战、共享复活池、祝福 Buff、荣誉依赖/达成/领取、首通记录与恢复。
+- [x] Training：权威 3 秒倒数、假人 DPS、重置、重连、挑战奖励与目标奖励；假人更新校验活动窗口、加载状态、实例与训练场景，离场/并发/重复结算被拒绝，提交失败保留重试。
+- [x] Schema v63 新增 `role.pets BLOB` 与 `RoleStore::load_pets`；Tower 编队读取该权威数据，不另存重复在线状态。Schema v64 新增 `role.training_state BLOB`，挑战结果与 DPS/领取记录原子提交。
+
+边界：持久化复用角色副本状态、副本结算流水和 Realm 服务端记录；Realm 首通在恢复时保留 `payload.realm_first_pass`。Tower/Valhalla 任务进度在结算失败时回滚，并在登录和接取任务时按已提交通关状态补算。Training 完成与任务 210006 同事务提交且每次挑战只计数一次，重置重建假人并下发空闲快照。未进行官方客户端实测。
 
 ## 独立大项
 
-以下不属于 12 个重建脚本场景，但仍在副本 backlog：
-
-- raid trial：已接入 6 个脚本、8 个静态 `stand`/`avoid`/`spread`/`shelter` trial；`RaidTrialsService.*` 其余 spin、sweep、bonds、links、charge、waves、compose、占位与击杀规则仍待移植。
-- tower：`TowerService.*` 与 `TowerPetUnit`，包含楼层、宠物、属性压制和持久化进度。
+本节目标已完成，不再保留 raid trial、Tower、Valhalla、Realm 或 Training 的未实现项。真实客户端显示/手感、上游 inferred 规则与其他系统缺口仍分别见 [CONTENT_GAP.md](CONTENT_GAP.md) 与 [RO3EMU_PARITY_2026-12-22.md](RO3EMU_PARITY_2026-12-22.md)。
 
 ## 建议顺序
 
-1. 继续 raid trial：优先占位/击杀规则，再补移动和组合机制；tower 保持独立切片。
+1. 用官方客户端回放 raid trial、Tower 宠物和特殊副本协议，验证预警、移动、命中与结算表现。
+2. 对上游 inferred 规则建立录制对照，再决定是否调整服务端判定。

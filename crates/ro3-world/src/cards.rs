@@ -172,6 +172,8 @@ fn same_state(a: &ItemRow, b: &ItemRow) -> bool {
         && a.entry == b.entry
         && a.expire_tm == b.expire_tm
         && a.is_locked == b.is_locked
+        && a.bind_type == b.bind_type
+        && a.bind_expire == b.bind_expire
         && a.attrs == b.attrs
         && a.enchantments == b.enchantments
 }
@@ -616,6 +618,8 @@ mod tests {
             sort: guid,
             expire_tm: 0,
             is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
             grid,
             attrs: Default::default(),
             enchantments: Default::default(),

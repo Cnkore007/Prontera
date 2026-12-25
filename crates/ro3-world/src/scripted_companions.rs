@@ -990,7 +990,10 @@ impl LoopState {
             self.record_territory_stat(companion.instance_id, credit, 0, damage);
         }
         if hp == 0 {
-            if !self.guild_challenge_whale_back_script_spawned(companion.instance_id, monster.uid) {
+            if !self.guild_challenge_whale_back_script_spawned(companion.instance_id, monster.uid)
+                && !self.melody_script_unit(companion.instance_id, monster.uid)
+                && !self.guild_challenge_chaos_script_unit(companion.instance_id, monster.uid)
+            {
                 self.pending_kill_rewards.push(PendingKill {
                     role: credit,
                     monster_uid: monster.uid,

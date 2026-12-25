@@ -85,8 +85,8 @@
 - [x] 脚本化 cannon：解析 `cannon.interaction/fire` 与 `kPatrolList`，接入 CommonCannon 的 32702/32703/31102、远程目标与冷却校验、普通战斗伤害、飞船巡航、远程 AOI 和 dungeon var 10003 进度。1000501 已进入目录并通过实际准入与运行时测试。
 - [x] 脚本化 ride/drive 与续关：按上游 `RideRoute` 实现路线长度、插值、leg 与晚 tick 拐点；接入 alone 清 buff/新 UID 重显、150% speed、Vehicle 座位、3C、carry、换座、驾驶朝向、区域线段采样、下车延迟和 `continuesTo` 默认 3000 ms 续关。1000301 已进入目录并通过实际准入与运行时测试。
 - [x] 脚本化 companions：`1022001` 的友方 NPC 独立 AI、玩家优先索敌、伤害/击杀信用、Boss 范围命中、AOI 隔离、死亡不复活与步骤/实例清理已接入。
-- [x] raid trial 静态切片：6 个脚本、8 个 trial 覆盖 `stand`、`avoid`、`spread`、`shelter`，包含冻结玩家圈点、Boss 阴影、标记去重、重复调度、buff、失败百分比伤害、AOI 与实例清理。
-- [ ] 其余 raid trial 规则（kill/collect/occupy/compose/charge/carry/guard/lure）与塔；未支持脚本不启用 trial，不退化为普通波次。逐场景状态、依赖与建议顺序见 [SCRIPTED_GAPS.md](SCRIPTED_GAPS.md)。
+- [x] raid trial 全目录：16 个脚本、50 个 trial，覆盖 `stand`、`avoid`、`spread`、`shelter`、`occupy`、`kill`、`collect`、`carry`、`guard`、`charge`、`lure`、`compose`，包含冻结玩家圈点、Boss 阴影、标记去重、牵引/连线/接近、移动扫掠、旋转激光、引信、波次、冲锋与组合回放。
+- [x] Tower / Valhalla / Realm / Training：楼层与宠物编队战斗、属性压制、首通奖励、Valhalla 挑战/祈祷、Realm 准备/共享复活/荣誉、Training 倒数/DPS/奖励已接入；Tower 的 101007/101010/101014/104008 与 Valhalla 的 334001 已接入结算及历史补算。Schema v63 保存宠物名册，v64 保存 Training 权威结果并与任务 210006 原子提交。真实客户端表现仍未验证。详见 [SCRIPTED_GAPS.md](SCRIPTED_GAPS.md)。
 
 ### 公会基础
 
@@ -111,8 +111,8 @@
 - [x] caravan 特殊奖励与任务推进：101 任务 EXP、104 公会金库、105–107 既有个人货币→公会资源路径均按上游接入；HelpOther 立即记账并防重复入账，Submit/HelpOther/Depart/pending 与角色进度、背包、任务书、公会版本同事务提交。Depart 前刷新被动目标并暂存 104011 出发进度；绑定奖励、含 101 的随机 DropPool、rollover 邮件 101/104 与赛季/PlayBook 映射仍失败关闭。
 - [x] 公会黑市运行时：schema v44 保存单例市场 BLOB；83900–83906/83908 接 LoopState，请求前过期，提交时在同一事务更新公会资金/物资、市场状态与经济 receipt。成功推 32231，购买成功向卖方在线成员推 83907；损坏状态失败关闭且不覆盖。16 个测试覆盖持久化、门禁、上架/购买、FIFO、账目、回滚、推送范围与已读标记。
 - [ ] 黑市后台过期日志/32214 证据补全；上游 32214 实际为成员变更通知，当前不虚构市场日志。
-- [x] 联赛计分结算与奖励接线：schema v48 的比分结果、轮次状态、排名快照与奖励义务表已接入 `guild_league`；实际到期比赛通过 `settle_league_match` 提交蓝/红胜、平局或超时回退，奖励成功后才完成轮次，30414/30411 读取新结果表并保留旧数据兼容。5 个世界测试和 5 个 DB 测试覆盖重复结算、奖励失败重试与重开；平局不伪造蓝/红历史。权威比分生产者、积分值与平局晋级规则仍要求上游证据。
-- [ ] 联赛权威比分生产、战时、语音和市场。
+- [x] 联赛计分结算与奖励接线：schema v48 的比分结果、轮次状态、排名快照与奖励义务表已接入 `guild_league`；实际到期比赛提交蓝/红胜、平局或超时回退，奖励成功后才完成轮次，30414/30411 读取新结果表并保留旧数据兼容。重复结算、奖励失败重试与重开均有回归；平局不伪造蓝/红历史。当前运行时以每次怪物击杀增加 20 个人积分、每 10 个人积分折算 1 个公会积分；完整占点、夺旗、助攻、队长、Boss 波次和士气规则仍未移植。
+- [ ] 联赛完整战斗赛制、战时、语音和市场。
 
 - [x] Ilmata/Guild Challenge 可用性、管理与单场景战斗：schema v57 按公会持久化周期、解锁、选择与完成状态；125 自定义活动周/5004 投影、83300 服务端同步、83301 查询、83302 管理职位开局选择、32266/32267 全员召集与 `GVESummonButtonCd` 冷却已接入。30400 支持共享准备房间、管理职位 `DungeonStart`/`DungeonGiveUp`、按场景与难度精确生成作者怪物、30401 阶段变量、禁止自复活、即时团灭/活动截止失败和 30403 通关结果；进度、阶段与最佳时间持久化，结算后保留阶段 2 房间至主动离开，六个场景不再退化为普通波次。
 - [x] Guild Challenge 个人奖励与参与任务：schema v58 增加角色领取状态与冻结结算流水；通关进度、冻结结果、个人货币/道具、103014 目标任务书和一次性领取标记在同一 SQLite 事务提交，失败重试按 attempt id 幂等，个人奖励按赛季/周期/序号阶段去重并同步 83300 stage_reward 标记。
@@ -129,8 +129,12 @@
 - [x] Temple of Melody 血量阶段守卫：Easy/Normal/Hard 场景按 90%/70%/48.3%/37%/30%/20%/15%/4% 推进，90%/48.3%/30%/15% 分别保持 35/55/55/33 秒。保持期间所有伤害路径归零并阻止死亡，跨阈值时由守卫把 HP 精确夹到阈值；直接脚本/GM 扣血不会误触发保持或回血。无保持阈值按顺序越过，70% 与 37%/20%/4% 发送对应系统提示，失去目标后 Boss 回满血并重置阶段。Boss 条通过实体 custom data 4002/73 发布锁定、15 分钟倒计时与狂暴标记，变化时发送 31018，晚进入玩家从 EntityBase 读取已保留标记。
 - [x] Temple of Melody 90% Harp/Lope：守卫跨过 90% 后打开 35 秒 Lope 窗口，为已加载存活成员发放 6000001、TransformMark 12，并通过 TransformConfig 12 把普攻槽映射为 4122201；首跳落地记录 900 ms 腾空并发放 6000501，下一跳为 4122202，阶段跳跃不造成伤害。Boss 按难度施放 6008001/6008002/6008000，复用脚本技能解析、31100/31106 展示、show 时间轴命中与普通 Boss 伤害流程；腾空期间的 Harp 命中被完全回避。Harp 延迟超过 500 ms 时同步延长保持与 Lope 窗口，晚加载成员在场景加载时补发 Lope，buff 移除/场景清理同步收回形态，结算清理窗口状态；团灭重启保留已开启窗口和已施放 Harp，与上游一致。
 - [x] Temple of Melody 30% Opening Movement：52 秒阶段、红蓝 Buff/TransformMark 10/11 与脚下环、三轮 15 秒音符、43–57 场景点、同色 4 米触碰移除、异色击退与 1 秒保护、剩余音符 30% 最大生命爆炸；阶段发送 dungeon var 10、CameraConfig 57、BGM 301111701，结束恢复场景/镜头/BGM，重连补发阶段与形态，Boss 先 31037 移除再延迟重建。三轮数量、触碰距离、击退与爆炸伤害仍为上游 inferred 规则，真实客户端表现未验证。
+- [x] Melody P2–P3 战斗内容：90% Harp 重试不延长 Almagia 35 秒离场时间；15% 使用真实末段行 6008100 并保持 33 秒，不发送首段 Harp 提示。70% 生成去重 Shadow 与静止无敌 Almagia，水墙提前 2 秒打开 Lope，五条 7 m/s、23 米宽弹道在施法者离场后继续扫掠命中，每名玩家每轮仅受一次伤害；48.3% 漩涡每 5 秒预警并脉冲 5 次，只命中 20–45 米环带且可被 Lope 腾空回避。声刃接入普通 Boss 轮转，覆盖 12 道环形、三轮各 8 道旋转环、三角三列与方形/Easy 方形；弹体为类型 10 props，支持移动包、AOI、扫掠碰撞和实例/死亡/重启清理。脚本单位不计入通关清怪、Boss 血量选择或击杀奖励。几何、脉冲与扫掠规则继承上游 inferred 边界，真实客户端表现未验证。
 - [x] Nightmare ChaosCourt：场景 3011110、Boss 6020004、三阶段 70%/40% 血量地板与跨阈值跳阶段、Almagia/8 雕像脚本单位、EffectData 预警时长和圆形/环带/矩形几何、每场独立种子随机目标、Piccolo/Statue/Laser/Memory/Drum/Notes/Kun/Jellyfish/Blink/Spotlight/Shockwaves/MusicBox/Bagpipe 轮转；红蓝音符按颜色受伤、同色触碰破坏、15 秒后剩余爆炸；脚本单位无敌、不参与普通战斗、击杀奖励或通关清怪。规则来自上游服务端脚本与 inferred 判定，真实客户端兼容未验证。
-- [ ] Guild Challenge 完整脚本与拍卖切片：Melody 15% 末段 Harp、Shadow/Almagia、Water Wall/Vortex/Movement、剧情/Kafra/大厅、拍卖发布与拍卖分红；个人奖励不发拍卖奖励。
+- [x] Guild Challenge 剧情与拍卖切片：3005 开场与 3006/3007 通关剧情按成员发送一次，全员结束或 60 秒超时后放行结果；Whale 三场景通关后迁入同组无任务跟踪大厅并按作者点 19/16/26 落地，Kafra 32700 只确认，客户端随后 30400 为各成员创建下一阶段房间。schema v61 持久化拍卖来源、拍卖行、预购、分红、邮件、个人历史、物品 Outbox 与绑定字段；活动 125 对应 source 1003，支持发布、手动/固定价/代理竞价、预购暂停恢复、批量操作、世界拍卖转移、dungeon 放弃与流拍随机分配、到期结算、分红领取和登录补发。未领取附件邮件不过期，固定价与到期成交共用一次性发货路径，自购断拍只补差价。玩家上架为上游明确不注册的客户端契约；旧版缺少 challenge/open_day 的冻结日志跳过恢复，inferred 规则与真实客户端表现未验证。
+- [x] 普通副本拍卖生产链：个人奖励、背包与 `TenGameplay` 资格 journal 在同一事务提交，失败不会留下资格；当前实例成员全部结算后标记 ready，启动时提升 orphan journal，按最高人数档选择奖励组，使用 `_iDungeonPrice`/`_iDungeonPriceMax`/`_iBaseRaisePrice` 发布带 RunId 与资格快照的拍品，空奖励幂等 finalize。
+- [x] 公会联赛拍卖生产链：schema v62 持久化比赛日程、参赛者与积分；到期结果、兼容 v39 outcome、参赛者和拍卖 Outbox 同事务提交。按公会积分、个人积分与达标人数选择 `_kAuctionAwardList`/`_kAuctionLoseAwardList`，发布前复核当前成员资格，未达标成员持久化模板 1124 邮件；重复结算、邮件重开与迁移自愈均有回归。
+- [ ] 拍卖上游对齐：Event trusted publisher/GM aids，以及通用 `MailService` 的精确装备快照与 canonical base64 LanguageData 仍未实现。普通副本结算仍以当前在线成员为参与者，断线期间奖励恢复后缺少独立的 ready 重放；联赛旧结果表仍以 `(tournament, round, pair)` 为键，多 tier/group 完整赛制需先统一比赛身份。当前条件 SQL/CAS 与单世界循环不等价于上游经济信封、session lease/ownership；玩家上架不是缺口。
 
 ### 领土只读投影
 

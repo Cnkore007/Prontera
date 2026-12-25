@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use rusqlite::OptionalExtension;
 use sha2::Digest;
 
 use crate::{Db, DbError};
@@ -323,6 +324,30 @@ impl GuildLeagueStore {
         Self { db }
     }
 
+    pub async fn match_schedules(&self) -> Result<Vec<(i64, i64, i64, i64, i64, i64)>, DbError> {
+        self.db
+            .read(move |conn| {
+                let mut statement = conn.prepare(
+                    "SELECT tournament_index, round, pair_order, tier, group_order, end_time
+                     FROM guild_league_match WHERE settled = 0
+                     ORDER BY tournament_index, round, pair_order LIMIT 200",
+                )?;
+                let rows = statement.query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(Into::into)
+            })
+            .await
+    }
+
     async fn ensure_schema(&self) -> Result<(), DbError> {
         self.db
             .write(|conn| {
@@ -541,6 +566,138 @@ impl GuildLeagueStore {
                     ),
                 )?;
                 Ok(GuildLeagueSettlement::Committed)
+            })
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn settle_scored_match_with_auction(
+        &self,
+        tournament_index: i64,
+        round: i64,
+        pair_order: i64,
+        blue_guild_id: i64,
+        red_guild_id: i64,
+        finish: GuildLeagueMatchFinish,
+        tier: i64,
+        participants: Vec<crate::dungeon_auction::GuildLeagueParticipantInput>,
+        now: i64,
+    ) -> Result<GuildLeagueSettlement, DbError> {
+        let resolved = resolve_league_match(
+            tournament_index,
+            round,
+            pair_order,
+            blue_guild_id,
+            red_guild_id,
+            finish,
+            now,
+        )?;
+        self.db
+            .write(move |conn| {
+                conn.execute_batch(LEAGUE_SCHEMA_SQL)?;
+                let registered: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM guild_league_entry
+                     WHERE tournament_index = ?1 AND guild_id IN (?2, ?3)",
+                    (tournament_index, blue_guild_id, red_guild_id),
+                    |row| row.get(0),
+                )?;
+                if registered != 2 || tier <= 0 {
+                    return Err(DbError::Rejected);
+                }
+                let registered_pair: Option<i64> = conn
+                    .query_row(
+                        "SELECT group_order FROM guild_league_pair
+                         WHERE tournament_index = ?1 AND tier = ?2 AND pair_order = ?3
+                           AND blue_guild_id = ?4 AND red_guild_id = ?5",
+                        (tournament_index, tier, pair_order, blue_guild_id, red_guild_id),
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(group_order) = registered_pair else {
+                    return Err(DbError::Rejected);
+                };
+                let existing = select_match_result(conn, tournament_index, round, pair_order)?;
+                if let Some(existing) = existing {
+                    if same_match_semantics(&existing, &resolved) {
+                        return Ok(GuildLeagueSettlement::Replay);
+                    }
+                    return Err(DbError::Rejected);
+                }
+                let old = select_outcome(conn, tournament_index, round, pair_order)?;
+                match (resolved.outcome, old) {
+                    (GuildLeagueMatchOutcome::Draw, Some(_)) => return Err(DbError::Rejected),
+                    (GuildLeagueMatchOutcome::Blue | GuildLeagueMatchOutcome::Red, Some(old))
+                        if old.0 != resolved.winner_guild_id() || old.1 != resolved.loser_guild_id() =>
+                    {
+                        return Err(DbError::Rejected);
+                    }
+                    _ => {}
+                }
+                if resolved.outcome != GuildLeagueMatchOutcome::Draw && old.is_none() {
+                    conn.execute(
+                        "INSERT INTO guild_league_outcome(
+                            tournament_index, round, pair_order, winner_guild_id, loser_guild_id, ended
+                         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                        (tournament_index, round, pair_order, resolved.winner_guild_id(),
+                            resolved.loser_guild_id(), resolved.ended),
+                    )?;
+                }
+                conn.execute(
+                    "INSERT INTO guild_league_match_result(
+                        tournament_index, round, pair_order, blue_guild_id, red_guild_id,
+                        blue_score, red_score, outcome, ended
+                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    (tournament_index, round, pair_order, resolved.blue_guild_id,
+                        resolved.red_guild_id, resolved.blue_score, resolved.red_score,
+                        resolved.outcome.as_i32(), resolved.ended),
+                )?;
+                conn.execute(
+                    "INSERT OR IGNORE INTO guild_league_match(
+                        tournament_index, round, pair_order, tier, group_order,
+                        blue_guild_id, red_guild_id, end_time, settled
+                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+                    (tournament_index, round, pair_order, tier, group_order,
+                        blue_guild_id, red_guild_id, now),
+                )?;
+                let stored: (i64, i64, i64, i64) = conn.query_row(
+                    "SELECT tier, group_order, blue_guild_id, red_guild_id
+                     FROM guild_league_match
+                     WHERE tournament_index = ?1 AND round = ?2 AND pair_order = ?3",
+                    (tournament_index, round, pair_order),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?;
+                if stored != (tier, group_order, blue_guild_id, red_guild_id) {
+                    return Err(DbError::Rejected);
+                }
+                crate::dungeon_auction::enqueue_guild_league_auction_in(
+                    conn, tournament_index, round, pair_order, blue_guild_id, red_guild_id,
+                    resolved.blue_score, resolved.red_score, tier, resolved.ended, &participants,
+                )?;
+                Ok(GuildLeagueSettlement::Committed)
+            })
+            .await
+    }
+
+    pub async fn due_guild_league_matches(
+        &self,
+        now: i64,
+    ) -> Result<Vec<(i64, i64, i64)>, DbError> {
+        self.db
+            .read(move |conn| {
+                let mut statement = conn.prepare(
+                    "SELECT tournament_index, round, pair_order FROM guild_league_match
+                     WHERE settled = 0 AND end_time <= ?1
+                     ORDER BY tournament_index, round, pair_order LIMIT 100",
+                )?;
+                let rows = statement.query_map([now], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(Into::into)
             })
             .await
     }

@@ -7,6 +7,8 @@ description = "SQLite WAL persistence with a single writer, group commit and rea
 
 [dependencies]
 ro3-private-files = { path = "../ro3-private-files" }
+ro3-proto = { path = "../ro3-proto" }
+prost.workspace = true
 rusqlite.workspace = true
 tokio.workspace = true
 serde.workspace = true

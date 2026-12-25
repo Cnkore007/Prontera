@@ -177,20 +177,23 @@ impl crate::LoopState {
     fn whale_lope_form(&self, session_id: u64) -> bool {
         self.guild_challenge_lope_active(session_id)
             && self.sessions.get(&session_id).is_some_and(|session| {
-                session
-                    .role
-                    .as_ref()
-                    .is_some_and(|role| role.buffs.iter().any(|buff| buff.config_id == LOPE_BUFF))
+                session.role.as_ref().is_some_and(|role| {
+                    role.buffs
+                        .iter()
+                        .any(|buff| buff.config_id == LOPE_BUFF && buff.expire_ms > crate::now_ms())
+                })
             })
     }
 
-    fn guild_challenge_lope_active(&self, session_id: u64) -> bool {
-        self.whale_chute_active(session_id) || self.guild_challenge_melody_lope_end(session_id) > 0
+    pub(super) fn guild_challenge_lope_active(&self, session_id: u64) -> bool {
+        self.whale_chute_active(session_id)
+            || self.guild_challenge_melody_lope_end(session_id) > 0
+            || self.guild_challenge_chaos_court_lope_end(session_id) > 0
     }
 
     /// The Lope form turns the career normal-attack slot into the stage jump.
-    /// A directly requested stage jump is also accepted only while its button buff
-    /// is actually held in the Chute.
+    /// A directly requested stage jump is also accepted while the stage's button
+    /// buff is actually held.
     pub(super) fn guild_challenge_cast_skill(&self, session_id: u64, skill: i32) -> Option<i32> {
         if !self.guild_challenge_lope_active(session_id) {
             return None;
@@ -500,6 +503,7 @@ impl crate::LoopState {
                 unit.instance_id == run.id
                     && unit.scene == run.scene
                     && unit.life == crate::MonsterLife::Alive
+                    && !self.melody_script_unit(run.id, unit.uid)
                     && !self.guild_challenge_actor_monster(run.id, unit.uid)
                     && !self.guild_challenge_whale_back_script_spawned(run.id, unit.uid)
             })
@@ -514,6 +518,9 @@ impl crate::LoopState {
             return damage;
         }
         if let Some(damage) = self.guild_challenge_melody_damage(instance_id, uid, damage) {
+            return damage;
+        }
+        if self.melody_script_unit(instance_id, uid) {
             return damage;
         }
         let Some(run) = self.guild_challenge.runs.get(&instance_id) else {
@@ -551,9 +558,15 @@ impl crate::LoopState {
         session_id: u64,
         damage: i64,
     ) -> i64 {
+        if self.melody_almagia(instance_id, uid) {
+            return 0;
+        }
         let damage =
             self.guild_challenge_chaos_court_note_damage(instance_id, uid, session_id, damage);
         if self.guild_challenge_chaos_script_unit(instance_id, uid) {
+            return damage;
+        }
+        if self.melody_script_unit(instance_id, uid) {
             return damage;
         }
         self.guild_challenge_damage(instance_id, uid, damage)
@@ -567,6 +580,9 @@ impl crate::LoopState {
         }
         if let Some(blocked) = self.guild_challenge_melody_blocks_death(instance_id, uid) {
             return blocked;
+        }
+        if self.melody_almagia(instance_id, uid) {
+            return true;
         }
         let Some(run) = self.guild_challenge.runs.get(&instance_id) else {
             return false;

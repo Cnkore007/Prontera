@@ -4,6 +4,8 @@
 //! contract; the three-round timing, note counts, touch radius, knockback and
 //! 30%-max-HP blast remain inferred from the server-only script.
 
+use rand::seq::SliceRandom;
+use rand::SeedableRng;
 use std::collections::HashMap;
 
 use ro3_proto::romsg::{
@@ -34,6 +36,10 @@ const CAMERA_MASK_VAR: i32 = 10;
 const STAGE_EFFECTS: [i32; 5] = [6_009_001, 6_009_002, 6_009_003, 6_009_004, 6_009_007];
 const KNOCK_EFFECT: i32 = 4_339_915;
 const BLAST_BP: u32 = 3_000;
+const MOVEMENT_STEM: &str = "S01_gve01_skill09_1";
+const FIRST_NOTE_POINT: i64 = 43;
+const LAST_NOTE_POINT: i64 = 57;
+const PLAYERS_PER_EXTRA_NOTE: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct NoteColour {
@@ -388,6 +394,7 @@ impl crate::LoopState {
         let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() else {
             return;
         };
+        self.melody_staff_sync_notes(run_id);
         let now = crate::now_ms();
         let Some(staff) = self.melody_staff_runs.get(&run_id) else {
             return;
@@ -537,10 +544,29 @@ impl crate::LoopState {
             return false;
         }
         let npc = unit.template.npc_id;
-        let skill = match npc {
-            6_000_041 => 6_009_001,
-            6_000_042 => 6_009_002,
-            _ => 6_009_000,
+        let skill = if matches!(npc, 6_000_041 | 6_000_042) {
+            self.world_data
+                .data()
+                .row("NPCConfig", i64::from(npc))
+                .map(|row| ro3_data::numbers(row, "_kSkills"))
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|skill| i32::try_from(skill as i64).ok())
+                .find(|skill| {
+                    self.world_data
+                        .data()
+                        .row("SkillConfig", i64::from(*skill))
+                        .and_then(|row| row.get("_kScriptLogic"))
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|logic| {
+                            logic
+                                .get(..MOVEMENT_STEM.len())
+                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(MOVEMENT_STEM))
+                        })
+                })
+                .unwrap_or(0)
+        } else {
+            return false;
         };
         if self
             .world_data
@@ -677,10 +703,9 @@ impl crate::LoopState {
             return;
         };
         let map = self.world_data.map(run.scene);
-        let mut points = (43..=57)
-            .filter_map(|point| map.points.get(&point).copied())
+        let mut points = (FIRST_NOTE_POINT..=LAST_NOTE_POINT)
+            .filter_map(|point| map.points.get(&point).map(|at| (point, *at)))
             .collect::<Vec<_>>();
-        points.sort_by(|left, right| (left.x.total_cmp(&right.x)).then(left.z.total_cmp(&right.z)));
         let mut counts = [0usize; 2];
         for (session_id, _, _) in self.melody_staff_fighters(&run) {
             if let Some(colour) = self.melody_staff_colour(session_id) {
@@ -688,10 +713,17 @@ impl crate::LoopState {
             }
         }
         let staff = self.melody_staff_runs.get_mut(&run_id).unwrap();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(
+            crate::now_ms() ^ staff.next_round as u64 ^ run.id as u64,
+        );
+        points.shuffle(&mut rng);
         let mut next = 0usize;
         for colour in 0..2 {
-            for _ in 0..=counts[colour] / 10 {
-                let Some(point) = points.get(next) else {
+            if counts[colour] == 0 {
+                continue;
+            }
+            for _ in 1..=1 + counts[colour] / PLAYERS_PER_EXTRA_NOTE {
+                let Some((point_id, point)) = points.get(next).copied() else {
                     break;
                 };
                 next += 1;
@@ -705,7 +737,7 @@ impl crate::LoopState {
                     continue;
                 }
                 staff.notes.push(GiantNote {
-                    point: i64::try_from(43 + next - 1).unwrap_or(43),
+                    point: point_id,
                     colour,
                     pos: [point.x, point.y, point.z],
                     fade_at_ms: 0,
@@ -713,17 +745,17 @@ impl crate::LoopState {
             }
         }
         staff.next_round += 1;
-        let prompts = counts
-            .iter()
-            .enumerate()
-            .filter(|(_, count)| **count > 0)
-            .map(|(colour, _)| COLOURS[colour].prompt)
-            .collect::<Vec<_>>();
         for session_id in self.guild_challenge_room_members(&run) {
-            for prompt in &prompts {
+            let Some(prompt) = self
+                .melody_staff_colour(session_id)
+                .map(|colour| COLOURS[colour].prompt)
+            else {
+                continue;
+            };
+            {
                 let notice = SystemBoardCastMsgNtf {
-                    source: MsgSource::Npc as i32,
-                    chat_id: *prompt,
+                    source: MsgSource::System as i32,
+                    chat_id: prompt,
                     ..Default::default()
                 };
                 self.send_game(session_id, scripted::SYSTEM_BOARD_CAST_MSG, &notice);
@@ -1027,6 +1059,30 @@ impl crate::LoopState {
                 self.melody_staff_resync_stage(run_id, session_id);
                 return;
             }
+            if self.melody_staff_rebuilds.contains_key(&run_id) {
+                let boss = self.melody_staff_rebuilds[&run_id].0;
+                let scene = self.guild_challenge.runs.get(&run_id).map(|run| run.scene);
+                if scene
+                    == self
+                        .sessions
+                        .get(&session_id)
+                        .and_then(|session| session.role.as_ref())
+                        .map(|role| role.scene)
+                {
+                    self.send_game(
+                        session_id,
+                        msg_id::SYNC_AOI_VIEW,
+                        &ro3_proto::romsg::AoIViewChangeData {
+                            leave_aoi: vec![boss as u64],
+                            ..Default::default()
+                        },
+                    );
+                    if let Some(visible) = self.aoi.get_mut(&session_id) {
+                        visible.remove(&crate::aoi::Entity::Monster(boss));
+                    }
+                }
+                return;
+            }
         }
         self.sync_guild_challenge_melody_staff_form(session_id);
     }
@@ -1069,14 +1125,34 @@ impl crate::LoopState {
         if over {
             return;
         }
-        let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() else {
+        if !self.guild_challenge.runs.contains_key(&run_id) {
+            if let Some(unit) = self.monsters.get_mut(&boss) {
+                unit.scripted_idle = false;
+            }
+            let affected = self
+                .melody_staff_runs
+                .get(&run_id)
+                .map(|staff| {
+                    staff
+                        .forms
+                        .keys()
+                        .chain(staff.staged.keys())
+                        .copied()
+                        .collect::<std::collections::HashSet<_>>()
+                })
+                .unwrap_or_default();
+            for session_id in affected {
+                self.melody_staff_take_buffs(session_id);
+                self.set_transform_mark(session_id, 0);
+            }
             self.melody_staff_runs.remove(&run_id);
             self.melody_staff_rebuilds.remove(&run_id);
             return;
-        };
+        }
+        let run = self.guild_challenge.runs[&run_id].clone();
         self.melody_staff_runs.get_mut(&run_id).unwrap().over = true;
         self.melody_staff_clear_notes(run_id);
-        for session_id in self.guild_challenge_room_members(&run) {
+        for session_id in run.members.iter().copied() {
             self.melody_staff_take_buffs(session_id);
         }
         self.send_game_to_room(&run, msg_id::DUNGEON_EVENT, &scenery(run.scene, 0));
@@ -1093,22 +1169,28 @@ impl crate::LoopState {
         self.melody_staff_clear_actors(run_id);
         if completed {
             let effect = if lost { 6_009_018 } else { 6_009_017 };
-            let rebuild_at = crate::now_ms().saturating_add(REBUILD_GAP_MS);
-            let viewers = self.guild_challenge_room_members(&run);
             let leave = ro3_proto::romsg::AoIViewChangeData {
                 leave_aoi: vec![boss as u64],
                 ..Default::default()
             };
+            let viewers = self.guild_challenge_room_members(&run);
             for session_id in &viewers {
                 self.send_game(*session_id, msg_id::SYNC_AOI_VIEW, &leave);
                 if let Some(visible) = self.aoi.get_mut(session_id) {
                     visible.remove(&crate::aoi::Entity::Monster(boss));
                 }
             }
-            self.melody_staff_rebuilds
-                .insert(run_id, (boss, rebuild_at, effect, viewers));
+            self.melody_staff_rebuilds.insert(
+                run_id,
+                (boss, crate::now_ms().saturating_add(REBUILD_GAP_MS), effect),
+            );
         } else {
             self.melody_staff_rebuilds.remove(&run_id);
+            if let Some(unit) = self.monsters.get_mut(&boss) {
+                unit.scripted_idle = false;
+                unit.busy_until_ms = unit.busy_until_ms.max(crate::now_ms() + REBUILD_GAP_MS);
+                unit.next_swing_ms = unit.next_swing_ms.max(crate::now_ms() + REBUILD_GAP_MS);
+            }
         }
         self.melody_staff_runs.remove(&run_id);
     }
@@ -1136,12 +1218,12 @@ impl crate::LoopState {
                 staff.first_notes_ms(),
             )
         }) else {
-            if let Some((boss, rebuild_at, effect, viewers)) =
+            if let Some((boss, rebuild_at, effect)) =
                 self.melody_staff_rebuilds.get(&run_id).cloned()
             {
                 if now >= rebuild_at {
                     self.melody_staff_rebuilds.remove(&run_id);
-                    self.melody_staff_finish_rebuild(run_id, boss, effect, viewers, now);
+                    self.melody_staff_finish_rebuild(run_id, boss, effect, now);
                 }
             }
             return;
@@ -1236,14 +1318,7 @@ impl crate::LoopState {
         }
     }
 
-    fn melody_staff_finish_rebuild(
-        &mut self,
-        run_id: i64,
-        boss: i64,
-        effect: i32,
-        viewers: Vec<u64>,
-        now: u64,
-    ) {
+    fn melody_staff_finish_rebuild(&mut self, run_id: i64, boss: i64, effect: i32, now: u64) {
         let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() else {
             return;
         };
@@ -1271,6 +1346,7 @@ impl crate::LoopState {
             bases: vec![base],
             ..Default::default()
         };
+        let viewers = self.guild_challenge_room_members(&run);
         for session_id in viewers {
             let still_present = self
                 .sessions

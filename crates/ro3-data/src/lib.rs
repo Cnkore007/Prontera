@@ -10,7 +10,7 @@
 //! `server/Maps/WorldData.cs`. A missing file is not an error: the server still starts,
 //! content just stays empty.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -317,6 +317,8 @@ pub struct MapWorld {
     pub task_npc_points: HashMap<i64, Vec<MapPoint>>,
     /// Editor point ids whose `monsterType` is the ordinary monster value (0).
     pub monster_points: HashSet<i64>,
+    /// Authored script spawn points (`m_kMonsterSpawnPoints`) used by reconstructed encounters.
+    pub scripted_monster_points: BTreeMap<i64, ScriptedMonsterPoint>,
     /// Editor point ids explicitly marked `isOnGround=false`.
     pub off_ground_points: Vec<i64>,
     pub spawn_groups: Vec<SpawnGroup>,
@@ -330,6 +332,14 @@ pub struct MapWorld {
     pub guide_paths: HashMap<i64, Vec<[f32; 3]>>,
     /// Valid scene-editor patrols as `[x, y, z]` points in authored order.
     pub patrol_paths: HashMap<i64, Vec<[f32; 3]>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScriptedMonsterPoint {
+    pub id: i64,
+    pub point: MapPoint,
+    pub group_id: i64,
+    pub name: String,
 }
 
 impl MapWorld {
@@ -1226,6 +1236,32 @@ impl WorldData {
                 if point.get("isOnGround").and_then(Value::as_bool) == Some(false) {
                     map.off_ground_points.push(id);
                 }
+            }
+        }
+        if let Some(Value::Object(points)) = document.get("m_kMonsterSpawnPoints") {
+            for (key, point) in points {
+                let Ok(id) = key.parse::<i64>() else {
+                    continue;
+                };
+                if int(point, "monsterType") != 0 {
+                    continue;
+                }
+                let Some(position) = point_at(point, "direction") else {
+                    continue;
+                };
+                map.scripted_monster_points.insert(
+                    id,
+                    ScriptedMonsterPoint {
+                        id,
+                        point: position,
+                        group_id: int(point, "GroupId"),
+                        name: point
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                    },
+                );
             }
         }
         if let Some(Value::Object(points)) = document.get("m_kTaskPoints") {

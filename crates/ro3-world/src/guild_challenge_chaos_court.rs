@@ -13,10 +13,12 @@ use ro3_proto::romsg::{
 };
 
 use super::guild_challenge::Run;
-use super::guild_challenge_whale::TRANSFORM_MARK;
+use super::guild_challenge_whale::{DOUBLE_JUMP_BUFF, LOPE_BUFF, TRANSFORM_MARK};
 use crate::{msg_id, scripted};
 
 pub(super) const BOSS_NPC: i32 = 6_020_004;
+const BAGPIPE_REACH: f32 = 30.0;
+const BAGPIPE_TARGETS: usize = 10;
 const ALMAGIA_NPC: i32 = 6_020_005;
 const STATUES: [i32; 2] = [6_020_011, 6_020_012];
 const NOTE_NPCS: [i32; 2] = [6_020_013, 6_020_014];
@@ -111,6 +113,10 @@ pub(super) enum Action {
     },
     NotesBurst,
     MusicBoxRound,
+    BagpipeHit {
+        caster: i64,
+        skill: i32,
+    },
     Clear(Vec<i64>),
     NoteAttack {
         note: i64,
@@ -119,6 +125,10 @@ pub(super) enum Action {
     Show {
         unit: i64,
         skill: i32,
+    },
+    CloseLopeWindow,
+    WaveRing {
+        at: [f32; 3],
     },
     NextPhase {
         next_phase: usize,
@@ -212,9 +222,15 @@ pub(super) struct ChaosRun {
     pub summoned: Vec<i64>,
     pub red: HashSet<u64>,
     pub blue: HashSet<u64>,
+    pub red_roles: HashSet<i64>,
+    pub blue_roles: HashSet<i64>,
     pub serial: u64,
     pub rng: StdRng,
     pub scheduled: Vec<Scheduled>,
+    pub lope_until_ms: u64,
+    pub forms: std::collections::HashMap<u64, i64>,
+    pub boss_rotation: Option<crate::boss_skills::BossRotation>,
+    pub boss_skills: Option<crate::boss_skills::BossPhaseOpener>,
 }
 
 impl ChaosRun {
@@ -231,9 +247,15 @@ impl ChaosRun {
             summoned: Vec::new(),
             red: HashSet::new(),
             blue: HashSet::new(),
+            red_roles: HashSet::new(),
+            blue_roles: HashSet::new(),
             serial: 0,
             rng: StdRng::seed_from_u64(0x6368_616f_732f_636f ^ (boss as u64).rotate_left(17) ^ now),
             scheduled: Vec::new(),
+            lope_until_ms: 0,
+            forms: std::collections::HashMap::new(),
+            boss_rotation: None,
+            boss_skills: None,
         }
     }
 
@@ -376,7 +398,7 @@ impl crate::LoopState {
             .collect::<Vec<_>>();
         drop(map);
         for (npc, point, at) in rows {
-            if let Some(uid) = self.chaos_spawn_unit(run_id, npc, point, at, false) {
+            if let Some(uid) = self.chaos_spawn_unit(run_id, npc, point, at, false, true) {
                 if let Some(current) = self.chaos_court_runs.get_mut(&run_id) {
                     if npc == ALMAGIA_NPC {
                         current.almagia = Some(uid);
@@ -387,9 +409,9 @@ impl crate::LoopState {
             }
         }
         if let Some(unit) = self.monsters.get_mut(&boss) {
-            unit.scripted_idle = false;
-            unit.boss_rotation = None;
-            unit.boss_skills = None;
+            let runtime = self.chaos_court_runs.get_mut(&run_id).unwrap();
+            runtime.boss_rotation = unit.boss_rotation.take();
+            runtime.boss_skills = unit.boss_skills.take();
         }
         self.chaos_court_say(run_id, 6_200_009);
     }
@@ -401,6 +423,7 @@ impl crate::LoopState {
         point: i64,
         at: MapPoint,
         fights: bool,
+        persistent: bool,
     ) -> Option<i64> {
         let run = self.guild_challenge.runs.get(&run_id)?.clone();
         let template = self.monster_template(npc)?;
@@ -427,16 +450,16 @@ impl crate::LoopState {
         self.monsters.insert(uid, unit);
         let runtime = self.chaos_court_runs.get_mut(&run_id);
         if let Some(runtime) = runtime {
-            if fights {
-                runtime.summoned.push(uid);
-            } else {
+            if persistent {
                 runtime.script_units.insert(uid);
+            } else {
+                runtime.summoned.push(uid);
             }
         }
         Some(uid)
     }
 
-    fn chaos_court_fighters(&self, run: &Run) -> Vec<(u64, i64, [f32; 3])> {
+    pub(super) fn chaos_court_fighters(&self, run: &Run) -> Vec<(u64, i64, [f32; 3])> {
         let mut fighters = run
             .members
             .iter()
@@ -453,10 +476,14 @@ impl crate::LoopState {
         fighters
     }
 
-    fn chaos_shuffled_fighters(&mut self, run: &Run, count: usize) -> Vec<(u64, i64, [f32; 3])> {
+    pub(super) fn chaos_shuffled_fighters(
+        &mut self,
+        run: &Run,
+        count: usize,
+    ) -> Vec<(u64, i64, [f32; 3])> {
         let mut fighters = self.chaos_court_fighters(run);
-        if let Some(runtime) = self.chaos_court_runs.get(&run.id) {
-            fighters.shuffle(&mut runtime.rng.clone());
+        if let Some(runtime) = self.chaos_court_runs.get_mut(&run.id) {
+            fighters.shuffle(&mut runtime.rng);
         }
         fighters.truncate(count);
         fighters
@@ -643,7 +670,7 @@ impl crate::LoopState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn chaos_hit(
+    pub(super) fn chaos_hit(
         &mut self,
         run_id: i64,
         caster: i64,
@@ -706,7 +733,7 @@ impl crate::LoopState {
         }
     }
 
-    fn chaos_clear_all(&mut self, run_id: i64) {
+    pub(super) fn chaos_clear_all(&mut self, run_id: i64) {
         let units = self
             .chaos_court_runs
             .get(&run_id)
@@ -717,26 +744,31 @@ impl crate::LoopState {
             .guild_challenge
             .runs
             .get(&run_id)
-            .map(|run| self.guild_challenge_room_members(run))
+            .map(|run| {
+                let mut members = self.guild_challenge_room_members(run);
+                members.extend(run.members.iter().copied());
+                members.sort_unstable();
+                members.dedup();
+                members
+            })
             .unwrap_or_default();
         for session_id in members {
             self.chaos_take_buff(session_id, RED_BUFF);
             self.chaos_take_buff(session_id, BLUE_BUFF);
             self.chaos_take_buff(session_id, PULL_BUFF);
             self.chaos_take_buff(session_id, PUSH_BUFF);
-            let Some(role_id) = self
-                .sessions
-                .get(&session_id)
-                .and_then(|session| session.role.as_ref())
-                .map(|role| role.row.id)
-            else {
-                continue;
-            };
             if let Some(runtime) = self.chaos_court_runs.get_mut(&run_id) {
                 runtime.red.remove(&session_id);
                 runtime.blue.remove(&session_id);
+                if let Some(role) = self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|session| session.role.as_ref())
+                {
+                    runtime.red_roles.remove(&role.row.id);
+                    runtime.blue_roles.remove(&role.row.id);
+                }
             }
-            let _ = role_id;
         }
     }
 
@@ -780,7 +812,7 @@ impl crate::LoopState {
         if let Some(added) = change.added {
             self.publish_buff_added(session_id, &added);
         }
-        self.chaos_sync_note_form(session_id);
+        self.sync_guild_challenge_chaos_court_form(session_id);
         let _ = role_id;
     }
 
@@ -804,6 +836,182 @@ impl crate::LoopState {
             removed
         };
         self.publish_buff_removed(session_id, &removed);
+        self.sync_guild_challenge_chaos_court_form(session_id);
+    }
+
+    fn sync_guild_challenge_chaos_court_form(&mut self, session_id: u64) {
+        let form = self.chaos_court_note_form(session_id);
+        let lope = self.guild_challenge_chaos_court_lope_end(session_id) > crate::now_ms();
+        let form = if form > 0 {
+            form
+        } else if lope {
+            super::guild_challenge_whale::LOPE_TRANSFORM
+        } else {
+            0
+        };
+        let Some(run_id) = self.guild_challenge_run_id(session_id) else {
+            return;
+        };
+        let Some(runtime) = self.chaos_court_runs.get_mut(&run_id) else {
+            return;
+        };
+        if runtime.forms.get(&session_id).copied().unwrap_or(0) == form {
+            return;
+        }
+        runtime.forms.insert(session_id, form);
+        let Some(role) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+        else {
+            return;
+        };
+        let change = AoiAttrChange {
+            entity_uuid: role.row.id as u64,
+            property: vec![AoIProperty {
+                idx: i64::from(TRANSFORM_MARK),
+                data: form,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        self.broadcast_role(role.scene, role.row.id, 0, msg_id::AOI_ATTR_CHANGE, &change);
+    }
+
+    pub(super) fn guild_challenge_chaos_court_lope_end(&self, session_id: u64) -> u64 {
+        let Some(run_id) = self.guild_challenge_run_id(session_id) else {
+            return 0;
+        };
+        let Some(runtime) = self.chaos_court_runs.get(&run_id) else {
+            return 0;
+        };
+        let now = crate::now_ms();
+        let present = self.sessions.get(&session_id).is_some_and(|session| {
+            session.role.as_ref().is_some_and(|role| {
+                !role.dead
+                    && !role.scene_loading
+                    && role.instance_id == run_id
+                    && role.scene
+                        == self
+                            .monsters
+                            .get(&runtime.boss)
+                            .map(|unit| unit.scene)
+                            .unwrap_or(-1)
+            })
+        });
+        if present && runtime.lope_until_ms > now {
+            runtime.lope_until_ms
+        } else {
+            0
+        }
+    }
+
+    fn chaos_give_lope(&mut self, run_id: i64, session_id: u64, end: u64) {
+        let Some(role) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+        else {
+            return;
+        };
+        if role.dead || role.scene_loading {
+            return;
+        }
+        let role_id = role.row.id;
+        let now = crate::now_ms();
+        if end <= now {
+            return;
+        }
+        let data = self.world_data.clone();
+        let mut serial = self.buff_serial;
+        let change = {
+            let Some(role) = self
+                .sessions
+                .get_mut(&session_id)
+                .and_then(|session| session.role.as_mut())
+            else {
+                return;
+            };
+            crate::add_buff(
+                &mut role.buffs,
+                data.data().as_ref(),
+                crate::BuffPlacement {
+                    config_id: LOPE_BUFF,
+                    duration_ms: i64::try_from(end - now).unwrap_or(i64::MAX),
+                    source_id: role_id,
+                    ..Default::default()
+                },
+                &mut serial,
+                now,
+            )
+        };
+        self.buff_serial = serial;
+        if !change.removed.is_empty() {
+            self.publish_buff_removed(session_id, &change.removed);
+        }
+        if let Some(added) = change.added {
+            self.publish_buff_added(session_id, &added);
+        }
+        self.sync_guild_challenge_chaos_court_form(session_id);
+        let _ = run_id;
+    }
+
+    pub(super) fn chaos_open_lope_window(&mut self, run_id: i64, duration_ms: u64) {
+        let end = crate::now_ms().saturating_add(duration_ms);
+        let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() else {
+            return;
+        };
+        let Some(runtime) = self.chaos_court_runs.get_mut(&run_id) else {
+            return;
+        };
+        if runtime.lope_until_ms >= end {
+            return;
+        }
+        runtime.lope_until_ms = end;
+        for session_id in self.guild_challenge_room_members(&run) {
+            self.chaos_give_lope(run_id, session_id, end);
+        }
+    }
+
+    fn chaos_close_lope_window(&mut self, run_id: i64) {
+        let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() else {
+            return;
+        };
+        let members = self.guild_challenge_room_members(&run);
+        if let Some(runtime) = self.chaos_court_runs.get_mut(&run_id) {
+            runtime.lope_until_ms = 0;
+        }
+        for session_id in members {
+            let Some(role_id) = self
+                .sessions
+                .get(&session_id)
+                .and_then(|session| session.role.as_ref())
+                .map(|role| role.row.id)
+            else {
+                continue;
+            };
+            let removed = {
+                let Some(role) = self
+                    .sessions
+                    .get_mut(&session_id)
+                    .and_then(|session| session.role.as_mut())
+                else {
+                    continue;
+                };
+                let mut removed = Vec::new();
+                role.buffs.retain(|buff| {
+                    let remove = matches!(buff.config_id, LOPE_BUFF | DOUBLE_JUMP_BUFF)
+                        && buff.source_id == role_id;
+                    if remove {
+                        removed.push(buff.guid);
+                    }
+                    !remove
+                });
+                removed
+            };
+            self.publish_buff_removed(session_id, &removed);
+            self.sync_guild_challenge_chaos_court_form(session_id);
+        }
     }
 
     pub(super) fn chaos_court_note_form(&self, session_id: u64) -> i64 {
@@ -820,34 +1028,6 @@ impl crate::LoopState {
                 }
             })
             .unwrap_or(0)
-    }
-
-    fn chaos_sync_note_form(&mut self, session_id: u64) {
-        let form = self.chaos_court_note_form(session_id);
-        let Some(role_id) = self
-            .sessions
-            .get(&session_id)
-            .and_then(|session| session.role.as_ref())
-            .map(|role| role.row.id)
-        else {
-            return;
-        };
-        let change = AoiAttrChange {
-            entity_uuid: role_id as u64,
-            property: vec![AoIProperty {
-                idx: i64::from(TRANSFORM_MARK),
-                data: form,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        self.broadcast_role(
-            self.sessions[&session_id].role.as_ref().unwrap().scene,
-            role_id,
-            0,
-            msg_id::AOI_ATTR_CHANGE,
-            &change,
-        );
     }
 
     fn chaos_dress_notes(&mut self, run_id: i64) {
@@ -868,12 +1048,34 @@ impl crate::LoopState {
                     .unwrap()
                     .red
                     .insert(*session_id);
+                if let Some(role) = self
+                    .sessions
+                    .get(session_id)
+                    .and_then(|session| session.role.as_ref())
+                {
+                    self.chaos_court_runs
+                        .get_mut(&run_id)
+                        .unwrap()
+                        .red_roles
+                        .insert(role.row.id);
+                }
             } else {
                 self.chaos_court_runs
                     .get_mut(&run_id)
                     .unwrap()
                     .blue
                     .insert(*session_id);
+                if let Some(role) = self
+                    .sessions
+                    .get(session_id)
+                    .and_then(|session| session.role.as_ref())
+                {
+                    self.chaos_court_runs
+                        .get_mut(&run_id)
+                        .unwrap()
+                        .blue_roles
+                        .insert(role.row.id);
+                }
             }
             self.chaos_give_buff(*session_id, config, NOTE_LIFE_MS, boss);
         }
@@ -1163,12 +1365,13 @@ impl crate::LoopState {
             }
             Move::Notes => {
                 self.chaos_show(boss, 6_203_301);
-                let points = self.chaos_bubble_points(run.scene);
+                let points = self.chaos_bubble_points(run_id);
                 if points.len() >= 2 {
                     for (index, npc) in NOTE_NPCS.iter().enumerate() {
                         if let Some(uid) =
-                            self.chaos_spawn_unit(run_id, *npc, 0, points[index], true)
+                            self.chaos_spawn_unit(run_id, *npc, 0, points[index], true, false)
                         {
+                            self.monsters.get_mut(&uid).unwrap().scripted_idle = true;
                             let _ = uid;
                         }
                     }
@@ -1209,8 +1412,9 @@ impl crate::LoopState {
             Move::Jellyfish => {
                 self.chaos_show(boss, 6_202_201);
                 self.chaos_court_say(run_id, 6_200_003);
-                let points = self.chaos_bubble_points(run.scene);
+                let points = self.chaos_bubble_points(run_id);
                 let mut jellies = Vec::new();
+                let mut fields = Vec::new();
                 for (index, point) in points.into_iter().take(6).enumerate() {
                     if let Some(uid) = self.chaos_spawn_unit(
                         run_id,
@@ -1218,13 +1422,16 @@ impl crate::LoopState {
                         0,
                         point,
                         index % 2 == 0,
+                        false,
                     ) {
                         if index % 2 == 0 {
                             jellies.push(uid);
+                        } else {
+                            fields.push(uid);
                         }
                     }
                 }
-                self.chaos_schedule(run_id, JELLY_MS, Action::Clear(jellies.clone()));
+                fields.extend(jellies.clone());
                 for jelly in jellies {
                     self.chaos_schedule(
                         run_id,
@@ -1239,6 +1446,7 @@ impl crate::LoopState {
                         },
                     );
                 }
+                self.chaos_schedule(run_id, JELLY_MS, Action::Clear(fields));
                 JELLY_MS + skill_ms(self.world_data.data(), 6_207_101)
             }
             Move::KunSpit => {
@@ -1313,8 +1521,10 @@ impl crate::LoopState {
                 self.chaos_show(boss, skill);
                 let count = if runtime.phase == 1 { 3 } else { 2 };
                 let mut lights = Vec::new();
-                for point in self.chaos_bubble_points(run.scene).into_iter().take(count) {
-                    if let Some(uid) = self.chaos_spawn_unit(run_id, LIGHT_NPC, 0, point, false) {
+                for point in self.chaos_bubble_points(run_id).into_iter().take(count) {
+                    if let Some(uid) =
+                        self.chaos_spawn_unit(run_id, LIGHT_NPC, 0, point, false, false)
+                    {
                         lights.push(uid);
                     }
                 }
@@ -1344,26 +1554,42 @@ impl crate::LoopState {
                 let count = data.first().copied().unwrap_or(1.0) as usize;
                 let second = data.get(1).copied().unwrap_or(0.0) as u64;
                 let together = matches!(skill, 6_203_901 | 6_204_001 | 6_207_401);
-                let ms = WAVE_LEAD_MS + if together { 0 } else { count as u64 * second } + 1_000;
+                let lead = if together && second > 0 {
+                    second
+                } else {
+                    WAVE_LEAD_MS
+                };
+                let ms = lead + if together { 0 } else { count as u64 * second } + 1_000;
+                self.chaos_open_lope_window(run_id, ms);
                 self.chaos_show(boss, skill);
+                self.chaos_schedule(run_id, ms, Action::CloseLopeWindow);
                 if together {
                     let rings = self
-                        .chaos_bubble_points(run.scene)
+                        .chaos_bubble_points(run_id)
                         .into_iter()
                         .take(count)
                         .filter_map(|point| {
-                            self.chaos_spawn_unit(run_id, RING_NPC, 0, point, false)
+                            self.chaos_spawn_unit(run_id, RING_NPC, 0, point, false, false)
                         })
                         .collect::<Vec<_>>();
-                    self.chaos_schedule(
-                        run_id,
-                        WAVE_LEAD_MS + RING_AFTER_WAVE_MS,
-                        Action::Clear(rings),
-                    );
+                    self.chaos_schedule(run_id, lead + RING_AFTER_WAVE_MS, Action::Clear(rings));
                 }
                 let waves = if together { 1 } else { count };
                 for wave in 0..waves {
-                    let at = WAVE_LEAD_MS + wave as u64 * second;
+                    let at = lead + wave as u64 * second;
+                    if !together {
+                        self.chaos_schedule(
+                            run_id,
+                            at,
+                            Action::WaveRing {
+                                at: self
+                                    .monsters
+                                    .get(&boss)
+                                    .map(|unit| unit.pos)
+                                    .unwrap_or([0.0; 3]),
+                            },
+                        );
+                    }
                     self.chaos_schedule(
                         run_id,
                         at,
@@ -1385,9 +1611,14 @@ impl crate::LoopState {
             }
             Move::MusicBox => {
                 self.chaos_show(boss, 6_204_101);
+                let mut units = Vec::new();
                 if let Some(centre) = self.world_data.map(run.scene).points.get(&20).copied() {
                     for npc in MUSIC_BOX_NPCS {
-                        let _ = self.chaos_spawn_unit(run_id, npc, 20, centre, false);
+                        if let Some(uid) =
+                            self.chaos_spawn_unit(run_id, npc, 20, centre, false, false)
+                        {
+                            units.push(uid);
+                        }
                     }
                 }
                 for round in 0..PILLAR_ROUNDS {
@@ -1397,7 +1628,9 @@ impl crate::LoopState {
                         Action::MusicBoxRound,
                     );
                 }
-                skill_ms(self.world_data.data(), 6_204_101)
+                let ms = skill_ms(self.world_data.data(), 6_204_101);
+                self.chaos_schedule(run_id, ms, Action::Clear(units));
+                ms
             }
             Move::KunDive => {
                 let Some(kun) = runtime.almagia else { return 0 };
@@ -1479,17 +1712,9 @@ impl crate::LoopState {
                 self.chaos_schedule(
                     run_id,
                     2_833,
-                    Action::Hit {
+                    Action::BagpipeHit {
                         caster: boss,
                         skill: 6_200_001,
-                        shape: Shape::Circle { radius: 30.0 },
-                        at: self
-                            .monsters
-                            .get(&boss)
-                            .map(|unit| unit.pos)
-                            .unwrap_or([0.0; 3]),
-                        face: 0.0,
-                        show_point: 0,
                     },
                 );
                 skill_ms(self.world_data.data(), 6_200_001)
@@ -1506,13 +1731,10 @@ impl crate::LoopState {
             .unwrap_or([0.0; 3])
     }
 
-    fn chaos_bubble_points(&mut self, scene: i64) -> Vec<MapPoint> {
-        let run_id = self.chaos_court_runs.iter().find_map(|(run_id, runtime)| {
-            self.monsters
-                .get(&runtime.boss)
-                .is_some_and(|unit| unit.scene == scene)
-                .then_some(*run_id)
-        });
+    pub(super) fn chaos_bubble_points(&mut self, run_id: i64) -> Vec<MapPoint> {
+        let Some(scene) = self.guild_challenge.runs.get(&run_id).map(|run| run.scene) else {
+            return Vec::new();
+        };
         let map = self.world_data.map(scene);
         let mut points = map
             .scene_groups
@@ -1521,8 +1743,14 @@ impl crate::LoopState {
             .flatten()
             .filter_map(|point| map.points.get(point).copied())
             .collect::<Vec<_>>();
+        points.sort_by(|left, right| {
+            left.x
+                .total_cmp(&right.x)
+                .then(left.z.total_cmp(&right.z))
+                .then(left.y.total_cmp(&right.y))
+        });
         drop(map);
-        if let Some(runtime) = run_id.and_then(|run_id| self.chaos_court_runs.get_mut(&run_id)) {
+        if let Some(runtime) = self.chaos_court_runs.get_mut(&run_id) {
             runtime.shuffle(&mut points);
         }
         points
@@ -1599,7 +1827,7 @@ impl crate::LoopState {
         );
     }
 
-    fn chaos_run_scheduled(&mut self, run_id: i64) {
+    pub(super) fn chaos_run_scheduled(&mut self, run_id: i64) {
         let now = crate::now_ms();
         let due = self
             .chaos_court_runs
@@ -1658,7 +1886,24 @@ impl crate::LoopState {
                 Action::Show { unit, skill } => {
                     self.chaos_show(unit, skill);
                 }
+                Action::CloseLopeWindow => self.chaos_close_lope_window(run_id),
+                Action::WaveRing { at } => {
+                    let point = MapPoint {
+                        x: at[0],
+                        y: at[1],
+                        z: at[2],
+                        face: 0.0,
+                    };
+                    let rings = self
+                        .chaos_spawn_unit(run_id, RING_NPC, 0, point, false, false)
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    self.chaos_schedule(run_id, RING_AFTER_WAVE_MS, Action::Clear(rings));
+                }
                 Action::MusicBoxRound => self.chaos_music_box_round(run_id),
+                Action::BagpipeHit { caster, skill } => {
+                    self.chaos_bagpipe_hit(run_id, caster, skill)
+                }
                 Action::Clear(units) => self.chaos_clear(run_id, units),
                 Action::NextPhase { next_phase } => {
                     if let Some(runtime) = self.chaos_court_runs.get_mut(&run_id) {
@@ -1811,6 +2056,50 @@ impl crate::LoopState {
         }
     }
 
+    pub(super) fn chaos_bagpipe_hit(&mut self, run_id: i64, caster: i64, skill: i32) {
+        let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() else {
+            return;
+        };
+        let Some(at) = self.monsters.get(&caster).map(|unit| unit.pos) else {
+            return;
+        };
+        let mut nearest = self
+            .chaos_court_fighters(&run)
+            .into_iter()
+            .filter_map(|(session_id, role_id, pos)| {
+                let distance = crate::distance_xz(at, pos);
+                (distance <= BAGPIPE_REACH).then_some((session_id, role_id, distance))
+            })
+            .collect::<Vec<_>>();
+        nearest.sort_by(|left, right| left.2.total_cmp(&right.2).then(left.0.cmp(&right.0)));
+        nearest.truncate(BAGPIPE_TARGETS);
+        let victims = nearest
+            .into_iter()
+            .map(|(session_id, _, _)| session_id)
+            .collect::<HashSet<_>>();
+        let Some(template) = self.monsters.get(&caster).map(|unit| unit.template.clone()) else {
+            return;
+        };
+        let cast = self.cast_serial;
+        self.cast_serial = self.cast_serial.saturating_add(1);
+        for (session_id, role_id, _) in self.chaos_court_fighters(&run) {
+            if victims.contains(&session_id) {
+                self.apply_monster_skill_hit_routed(
+                    caster,
+                    &template,
+                    skill,
+                    role_id,
+                    cast,
+                    0,
+                    true,
+                    crate::MonsterDebuffMode::None,
+                    caster,
+                    false,
+                );
+            }
+        }
+    }
+
     pub(super) fn tick_guild_challenge_chaos_court(&mut self, run_id: i64) {
         let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() else {
             self.cleanup_guild_challenge_chaos_court(run_id);
@@ -1828,6 +2117,16 @@ impl crate::LoopState {
         {
             self.cleanup_guild_challenge_chaos_court(run_id);
             return;
+        }
+        if self
+            .chaos_court_runs
+            .get(&run_id)
+            .is_some_and(|runtime| runtime.lope_until_ms > 0 && runtime.lope_until_ms <= now)
+        {
+            self.chaos_close_lope_window(run_id);
+        }
+        for session_id in self.guild_challenge_room_members(&run) {
+            self.sync_guild_challenge_chaos_court_form(session_id);
         }
         self.chaos_run_scheduled(run_id);
         self.chaos_note_touches(run_id);
@@ -1902,6 +2201,7 @@ impl crate::LoopState {
     }
 
     pub(super) fn cleanup_guild_challenge_chaos_court(&mut self, run_id: i64) {
+        self.chaos_close_lope_window(run_id);
         self.chaos_clear_all(run_id);
         if let Some(runtime) = self.chaos_court_runs.remove(&run_id) {
             for uid in runtime.script_units {
@@ -1911,6 +2211,8 @@ impl crate::LoopState {
             }
             if let Some(unit) = self.monsters.get_mut(&runtime.boss) {
                 unit.scripted_idle = false;
+                unit.boss_rotation = runtime.boss_rotation;
+                unit.boss_skills = runtime.boss_skills;
             }
         }
     }
@@ -1989,16 +2291,39 @@ impl crate::LoopState {
         let Some(runtime) = self.chaos_court_runs.get(&run_id) else {
             return;
         };
+        let role_id = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+            .map(|role| role.row.id);
         let colour = if runtime.red.contains(&session_id) {
             Some(RED_BUFF)
         } else if runtime.blue.contains(&session_id) {
             Some(BLUE_BUFF)
+        } else if role_id.is_some_and(|role_id| runtime.red_roles.contains(&role_id)) {
+            Some(RED_BUFF)
+        } else if role_id.is_some_and(|role_id| runtime.blue_roles.contains(&role_id)) {
+            Some(BLUE_BUFF)
         } else {
             None
         };
-        if let Some(config) = colour {
-            self.chaos_give_buff(session_id, config, NOTE_LIFE_MS, runtime.boss);
+        let Some(config) = colour else {
+            return;
+        };
+        if self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+            .is_some_and(|role| {
+                role.buffs
+                    .iter()
+                    .any(|buff| buff.config_id == config && buff.expire_ms > crate::now_ms())
+            })
+        {
+            self.sync_guild_challenge_chaos_court_form(session_id);
+            return;
         }
+        self.chaos_give_buff(session_id, config, NOTE_LIFE_MS, runtime.boss);
     }
 
     pub(super) fn sync_guild_challenge_chaos_court_forms(&mut self, session_id: u64) {
@@ -2006,7 +2331,73 @@ impl crate::LoopState {
             return;
         };
         if self.chaos_court_runs.contains_key(&run_id) {
-            self.chaos_sync_note_form(session_id);
+            self.sync_guild_challenge_chaos_court_form(session_id);
         }
+    }
+
+    pub(super) fn cleanup_guild_challenge_chaos_court_member(&mut self, session_id: u64) {
+        let Some(run_id) = self.guild_challenge_run_id(session_id) else {
+            return;
+        };
+        if !self.chaos_court_runs.contains_key(&run_id) {
+            return;
+        }
+        for config in [
+            RED_BUFF,
+            BLUE_BUFF,
+            PULL_BUFF,
+            PUSH_BUFF,
+            LOPE_BUFF,
+            DOUBLE_JUMP_BUFF,
+        ] {
+            self.chaos_take_buff(session_id, config);
+        }
+        if let Some(runtime) = self.chaos_court_runs.get_mut(&run_id) {
+            runtime.forms.remove(&session_id);
+        }
+        let Some(role) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+        else {
+            return;
+        };
+        let change = AoiAttrChange {
+            entity_uuid: role.row.id as u64,
+            property: vec![AoIProperty {
+                idx: i64::from(TRANSFORM_MARK),
+                data: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        self.broadcast_role(role.scene, role.row.id, 0, msg_id::AOI_ATTR_CHANGE, &change);
+        if let Some(runtime) = self.chaos_court_runs.get_mut(&run_id) {
+            runtime.red.remove(&session_id);
+            runtime.blue.remove(&session_id);
+            if let Some(role) = self
+                .sessions
+                .get(&session_id)
+                .and_then(|session| session.role.as_ref())
+            {
+                runtime.red_roles.remove(&role.row.id);
+                runtime.blue_roles.remove(&role.row.id);
+            }
+        }
+        self.melody_lope_air.remove(&session_id);
+    }
+
+    pub(super) fn sync_guild_challenge_chaos_court_lope(&mut self, session_id: u64) {
+        let Some(run_id) = self.guild_challenge_run_id(session_id) else {
+            return;
+        };
+        let end = self
+            .chaos_court_runs
+            .get(&run_id)
+            .map_or(0, |runtime| runtime.lope_until_ms);
+        if end > crate::now_ms() {
+            self.chaos_give_lope(run_id, session_id, end);
+        }
+        self.sync_guild_challenge_chaos_court_form(session_id);
     }
 }

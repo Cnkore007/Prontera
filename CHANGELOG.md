@@ -6,12 +6,39 @@
 
 ### Added
 
+- Melody's remaining combat beats: Bagpipe Sound Blade ring/spin/triangle/square volleys, Almagia Water Wall sweeps and five-pulse Water Vortex, 15% second-row Harp, and authored Shadow/Almagia lifecycle with damage, clear and reward isolation.
 - Melody's 30% Opening Movement stage, including three note rounds, red/blue transformations, matching-note removal, opposing-note knockback, remaining-note explosions, camera/BGM/scenery restoration, reconnect resync, and the two-step Boss hide/rebuild sequence.
 - Nightmare ChaosCourt's authoritative three-phase script, including HP floors and phase skipping, Almagia and statue placement, data-driven warning timing and geometry, seeded random targets, note colours, Kun actions, stage lights, music-box pillars, shockwaves, cleanup, and script-unit damage/reward isolation.
+- Ilmata opening/win stories with per-member delivery and result gating, won-stage Kafra interactions and untracked Whale lobbies, followed by client-driven 30400 continuation into each member's next-stage room.
+- Durable Guild Challenge auctions: activity-125 publication, manual/fixed/proxy bidding, public pre-buys, pause/resume, batch operations, World Auction transfer, dungeon passing/random-unsold settlement, participant dividends, personal history, idempotent mailbox delivery, restart recovery and schema v61 migration.
+- Ordinary-dungeon and Guild League auction producers: personal-reward eligibility journaling, run ready/finalize recovery, participant-count tiers, win/loss reward groups, nonqualifying mail 1124, durable match schedules, and schema v62 recovery tables.
+- All 16 reconstructed raid scripts and 50 trials, including occupy/kill/collect/carry/guard/charge/lure/compose rules, linked players, moving sweeps, fuse deadlines, waves and compose replay.
+- Spirit Tower floors, owned-pet formation and combat, first-pass rewards, Valhalla challenges and prayer, Realm preparation/shared revives/honors, and Training countdown/DPS rewards.
 
 ### Changed
 
 - Replace the MIT option with [MIT + NO CLAUDE (MITNC-1.0)](LICENSE-MITNC), a source-available license that excludes Anthropic, PBC and related parties. Existing GPL licensing and prior releases remain unchanged.
+- Upgrade the database schema from v58 to v64 with Guild Challenge auction source, lot, dividend, award, pre-buy, mail and personal-history tables, item binding columns, ordinary-dungeon/Guild League auction recovery tables, the owned-pet roster blob, and the authoritative Training result blob.
+
+### Fixed
+
+- Fixed-price auction purchases no longer grant the item both immediately and again on login; fixed purchases and expiring bids share the durable item Outbox and online 5009 synchronization.
+- Fixed-price self-buyout charges only the difference between the buyout price and the leader's existing reservation.
+- Mail attachment claims now create a missing mailbox atomically and accept legacy unbound attachment vectors; equipment ranking reads the new binding columns at the correct offsets.
+- Expiry settlement now compares the previous lot revision against the terminal CAS update, and refunded bidders receive their updated currency online.
+- Kafra confirmation no longer advances the shared stage for one player; the client's next 30400 creates the next-stage room and preserves each member's original return point.
+- Database reopening revalidates both existing content-state tables and the v61 auction schema; auction expiry scans are throttled to avoid per-tick database contention.
+- Background auction and league scans are throttled so reconnect admission cannot be blocked by idle world ticks.
+- Raid fuses now initialize at trial start, early blasts judge before removing their bells, late blasts judge at the window end, and charges freeze their aim at the authored deadline.
+- Raid charge timing waits for its frozen aim, uses the navigation-clamped reach and authoritative Boss position/facing, and publishes the final movement; carry consumes its buff on the Boss hit, breaker hits remove only landed-area objects, and late pull/link events drain again.
+- Tower pet action time now honors `_iActionTimeInfluence`; support healing keeps authoritative HP properties and viewer updates synchronized.
+- Training reset now respawns the dummy and publishes an idle snapshot; committed challenge results persist the authoritative Training blob and advance quest target 210006 once.
+- Training dummy updates now require an open, loaded practice attempt in a training scene and always answer refusal paths; challenge completion rejects departed or concurrent finishes, keeps failed commits retryable, and stops repeating results after settlement.
+- Tower settlement now advances quest targets 101007/101010 and cleared-floor targets 101014/104008, while Valhalla clears advance 334001. Quest progress commits atomically with dungeon rewards, refreshes on login/late task acceptance, and duplicate Training results cannot advance 210006 twice.
+
+### Validation
+
+- Final validation is recorded in `docs/PROJECT_STATUS.md`; all tests use synthetic configuration and do not certify native-client compatibility or upstream inferred rules.
 
 ## [0.0.3] - 2026-12-23
 

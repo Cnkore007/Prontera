@@ -74,6 +74,10 @@ struct Letter {
     content_params: Vec<MailContentParam>,
     #[serde(default)]
     source_key: String,
+    #[serde(default)]
+    retain_until_claimed: bool,
+    #[serde(default)]
+    bind: Vec<i32>,
 }
 
 fn default_claimed() -> bool {
@@ -197,6 +201,8 @@ impl MailService {
                     template_id: 0,
                     content_params: Vec::new(),
                     source_key: String::new(),
+                    retain_until_claimed: false,
+                    bind: Vec::new(),
                 });
                 let payload = encode_mailbox(&mailbox)?;
                 Ok((payload, id))
@@ -253,6 +259,8 @@ impl MailService {
                     template_id: 0,
                     content_params: Vec::new(),
                     source_key: String::new(),
+                    retain_until_claimed: false,
+                    bind: Vec::new(),
                 });
                 let payload = encode_mailbox(&mailbox)?;
                 Ok((payload, id))
@@ -357,6 +365,8 @@ impl MailService {
                     template_id,
                     content_params,
                     source_key,
+                    retain_until_claimed: false,
+                    bind: Vec::new(),
                 });
                 let payload = encode_mailbox(&mailbox)?;
                 Ok((payload, (id, true)))
@@ -439,6 +449,26 @@ impl MailService {
         let mut items = self.roles.load_items(role_id).await.map_err(|_| 24)?;
         let mut currency = self.roles.load_currency(role_id).await.map_err(|_| 24)?;
         let mut base_exp = 0_i64;
+        let mut bound = std::collections::BTreeMap::<i32, i64>::new();
+        for id in &ids {
+            let letter = mailbox
+                .letters
+                .iter()
+                .find(|letter| &letter.id == id)
+                .ok_or(150)?;
+            if !letter.bind.is_empty() && letter.bind.len() != letter.attachments.len() {
+                return Err(82);
+            }
+            for (attachment, bind) in letter.attachments.iter().zip(&letter.bind) {
+                if *bind == 1 {
+                    let total = bound.entry(attachment.entry).or_default();
+                    *total = total
+                        .checked_add(attachment.count)
+                        .filter(|total| *total <= i64::from(i32::MAX))
+                        .ok_or(82)?;
+                }
+            }
+        }
         for (entry, count) in attachments {
             if entry == 100 {
                 base_exp = base_exp.checked_add(count).ok_or(82)?;
@@ -456,7 +486,13 @@ impl MailService {
                     .expect("currency inserted above");
                 *amount = amount.checked_add(count).ok_or(82)?;
             } else {
-                grant_mail_item(data, &mut items, entry, count)?;
+                grant_mail_item(
+                    data,
+                    &mut items,
+                    entry,
+                    count,
+                    bound.get(&entry).copied().unwrap_or(0),
+                )?;
             }
         }
         let progress = data.apply_exp_on_day(
@@ -701,6 +737,7 @@ fn grant_mail_item(
     items: &mut Vec<ro3_db::ItemRow>,
     entry: i32,
     mut count: i64,
+    mut bound: i64,
 ) -> Result<(), i32> {
     let row = data.row("ItemConfig", i64::from(entry)).ok_or(151)?;
     let stack_limit = ro3_data::int(row, "_iStackLimit").max(1) as i32;
@@ -716,19 +753,26 @@ fn grant_mail_item(
         .and_then(|(key, _)| key.parse::<i32>().ok())
         .unwrap_or(1);
     while count > 0 {
-        if let Some(stack) = items.iter_mut().find(|item| {
-            item.grid == 0
-                && item.entry == entry
-                && item.stack < stack_limit
-                && item.attrs.is_empty()
-                && item.enchantments.is_empty()
-                && item.expire_tm == 0
-                && !item.is_locked
-        }) {
-            let moved = i64::from(stack_limit - stack.stack).min(count);
-            stack.stack += moved as i32;
-            count -= moved;
-            continue;
+        let bind = bound > 0;
+        if bind {
+            bound -= 1;
+        }
+        if !bind {
+            if let Some(stack) = items.iter_mut().find(|item| {
+                item.grid == 0
+                    && item.entry == entry
+                    && item.stack < stack_limit
+                    && item.attrs.is_empty()
+                    && item.enchantments.is_empty()
+                    && item.expire_tm == 0
+                    && item.bind_type == 0
+                    && !item.is_locked
+            }) {
+                let moved = i64::from(stack_limit - stack.stack).min(count);
+                stack.stack += moved as i32;
+                count -= moved;
+                continue;
+            }
         }
         let capacity = data
             .row("BackpackConfig", i64::from(pack))
@@ -767,9 +811,11 @@ fn grant_mail_item(
             sort,
             expire_tm: 0,
             is_locked: false,
-            grid: 0,
+            bind_type: i32::from(bind),
+            bind_expire: 0,
             attrs: Default::default(),
             enchantments: Default::default(),
+            grid: 0,
         });
         count -= moved;
     }
@@ -884,9 +930,11 @@ fn encode_mailbox(mailbox: &Mailbox) -> Result<Vec<u8>, DbError> {
 }
 
 fn purge_expired(mailbox: &mut Mailbox, now: i64) {
-    mailbox
-        .letters
-        .retain(|letter| letter.remove_time == 0 || now < letter.remove_time);
+    mailbox.letters.retain(|letter| {
+        letter.remove_time == 0
+            || now < letter.remove_time
+            || letter.retain_until_claimed && !letter.claimed
+    });
 }
 
 fn validate_text(title: &str, content: &str) -> Result<(), String> {

@@ -235,6 +235,8 @@ const ROLE_COLUMNS: &str = "id, account, area, name, sex, career, level, hair, c
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DungeonSettlementPayload {
     #[serde(default)]
+    pub auction_clear: Option<crate::dungeon_auction::DungeonAuctionClear>,
+    #[serde(default)]
     pub delta_version: u32,
     #[serde(default)]
     pub granted_exp: i64,
@@ -251,6 +253,8 @@ pub struct DungeonSettlementPayload {
     pub rewards: HashMap<i32, i64>,
     pub scene: i64,
     pub dungeon_id: i64,
+    #[serde(default)]
+    pub realm_first_pass: Option<(String, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -287,6 +291,10 @@ pub struct GuildChallengeAttemptRecord {
     pub is_new: bool,
     pub result: Vec<u8>,
     pub personal: std::collections::BTreeMap<i64, Vec<GuildChallengeGood>>,
+    #[serde(default)]
+    pub challenge_id: i32,
+    #[serde(default)]
+    pub open_day: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -401,6 +409,8 @@ pub struct ItemRow {
     pub sort: i64,
     pub expire_tm: i64,
     pub is_locked: bool,
+    pub bind_type: i32,
+    pub bind_expire: i64,
     /// The worn equipment grid (`InvItem.Grid`): 0 is the bag, 1..8 the pack-2 slots.
     pub grid: i32,
     /// Numeric `ItemBaseInfo.itemInfos` (`InvItem.Attrs`), including entries 100..119/140..159
@@ -722,6 +732,27 @@ impl RoleStore {
                      WHERE guild_id = ?1 ORDER BY season, cycle, difficulty, stage, attempt_id",
                 )?;
                 let rows = statement.query_map([guild_id], |row| row.get::<_, Vec<u8>>(0))?;
+                let mut attempts = Vec::new();
+                for row in rows {
+                    let bytes = row?;
+                    attempts.push(serde_json::from_slice(&bytes).map_err(|error| {
+                        DbError::Commit(format!("invalid Guild Challenge attempt: {error}"))
+                    })?);
+                }
+                Ok(attempts)
+            })
+            .await
+    }
+
+    pub async fn guild_challenge_attempts_all(
+        &self,
+    ) -> Result<Vec<GuildChallengeAttemptRecord>, DbError> {
+        self.db
+            .read(move |conn| {
+                let mut statement = conn.prepare(
+                    "SELECT payload FROM guild_challenge_attempt ORDER BY season, cycle, difficulty, stage, attempt_id",
+                )?;
+                let rows = statement.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
                 let mut attempts = Vec::new();
                 for row in rows {
                     let bytes = row?;
@@ -1143,7 +1174,8 @@ impl RoleStore {
         self.db
             .read(move |conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments
+                    "SELECT guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments,
+                            bind_type, bind_expire
                      FROM item WHERE role_id = ?1 ORDER BY pack, sort, guid",
                 )?;
                 let rows = stmt
@@ -1157,6 +1189,8 @@ impl RoleStore {
                             expire_tm: row.get(5)?,
                             is_locked: row.get(6)?,
                             grid: row.get(7)?,
+                            bind_type: row.get(10)?,
+                            bind_expire: row.get(11)?,
                             attrs: row
                                 .get::<_, Option<String>>(8)?
                                 .and_then(|text| serde_json::from_str(&text).ok())
@@ -1435,8 +1469,9 @@ impl RoleStore {
                 for item in &items {
                     conn.execute(
                         "INSERT INTO item
-                         (role_id, guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                         (role_id, guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments,
+                          bind_type, bind_expire)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                         rusqlite::params![
                             id,
                             item.guid,
@@ -1449,6 +1484,8 @@ impl RoleStore {
                             item.grid,
                             serde_json::to_string(&item.attrs).unwrap(),
                             serde_json::to_string(&item.enchantments).unwrap(),
+                            item.bind_type,
+                            item.bind_expire,
                         ],
                     )?;
                 }
@@ -1583,10 +1620,24 @@ impl RoleStore {
     ) -> Result<(), DbError> {
         self.db
             .write(move |conn| {
-                let changed = conn.execute(
-                    "UPDATE mailbox SET payload = ?2 WHERE role_id = ?1 AND payload IS ?3",
-                    rusqlite::params![id, mailbox, expected_mailbox],
+                let exists = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mailbox WHERE role_id = ?1)",
+                    [id],
+                    |row| row.get::<_, bool>(0),
                 )?;
+                let changed = if exists {
+                    conn.execute(
+                        "UPDATE mailbox SET payload = ?2 WHERE role_id = ?1 AND payload IS ?3",
+                        rusqlite::params![id, mailbox, expected_mailbox],
+                    )?
+                } else if expected_mailbox.is_none() {
+                    conn.execute(
+                        "INSERT INTO mailbox(role_id, payload) VALUES(?1, ?2)",
+                        rusqlite::params![id, mailbox],
+                    )?
+                } else {
+                    0
+                };
                 if changed != 1 {
                     return Err(DbError::Commit("mailbox revision conflict".into()));
                 }
@@ -1654,6 +1705,21 @@ impl RoleStore {
             .await
     }
 
+    /// Loads the role's authoritative `DBPetInfo` roster.
+    pub async fn load_pets(&self, id: i64) -> Result<Option<Vec<u8>>, DbError> {
+        self.db
+            .read(move |conn| {
+                let raw = conn
+                    .query_row("SELECT pets FROM role WHERE id = ?1", [id], |row| {
+                        row.get::<_, Option<Vec<u8>>>(0)
+                    })
+                    .optional()?
+                    .flatten();
+                Ok(raw)
+            })
+            .await
+    }
+
     /// Atomically replaces dungeon progress when the prior revision still matches.
     pub async fn save_dungeon_state(
         &self,
@@ -1669,6 +1735,79 @@ impl RoleStore {
                 )?;
                 if changed != 1 {
                     return Err(DbError::Commit("dungeon-state revision conflict".into()));
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn load_training_state(&self, id: i64) -> Result<Option<Vec<u8>>, DbError> {
+        self.db
+            .read(move |conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT training_state FROM role WHERE id = ?1",
+                        [id],
+                        |row| row.get::<_, Option<Vec<u8>>>(0),
+                    )
+                    .optional()?
+                    .flatten())
+            })
+            .await
+    }
+
+    /// Special-dungeon settlement: role-state CAS, optional quest progress,
+    /// bag/currency, realm first-pass and Training records commit together.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_special_dungeon_settlement(
+        &self,
+        id: i64,
+        expected: Option<Vec<u8>>,
+        state: Vec<u8>,
+        expected_task_book: Option<Vec<u8>>,
+        task_book: Option<Vec<u8>>,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+        first_pass: Option<(String, Vec<u8>)>,
+        training: Option<(Option<Vec<u8>>, Vec<u8>)>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE role SET dungeon_state = ?2 WHERE id = ?1 AND dungeon_state IS ?3",
+                    rusqlite::params![id, state, expected],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Commit("dungeon-state revision conflict".into()));
+                }
+                if let Some(task_book) = task_book {
+                    let changed = conn.execute(
+                        "UPDATE role SET task_book = ?2 WHERE id = ?1 AND task_book IS ?3",
+                        rusqlite::params![id, task_book, expected_task_book],
+                    )?;
+                    if changed != 1 {
+                        return Err(DbError::Commit(
+                            "task-book revision conflict".into(),
+                        ));
+                    }
+                }
+                replace_bag(conn, id, &items, &currency)?;
+                if let Some((key, value)) = first_pass {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO server_state(key, value) VALUES(?1, ?2)",
+                        rusqlite::params![key, value],
+                    )?;
+                }
+                if let Some((expected_training, next_training)) = training {
+                    let changed = conn.execute(
+                        "UPDATE role SET training_state = ?2 WHERE id = ?1 AND training_state IS ?3",
+                        rusqlite::params![id, next_training, expected_training],
+                    )?;
+                    if changed != 1 {
+                        return Err(DbError::Commit(
+                            "training-state revision conflict".into(),
+                        ));
+                    }
                 }
                 Ok(())
             })
@@ -2362,8 +2501,9 @@ pub(crate) fn replace_bag(
     for item in items {
         conn.execute(
             "INSERT INTO item
-             (role_id, guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             (role_id, guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments,
+              bind_type, bind_expire)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             rusqlite::params![
                 id,
                 item.guid,
@@ -2376,6 +2516,8 @@ pub(crate) fn replace_bag(
                 item.grid,
                 serde_json::to_string(&item.attrs).unwrap(),
                 serde_json::to_string(&item.enchantments).unwrap(),
+                item.bind_type,
+                item.bind_expire,
             ],
         )?;
     }
@@ -2430,6 +2572,8 @@ mod purchase_tests {
             sort: 1,
             expire_tm: 0,
             is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
             grid: 0,
             attrs: Default::default(),
             enchantments: Default::default(),
@@ -2541,6 +2685,8 @@ mod purchase_tests {
             sort: 1,
             expire_tm: 0,
             is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
             grid: 0,
             attrs: Default::default(),
             enchantments: Default::default(),
@@ -2642,6 +2788,8 @@ mod purchase_tests {
             sort: 1,
             expire_tm: 0,
             is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
             grid: 0,
             attrs: Default::default(),
             enchantments: Default::default(),
@@ -3215,6 +3363,8 @@ mod tests {
             sort: 1,
             expire_tm: 0,
             is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
             grid: 0,
             attrs: Default::default(),
             enchantments: Default::default(),
@@ -3408,6 +3558,8 @@ mod tests {
             sort: 1,
             expire_tm: 0,
             is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
             grid: 0,
             attrs: Default::default(),
             enchantments: Default::default(),
@@ -3577,6 +3729,8 @@ mod tests {
                 sort: 1,
                 expire_tm: 0,
                 is_locked: false,
+                bind_type: 0,
+                bind_expire: 0,
                 grid: 0,
                 attrs: Default::default(),
                 enchantments: Default::default(),
@@ -3589,6 +3743,8 @@ mod tests {
                 sort: 1,
                 expire_tm: 99,
                 is_locked: true,
+                bind_type: 0,
+                bind_expire: 0,
                 grid: 3,
                 attrs: [(100, 11), (140, 7), (80, 22)].into(),
                 enchantments: [(
@@ -3636,6 +3792,8 @@ mod tests {
             sort: 1,
             expire_tm: 0,
             is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
             grid: 0,
             attrs: Default::default(),
             enchantments: Default::default(),
@@ -3844,6 +4002,8 @@ mod tests {
             sort: 1,
             expire_tm: 0,
             is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
             grid: 0,
             attrs: Default::default(),
             enchantments: Default::default(),
@@ -3916,6 +4076,8 @@ mod tests {
             .await
             .unwrap());
         let journal_payload = DungeonSettlementPayload {
+            auction_clear: None,
+            realm_first_pass: None,
             expected_state: Some(reward_state.clone()),
             state: reward_state.clone(),
             level: 3,
@@ -3980,6 +4142,226 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(version, crate::SCHEMA_VERSION);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn special_dungeon_settlement_commits_task_progress_without_losing_rewards() {
+        let dir = std::env::temp_dir().join(format!(
+            "ro3-special-dungeon-settlement-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Db::open(DbConfig::new(dir.join("prontera.db"))).unwrap());
+        let store = RoleStore::new(db.clone(), 6);
+        let role = store
+            .create(NewRole {
+                account: "special-dungeon",
+                area: 1,
+                name: "SpecialDungeon",
+                sex: 1,
+                career: 1000,
+                hair: 0,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        store
+            .save_dungeon_state(role.id, None, br#"{"JobPosition":1}"#.to_vec())
+            .await
+            .unwrap();
+        let task_book = br#"{"Infos":{},"CompleteTaskNum":{}}"#.to_vec();
+        let role_id = role.id;
+        let initial_task_book = task_book.clone();
+        db.write(move |conn| {
+            conn.execute(
+                "UPDATE role SET task_book = ?2 WHERE id = ?1",
+                rusqlite::params![role_id, initial_task_book],
+            )?;
+            conn.execute_batch(
+                "CREATE TRIGGER fail_special_reward BEFORE INSERT ON item
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let reward = ItemRow {
+            guid: 1,
+            entry: 501,
+            stack: 1,
+            pack: 1,
+            sort: 1,
+            expire_tm: 0,
+            is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
+            grid: 0,
+            attrs: Default::default(),
+            enchantments: Default::default(),
+        };
+        assert!(store
+            .save_special_dungeon_settlement(
+                role.id,
+                Some(br#"{"JobPosition":1}"#.to_vec()),
+                br#"{"JobPosition":2}"#.to_vec(),
+                Some(task_book.clone()),
+                Some(br#"{"Infos":{"7":{"TaskId":7,"Status":3,"CompleteNum":[1]}}}"#.to_vec()),
+                vec![reward.clone()],
+                Vec::new(),
+                None,
+                None,
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            store.load_dungeon_state(role.id).await.unwrap(),
+            Some(br#"{"JobPosition":1}"#.to_vec())
+        );
+        let saved_task: Option<Vec<u8>> = db
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT task_book FROM role WHERE id = ?1",
+                    [role.id],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved_task, Some(task_book.clone()));
+        assert!(store.load_items(role.id).await.unwrap().is_empty());
+        db.write(|conn| {
+            conn.execute_batch("DROP TRIGGER fail_special_reward;")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        store
+            .save_special_dungeon_settlement(
+                role.id,
+                Some(br#"{"JobPosition":1}"#.to_vec()),
+                br#"{"JobPosition":2}"#.to_vec(),
+                Some(task_book.clone()),
+                Some(br#"{"Infos":{"7":{"TaskId":7,"Status":3,"CompleteNum":[1]}}}"#.to_vec()),
+                vec![reward],
+                Vec::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load_dungeon_state(role.id).await.unwrap(),
+            Some(br#"{"JobPosition":2}"#.to_vec())
+        );
+        assert_eq!(store.load_items(role.id).await.unwrap().len(), 1);
+        assert!(store
+            .save_special_dungeon_settlement(
+                role.id,
+                Some(br#"{"JobPosition":2}"#.to_vec()),
+                br#"{"JobPosition":3}"#.to_vec(),
+                Some(task_book),
+                Some(br#"{"Infos":{}}"#.to_vec()),
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            store.load_dungeon_state(role.id).await.unwrap(),
+            Some(br#"{"JobPosition":2}"#.to_vec())
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn pet_roster_can_reopen_and_rejects_stale_revisions() {
+        use prost::Message;
+        let dir = std::env::temp_dir().join(format!(
+            "ro3db-pet-roster-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prontera.db");
+        let account = format!("pet-roster-{}-{}", std::process::id(), now_secs());
+        let role_name = format!("Pet{}", now_secs() % 100_000_000);
+        let db = Arc::new(crate::Db::open(crate::DbConfig::new(&path)).unwrap());
+        let store = RoleStore::new(db.clone(), 6);
+        let role = store
+            .create(NewRole {
+                account: &account,
+                area: 0,
+                name: &role_name,
+                sex: 1,
+                career: 1000,
+                hair: 0,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        store
+            .save_dungeon_state(role.id, None, br#"{"JobPosition":7}"#.to_vec())
+            .await
+            .unwrap();
+        db.write(|conn| {
+            conn.execute_batch("ALTER TABLE role DROP COLUMN pets; PRAGMA user_version = 62;")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(db);
+        let db = Arc::new(crate::Db::open(crate::DbConfig::new(&path)).unwrap());
+        let store = RoleStore::new(db.clone(), 6);
+        assert_eq!(
+            store.load_dungeon_state(role.id).await.unwrap(),
+            Some(br#"{"JobPosition":7}"#.to_vec())
+        );
+        let roster = ro3_proto::romsg::DbPetInfo {
+            list_pet: [(
+                1,
+                ro3_proto::romsg::PetData {
+                    pet_id: 1,
+                    level: 12,
+                    star: 2,
+                    star_progress: 1,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert_eq!(store.load_pets(role.id).await.unwrap(), None);
+        let roster_expected = roster.clone();
+        db.write(move |conn| {
+            conn.execute(
+                "UPDATE role SET pets = ?2 WHERE id = ?1",
+                rusqlite::params![role.id, roster.clone()],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            store.load_pets(role.id).await.unwrap(),
+            Some(roster_expected.clone())
+        );
+        drop(db);
+        let db = Arc::new(crate::Db::open(crate::DbConfig::new(&path)).unwrap());
+        let store = RoleStore::new(db.clone(), 6);
+        assert_eq!(
+            store.load_pets(role.id).await.unwrap(),
+            Some(roster_expected)
+        );
+        assert!(store
+            .save_dungeon_state(role.id, None, br#"{"JobPosition":8}"#.to_vec())
+            .await
+            .is_err());
+        drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4065,6 +4447,8 @@ mod guild_challenge_reward_tests {
                     bind: 0,
                 }],
             )]),
+            challenge_id: 1001,
+            open_day: 1,
         }
     }
 

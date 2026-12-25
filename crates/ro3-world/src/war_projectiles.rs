@@ -1298,14 +1298,18 @@ impl LoopState {
                     );
                 }
                 if hit.dead {
-                    self.pending_kill_rewards.push(crate::PendingKill {
-                        role: projectile.shooter,
-                        monster_uid: hit.uid,
-                        npc_id: template.npc_id,
-                        monster_level: template.level,
-                        scene_entry: projectile.scene_entry,
-                        mvp: self.monsters.get(&hit.uid).and_then(|unit| unit.mvp),
-                    });
+                    if !self.melody_script_unit(projectile.room_id, hit.uid)
+                        && !self.guild_challenge_chaos_script_unit(projectile.room_id, hit.uid)
+                    {
+                        self.pending_kill_rewards.push(crate::PendingKill {
+                            role: projectile.shooter,
+                            monster_uid: hit.uid,
+                            npc_id: template.npc_id,
+                            monster_level: template.level,
+                            scene_entry: projectile.scene_entry,
+                            mvp: self.monsters.get(&hit.uid).and_then(|unit| unit.mvp),
+                        });
+                    }
                     self.kill_monster(hit.uid, now_ms.max(0) as u64);
                 } else {
                     if let Some(unit) = self.monsters.get_mut(&hit.uid) {
