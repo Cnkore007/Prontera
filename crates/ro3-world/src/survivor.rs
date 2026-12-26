@@ -689,9 +689,11 @@ impl crate::LoopState {
         let Some((instance, role_id)) = self.survivor_session(session_id) else {
             return false;
         };
-        if !self.survivor.matches[&instance]
-            .chests
-            .contains_key(&req.npc_uid)
+        if !self
+            .survivor
+            .matches
+            .get(&instance)
+            .is_some_and(|state| state.chests.contains_key(&req.npc_uid))
         {
             return false;
         }
@@ -945,11 +947,15 @@ impl crate::LoopState {
         if let Some(base) = self.survivor_base_info(instance) {
             self.send_game(session_id, crate::msg_id::DUNGEON_BASE_INFO, &base);
         }
-        let team = self.survivor.matches[&instance]
-            .player(role_id)
-            .unwrap()
-            .team;
-        self.survivor_team_sync(instance, team);
+        if let Some(team) = self
+            .survivor
+            .matches
+            .get(&instance)
+            .and_then(|state| state.player(role_id))
+            .map(|player| player.team)
+        {
+            self.survivor_team_sync(instance, team);
+        }
     }
 
     pub(crate) fn survivor_select_career(&mut self, session_id: u64, body: &[u8]) -> bool {
@@ -959,20 +965,25 @@ impl crate::LoopState {
         let Some((instance, role_id)) = self.survivor_session(session_id) else {
             return true;
         };
-        let valid = self.survivor.matches[&instance].stage == 0
+        let valid = self
+            .survivor
+            .matches
+            .get(&instance)
+            .is_some_and(|state| state.stage == 0)
             && self
                 .world_data
                 .data()
                 .row("EatChickenGameCareer", i64::from(req.career))
                 .is_some_and(|row| int(row, "_iIsShow") == 1);
         if valid {
-            self.survivor
+            if let Some(player) = self
+                .survivor
                 .matches
                 .get_mut(&instance)
-                .unwrap()
-                .player_mut(role_id)
-                .unwrap()
-                .career = req.career;
+                .and_then(|state| state.player_mut(role_id))
+            {
+                player.career = req.career;
+            }
         }
         self.send_game(
             session_id,
@@ -992,25 +1003,31 @@ impl crate::LoopState {
         let Some((instance, role_id)) = self.survivor_session(session_id) else {
             return true;
         };
-        let valid = self.survivor.matches[&instance].stage == 2
+        let valid = self
+            .survivor
+            .matches
+            .get(&instance)
+            .is_some_and(|state| state.stage == 2)
             && (MAP_MIN..=MAP_MAX).contains(&req.position_x)
             && (MAP_MIN..=MAP_MAX).contains(&req.position_y)
             && (req.position_x != 392 || req.position_y != 56);
         if valid {
-            let state = self.survivor.matches.get_mut(&instance).unwrap();
-            let order = state
-                .players
-                .values()
-                .map(|player| player.pick_order)
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1);
-            let player = state.player_mut(role_id).unwrap();
-            player.land = [req.position_x, req.position_y];
-            player.land_chosen = true;
-            player.pick_order = order;
-            let team = player.team;
-            self.survivor_team_sync(instance, team);
+            if let Some(state) = self.survivor.matches.get_mut(&instance) {
+                let order = state
+                    .players
+                    .values()
+                    .map(|player| player.pick_order)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                if let Some(player) = state.player_mut(role_id) {
+                    player.land = [req.position_x, req.position_y];
+                    player.land_chosen = true;
+                    player.pick_order = order;
+                    let team = player.team;
+                    self.survivor_team_sync(instance, team);
+                }
+            }
         }
         self.send_game(
             session_id,
@@ -1343,11 +1360,10 @@ impl crate::LoopState {
             self.fail_dungeon_match(match_id, session_id);
             return;
         }
-        self.dungeon_matches
-            .get_mut(&match_id)
-            .unwrap()
-            .ready
-            .insert(session_id);
+        let Some(matched) = self.dungeon_matches.get_mut(&match_id) else {
+            return;
+        };
+        matched.ready.insert(session_id);
         self.broadcast_dungeon_ready(match_id);
         if self
             .dungeon_matches
@@ -1356,7 +1372,9 @@ impl crate::LoopState {
         {
             return;
         }
-        let state = self.dungeon_matches.remove(&match_id).unwrap();
+        let Some(state) = self.dungeon_matches.remove(&match_id) else {
+            return;
+        };
         for (session, _) in &state.members {
             self.dungeon_match_by_session.remove(session);
         }
@@ -1368,9 +1386,9 @@ impl crate::LoopState {
             return;
         };
         let members = state.members.clone();
-        let leader_scene = self
-            .sessions
-            .get(&members[0].0)
+        let leader_scene = members
+            .first()
+            .and_then(|(session, _)| self.sessions.get(session))
             .and_then(|session| session.role.as_ref())
             .map(|role| role.scene);
         for (session, role) in &members {
@@ -1412,13 +1430,12 @@ impl crate::LoopState {
         let players = members
             .iter()
             .enumerate()
-            .map(|(index, (session, role))| {
+            .filter_map(|(index, (session, role))| {
                 let live = self
                     .sessions
                     .get(session)
-                    .and_then(|session| session.role.as_ref())
-                    .unwrap();
-                Player {
+                    .and_then(|session| session.role.as_ref())?;
+                Some(Player {
                     role_id: *role,
                     session_id: *session,
                     name: live.row.name.clone(),
@@ -1452,7 +1469,7 @@ impl crate::LoopState {
                     equip_quality: BTreeMap::new(),
                     cast_families: BTreeMap::new(),
                     heals: Vec::new(),
-                }
+                })
             })
             .collect();
         let run = Match::new(instance, opened, players, team_size);
@@ -1548,8 +1565,11 @@ impl crate::LoopState {
                 );
             }
         }
-        let last = state.shrinks.last().unwrap();
-        (last.to, last.to_radius, state.shrinks.len() as i32)
+        state
+            .shrinks
+            .last()
+            .map(|last| (last.to, last.to_radius, state.shrinks.len() as i32))
+            .unwrap_or(([ISLAND_X, ISLAND_Z], ISLAND_RADIUS, 0))
     }
 
     fn survivor_plan_zone(map: &ro3_data::MapWorld, state: &mut Match) {
@@ -1632,11 +1652,14 @@ impl crate::LoopState {
         let Some((_, _)) = shape(self.world_data.data()) else {
             return;
         };
-        let count = self.survivor.matches[&instance]
-            .players
-            .len()
-            .saturating_mul(3)
-            .clamp(12, 150);
+        let Some(count) = self
+            .survivor
+            .matches
+            .get(&instance)
+            .map(|state| state.players.len().saturating_mul(3).clamp(12, 150))
+        else {
+            return;
+        };
         let weights = [
             (15000501, 30),
             (15000502, 22),
@@ -1684,27 +1707,30 @@ impl crate::LoopState {
                 z: ISLAND_Z + angle.sin() * distance,
                 face: rand::thread_rng().gen_range(0.0..360.0),
             });
-            let mut chest =
-                self.survivor_make_chest(instance, npc, [point.x, point.y, point.z], point.face);
-            for (entry, amount) in survivor_roll_pool(self.world_data.data(), pool) {
-                survivor_add_chest_item(
-                    &mut chest,
-                    entry,
-                    amount,
-                    &mut self.survivor.matches.get_mut(&instance).unwrap().next_guid,
-                );
+            let Some(mut chest) =
+                self.survivor_make_chest(instance, npc, [point.x, point.y, point.z], point.face)
+            else {
+                return;
+            };
+            let rolled = survivor_roll_pool(self.world_data.data(), pool);
+            let Some(state) = self.survivor.matches.get_mut(&instance) else {
+                return;
+            };
+            for (entry, amount) in rolled {
+                survivor_add_chest_item(&mut chest, entry, amount, &mut state.next_guid);
             }
-            self.survivor
-                .matches
-                .get_mut(&instance)
-                .unwrap()
-                .chests
-                .insert(chest.uid, chest);
+            state.chests.insert(chest.uid, chest);
         }
     }
 
-    fn survivor_make_chest(&mut self, instance: i64, npc: i32, pos: [f32; 3], face: f32) -> Chest {
-        let state = self.survivor.matches.get_mut(&instance).unwrap();
+    fn survivor_make_chest(
+        &mut self,
+        instance: i64,
+        npc: i32,
+        pos: [f32; 3],
+        face: f32,
+    ) -> Option<Chest> {
+        let state = self.survivor.matches.get_mut(&instance)?;
         state.next_chest = state.next_chest.saturating_add(1);
         let uid = CHEST_UID_BASE | state.next_chest;
         let name = self
@@ -1719,7 +1745,7 @@ impl crate::LoopState {
             })
             .unwrap_or("Supply Crate")
             .to_owned();
-        Chest {
+        Some(Chest {
             uid,
             npc,
             name,
@@ -1732,7 +1758,7 @@ impl crate::LoopState {
             },
             opened: false,
             items: BTreeMap::new(),
-        }
+        })
     }
 
     fn survivor_chest_changed(&self, instance: i64, uid: i64) {
@@ -1804,7 +1830,9 @@ impl crate::LoopState {
     }
 
     fn survivor_record_eliminations(&mut self, instance: i64) {
-        let state = self.survivor.matches.get_mut(&instance).unwrap();
+        let Some(state) = self.survivor.matches.get_mut(&instance) else {
+            return;
+        };
         let standing = state.standing_teams();
         let mut teams = state
             .players
@@ -1869,7 +1897,9 @@ impl crate::LoopState {
     }
 
     fn survivor_default_career(state: &Match, role_id: i64, data: &GameData) -> i32 {
-        let me = state.player(role_id).unwrap();
+        let Some(me) = state.player(role_id) else {
+            return 101;
+        };
         let mut shown = data
             .table("EatChickenGameCareer")
             .values()
@@ -1889,20 +1919,28 @@ impl crate::LoopState {
     }
 
     fn survivor_advance_stage(&mut self, instance: i64, now: u64) {
-        let stage = self.survivor.matches[&instance].stage;
+        let Some(stage) = self
+            .survivor
+            .matches
+            .get(&instance)
+            .map(|state| state.stage)
+        else {
+            return;
+        };
         let mut changed = Vec::new();
-        {
-            let state = self.survivor.matches.get_mut(&instance).unwrap();
+        if let Some(state) = self.survivor.matches.get_mut(&instance) {
             state.stage += 1;
             state.stage_started = now as i64;
             state.stage_end = now as i64 + STAGE_MS[state.stage as usize];
             if state.stage == 1 {
                 let roles = state.players.keys().copied().collect::<Vec<_>>();
                 for role in roles {
-                    if state.player(role).unwrap().career == 0 {
+                    if state.player(role).is_some_and(|player| player.career == 0) {
                         let career =
                             Self::survivor_default_career(state, role, self.world_data.data());
-                        state.player_mut(role).unwrap().career = career;
+                        if let Some(player) = state.player_mut(role) {
+                            player.career = career;
+                        }
                     }
                     changed.push(role);
                 }
@@ -1932,34 +1970,41 @@ impl crate::LoopState {
             self.survivor_send_picks(instance, None);
         }
         if stage == 2 {
-            let points = self.survivor.matches[&instance]
-                .players
-                .values()
-                .map(|player| {
-                    let point = if player.land_chosen {
-                        self.world_data.map(SCENE).standable(MapPoint {
-                            x: player.land[0] as f32,
-                            y: 10.0,
-                            z: player.land[1] as f32,
-                            face: 0.0,
+            let points = self
+                .survivor
+                .matches
+                .get(&instance)
+                .map(|state| {
+                    state
+                        .players
+                        .values()
+                        .map(|player| {
+                            let point = if player.land_chosen {
+                                self.world_data.map(SCENE).standable(MapPoint {
+                                    x: player.land[0] as f32,
+                                    y: 10.0,
+                                    z: player.land[1] as f32,
+                                    face: 0.0,
+                                })
+                            } else {
+                                let team = state
+                                    .team(player.team)
+                                    .filter(|mate| mate.land_chosen)
+                                    .min_by_key(|mate| mate.pick_order)
+                                    .map(|mate| mate.land)
+                                    .unwrap_or([430, 402]);
+                                self.world_data.map(SCENE).standable(MapPoint {
+                                    x: team[0] as f32 + player.team_index as f32 * 2.0,
+                                    y: 10.0,
+                                    z: team[1] as f32,
+                                    face: 0.0,
+                                })
+                            };
+                            (player.session_id, player.role_id, point)
                         })
-                    } else {
-                        let team = self.survivor.matches[&instance]
-                            .team(player.team)
-                            .filter(|mate| mate.land_chosen)
-                            .min_by_key(|mate| mate.pick_order)
-                            .map(|mate| mate.land)
-                            .unwrap_or([430, 402]);
-                        self.world_data.map(SCENE).standable(MapPoint {
-                            x: team[0] as f32 + player.team_index as f32 * 2.0,
-                            y: 10.0,
-                            z: team[1] as f32,
-                            face: 0.0,
-                        })
-                    };
-                    (player.session_id, player.role_id, point)
+                        .collect::<Vec<_>>()
                 })
-                .collect::<Vec<_>>();
+                .unwrap_or_default();
             for (session, role, point) in points {
                 if let Some(live) = self
                     .sessions
@@ -1983,26 +2028,28 @@ impl crate::LoopState {
                 );
                 self.sync_aoi(session, true);
             }
-            let state = self.survivor.matches.get_mut(&instance).unwrap();
-            Self::survivor_plan_zone(&self.world_data.map(SCENE), state);
-            let _ = state;
+            if let Some(state) = self.survivor.matches.get_mut(&instance) {
+                Self::survivor_plan_zone(&self.world_data.map(SCENE), state);
+            }
             self.survivor_spawn_crates(instance);
         }
         self.survivor_broadcast_base(instance);
-        self.survivor_broadcast_vars(instance, survivor_vars(&self.survivor.matches[&instance]));
-        let teams = self.survivor.matches[&instance]
-            .players
-            .values()
-            .map(|player| player.team)
-            .collect::<HashSet<_>>();
-        for team in teams {
-            self.survivor_team_sync(instance, team);
+        if let Some(state) = self.survivor.matches.get(&instance) {
+            let vars = survivor_vars(state);
+            let teams = state
+                .players
+                .values()
+                .map(|player| player.team)
+                .collect::<HashSet<_>>();
+            self.survivor_broadcast_vars(instance, vars);
+            for team in teams {
+                self.survivor_team_sync(instance, team);
+            }
         }
     }
 
     fn survivor_publish_zone(&mut self, instance: i64, now: i64) {
-        let due = {
-            let state = self.survivor.matches.get_mut(&instance).unwrap();
+        let Some(due) = self.survivor.matches.get_mut(&instance).map(|state| {
             let mut due = Vec::new();
             while state.zone_published + 1 < state.zone.len() as i64
                 && state.zone[state.zone_published.saturating_add(1) as usize].at <= now
@@ -2016,6 +2063,8 @@ impl crate::LoopState {
                 });
             }
             due
+        }) else {
+            return;
         };
         self.survivor_broadcast_vars(instance, due);
     }
@@ -2027,12 +2076,16 @@ impl crate::LoopState {
         let now = crate::now_ms() as i64;
         let mut snapshot = None;
         {
-            let state = self.survivor.matches.get_mut(&instance).unwrap();
+            let Some(state) = self.survivor.matches.get_mut(&instance) else {
+                return;
+            };
             if state.stage != 3 || state.settled {
                 return;
             }
             let battle_start = state.battle_start;
-            let player = state.player_mut(role_id).unwrap();
+            let Some(player) = state.player_mut(role_id) else {
+                return;
+            };
             player.deaths += 1;
             player.state = RoundRoleStatus::Death as i32;
             player.heals.clear();
@@ -2066,26 +2119,25 @@ impl crate::LoopState {
         if let Some((pos, name, items, gave_up)) = snapshot {
             self.survivor_drop_belongings(instance, role_id, pos, &name, items, gave_up);
         }
-        {
-            let state = self.survivor.matches.get_mut(&instance).unwrap();
+        if let Some(state) = self.survivor.matches.get_mut(&instance) {
             state.channels.retain(|channel| {
                 channel.reviver != role_id && !channel.targets.contains(&role_id)
             });
-            let _ = state;
         }
-        let team = self.survivor.matches[&instance]
-            .player(role_id)
-            .unwrap()
-            .team;
         self.survivor_record_eliminations(instance);
-        let relife = self.survivor.matches[&instance]
-            .player(role_id)
-            .unwrap()
-            .relife_until;
-        let pos = self.survivor.matches[&instance]
-            .player(role_id)
-            .unwrap()
-            .relife_pos;
+        let Some((team, relife, pos, vars)) =
+            self.survivor.matches.get(&instance).and_then(|state| {
+                let player = state.player(role_id)?;
+                Some((
+                    player.team,
+                    player.relife_until,
+                    player.relife_pos,
+                    survivor_vars(state),
+                ))
+            })
+        else {
+            return;
+        };
         if relife > 0 {
             self.send_game(
                 session_id,
@@ -2098,7 +2150,7 @@ impl crate::LoopState {
             );
         }
         self.survivor_team_sync(instance, team);
-        self.survivor_broadcast_vars(instance, survivor_vars(&self.survivor.matches[&instance]));
+        self.survivor_broadcast_vars(instance, vars);
     }
 
     fn survivor_drop_belongings(
@@ -2111,46 +2163,40 @@ impl crate::LoopState {
         gave_up: bool,
     ) {
         if !items.is_empty() {
-            let mut chest = self.survivor_make_chest(instance, DEATH_CRATE, pos, 0.0);
-            for item in items.into_values() {
-                survivor_add_chest_item(
-                    &mut chest,
-                    item.entry,
-                    item.stack,
-                    &mut self.survivor.matches.get_mut(&instance).unwrap().next_guid,
-                );
+            if let Some(mut chest) = self.survivor_make_chest(instance, DEATH_CRATE, pos, 0.0) {
+                if let Some(state) = self.survivor.matches.get_mut(&instance) {
+                    for item in items.into_values() {
+                        survivor_add_chest_item(
+                            &mut chest,
+                            item.entry,
+                            item.stack,
+                            &mut state.next_guid,
+                        );
+                    }
+                    state.chests.insert(chest.uid, chest);
+                }
             }
-            self.survivor
-                .matches
-                .get_mut(&instance)
-                .unwrap()
-                .chests
-                .insert(chest.uid, chest);
         }
         if !gave_up {
-            let mut tag =
-                self.survivor_make_chest(instance, ID_TAG, [pos[0] + 1.0, pos[1], pos[2]], 0.0);
-            let guid = {
-                let state = self.survivor.matches.get_mut(&instance).unwrap();
-                state.next_guid += 1;
-                state.next_guid
-            };
-            tag.items.insert(
-                guid,
-                Item {
-                    guid,
-                    entry: ID_CARD,
-                    stack: 1,
-                    owner_id: role_id,
-                    owner_name: name.to_owned(),
-                },
-            );
-            self.survivor
-                .matches
-                .get_mut(&instance)
-                .unwrap()
-                .chests
-                .insert(tag.uid, tag);
+            if let Some(mut tag) =
+                self.survivor_make_chest(instance, ID_TAG, [pos[0] + 1.0, pos[1], pos[2]], 0.0)
+            {
+                if let Some(state) = self.survivor.matches.get_mut(&instance) {
+                    state.next_guid += 1;
+                    let guid = state.next_guid;
+                    tag.items.insert(
+                        guid,
+                        Item {
+                            guid,
+                            entry: ID_CARD,
+                            stack: 1,
+                            owner_id: role_id,
+                            owner_name: name.to_owned(),
+                        },
+                    );
+                    state.chests.insert(tag.uid, tag);
+                }
+            }
         }
     }
 
@@ -2165,23 +2211,19 @@ impl crate::LoopState {
             return;
         }
         let now = crate::now_ms() as i64;
-        let hit_by = self.survivor.matches[&instance]
+        let Some(state) = self.survivor.matches.get_mut(&instance) else {
+            return;
+        };
+        let hit_by = state
             .player(victim)
             .map(|player| player.hit_by.clone())
             .unwrap_or_default();
-        let victim_team = self.survivor.matches[&instance]
-            .player(victim)
-            .map(|player| player.team)
-            .unwrap_or(0);
-        let killer_team = self.survivor.matches[&instance]
-            .player(killer)
-            .map(|player| player.team)
-            .unwrap_or(0);
+        let victim_team = state.player(victim).map(|player| player.team).unwrap_or(0);
+        let killer_team = state.player(killer).map(|player| player.team).unwrap_or(0);
         if victim_team == killer_team {
             return;
         }
-        let state = self.survivor.matches.get_mut(&instance).unwrap();
-        if state.player_mut(killer).is_none() {
+        if state.player(killer).is_none() {
             return;
         }
         let assists = hit_by
@@ -2194,9 +2236,13 @@ impl crate::LoopState {
         if let Some(victim_player) = state.player_mut(victim) {
             victim_player.hit_by.clear();
         }
-        state.player_mut(killer).unwrap().kills += 1;
+        if let Some(killer_player) = state.player_mut(killer) {
+            killer_player.kills += 1;
+        }
         for assist in assists {
-            state.player_mut(assist).unwrap().assists += 1;
+            if let Some(assist_player) = state.player_mut(assist) {
+                assist_player.assists += 1;
+            }
         }
     }
 
@@ -2254,13 +2300,11 @@ impl crate::LoopState {
             return false;
         };
         instance == target_instance
-            && self.survivor.matches[&instance].stage == 3
-            && self.survivor.matches[&instance]
-                .player(attacker)
-                .map(|player| player.team)
-                != self.survivor.matches[&instance]
-                    .player(target)
-                    .map(|player| player.team)
+            && self.survivor.matches.get(&instance).is_some_and(|state| {
+                state.stage == 3
+                    && state.player(attacker).map(|player| player.team)
+                        != state.player(target).map(|player| player.team)
+            })
     }
 
     pub(crate) fn survivor_match_attributes(&self, role_id: i64) -> Option<Vec<(i64, f64)>> {
@@ -2300,27 +2344,44 @@ impl crate::LoopState {
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();
         for instance in instances {
-            if self.survivor.matches[&instance].stage < 3
-                && now >= self.survivor.matches[&instance].stage_end
-            {
+            let Some((stage, stage_end)) = self
+                .survivor
+                .matches
+                .get(&instance)
+                .map(|state| (state.stage, state.stage_end))
+            else {
+                continue;
+            };
+            if stage < 3 && now >= stage_end {
                 self.survivor_advance_stage(instance, now as u64);
             }
-            if self.survivor.matches[&instance].stage != 3
-                || self.survivor.matches[&instance].retry_at > crate::now_secs() as i64
-            {
+            let Some((stage, retry_at, last_poison)) = self
+                .survivor
+                .matches
+                .get(&instance)
+                .map(|state| (state.stage, state.retry_at, state.last_poison))
+            else {
+                continue;
+            };
+            if stage != 3 || retry_at > crate::now_secs() as i64 {
                 continue;
             }
             self.survivor_publish_zone(instance, now);
-            if now.saturating_sub(self.survivor.matches[&instance].last_poison) >= 1000 {
-                self.survivor
-                    .matches
-                    .get_mut(&instance)
-                    .unwrap()
-                    .last_poison = now;
+            if now.saturating_sub(last_poison) >= 1000 {
+                if let Some(state) = self.survivor.matches.get_mut(&instance) {
+                    state.last_poison = now;
+                }
                 self.survivor_poison_tick(instance, now).await;
             }
             self.survivor_revive_tick(instance, now).await;
-            let (winner, mvp, actual) = self.survivor.matches[&instance].winner(now);
+            let Some((winner, mvp, actual)) = self
+                .survivor
+                .matches
+                .get(&instance)
+                .map(|state| state.winner(now))
+            else {
+                continue;
+            };
             if actual {
                 self.survivor_finish(instance, winner, mvp, actual).await;
             }
@@ -2328,10 +2389,12 @@ impl crate::LoopState {
     }
 
     async fn survivor_poison_tick(&mut self, instance: i64, now: i64) {
-        let (center, radius, circle) =
-            Self::survivor_current_circle(&self.survivor.matches[&instance], now);
+        let Some(state) = self.survivor.matches.get(&instance) else {
+            return;
+        };
+        let (center, radius, circle) = Self::survivor_current_circle(state, now);
         let strength = [500_i64, 700, 1000, 1300][(circle.min(3)) as usize];
-        let victims = self.survivor.matches[&instance]
+        let victims = state
             .players
             .values()
             .filter_map(|player| {
@@ -2356,41 +2419,45 @@ impl crate::LoopState {
     }
 
     async fn survivor_revive_tick(&mut self, instance: i64, now: i64) {
-        let interrupted = self.survivor.matches[&instance]
-            .channels
-            .iter()
-            .filter(|channel| {
-                self.role_owner
-                    .get(&channel.reviver)
-                    .and_then(|session| self.sessions.get(session))
-                    .and_then(|session| session.role.as_ref())
-                    .is_none_or(|live| {
-                        live.dead
-                            || ((live.pos[0] - channel.pos[0]).powi(2)
-                                + (live.pos[2] - channel.pos[1]).powi(2))
-                            .sqrt()
-                                > 2.0
-                    })
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for channel in interrupted {
-            self.survivor
-                .matches
-                .get_mut(&instance)
-                .unwrap()
+        let Some(interrupted) = self.survivor.matches.get(&instance).map(|state| {
+            state
                 .channels
-                .retain(|live| live.reviver != channel.reviver || live.started != channel.started);
-            let Some(team) = self.survivor.matches[&instance]
-                .player(channel.reviver)
-                .map(|player| player.team)
-            else {
+                .iter()
+                .filter(|channel| {
+                    self.role_owner
+                        .get(&channel.reviver)
+                        .and_then(|session| self.sessions.get(session))
+                        .and_then(|session| session.role.as_ref())
+                        .is_none_or(|live| {
+                            live.dead
+                                || ((live.pos[0] - channel.pos[0]).powi(2)
+                                    + (live.pos[2] - channel.pos[1]).powi(2))
+                                .sqrt()
+                                    > 2.0
+                        })
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        }) else {
+            return;
+        };
+        for channel in interrupted {
+            if let Some(state) = self.survivor.matches.get_mut(&instance) {
+                state.channels.retain(|live| {
+                    live.reviver != channel.reviver || live.started != channel.started
+                });
+            }
+            let Some(sessions) = self.survivor.matches.get(&instance).and_then(|state| {
+                let team = state.player(channel.reviver)?.team;
+                Some(
+                    state
+                        .team(team)
+                        .filter_map(|player| self.role_owner.get(&player.role_id).copied())
+                        .collect::<Vec<_>>(),
+                )
+            }) else {
                 continue;
             };
-            let sessions = self.survivor.matches[&instance]
-                .team(team)
-                .filter_map(|player| self.role_owner.get(&player.role_id).copied())
-                .collect::<Vec<_>>();
             let notice = ro3_proto::romsg::ChickenOtherRevivingNotify {
                 reviver: channel.reviver,
                 revive_start_time: channel.started,
@@ -2402,34 +2469,53 @@ impl crate::LoopState {
                 self.send_game(session, REVIVING_NOTIFY, &notice);
             }
         }
-        let due = self.survivor.matches[&instance]
-            .players
-            .values()
-            .filter(|player| player.relife_until > 0 && player.relife_until <= now)
-            .map(|player| (player.role_id, player.relife_pos))
-            .collect::<Vec<_>>();
+        let due = self
+            .survivor
+            .matches
+            .get(&instance)
+            .map(|state| {
+                state
+                    .players
+                    .values()
+                    .filter(|player| player.relife_until > 0 && player.relife_until <= now)
+                    .map(|player| (player.role_id, player.relife_pos))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         for (role, pos) in due {
-            let (center, radius, _) =
-                Self::survivor_current_circle(&self.survivor.matches[&instance], now);
+            let Some((center, radius, _)) = self
+                .survivor
+                .matches
+                .get(&instance)
+                .map(|state| Self::survivor_current_circle(state, now))
+            else {
+                break;
+            };
             let distance = ((pos[0] - center[0]).powi(2) + (pos[1] - center[1]).powi(2)).sqrt();
             let pos = if distance <= radius { pos } else { center };
             if let Some(session) = self.role_owner.get(&role).copied() {
                 self.survivor_revive_at(session, role, pos[0], pos[1]).await;
             }
         }
-        let complete = self.survivor.matches[&instance]
-            .channels
-            .iter()
-            .filter(|channel| now >= channel.started + RELIFE_CHANT_MS)
-            .cloned()
-            .collect::<Vec<_>>();
+        let complete = self
+            .survivor
+            .matches
+            .get(&instance)
+            .map(|state| {
+                state
+                    .channels
+                    .iter()
+                    .filter(|channel| now >= channel.started + RELIFE_CHANT_MS)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         for channel in complete {
-            self.survivor
-                .matches
-                .get_mut(&instance)
-                .unwrap()
-                .channels
-                .retain(|live| live.reviver != channel.reviver || live.started != channel.started);
+            if let Some(state) = self.survivor.matches.get_mut(&instance) {
+                state.channels.retain(|live| {
+                    live.reviver != channel.reviver || live.started != channel.started
+                });
+            }
             let Some(reviver) = self.role_owner.get(&channel.reviver).copied() else {
                 continue;
             };
@@ -2465,21 +2551,20 @@ impl crate::LoopState {
             crate::mark_checkpoint_dirty(live);
         }
         if let Some(instance) = self.survivor.match_id(session_id) {
-            if let Some(player) = self
+            let team = self
                 .survivor
                 .matches
                 .get_mut(&instance)
                 .and_then(|state| state.player_mut(role_id))
-            {
-                player.relife_until = 0;
-                player.eliminated = 0;
-                player.state = RoundRoleStatus::InWar as i32;
+                .map(|player| {
+                    player.relife_until = 0;
+                    player.eliminated = 0;
+                    player.state = RoundRoleStatus::InWar as i32;
+                    player.team
+                });
+            if let Some(team) = team {
+                self.survivor_team_sync(instance, team);
             }
-            let team = self.survivor.matches[&instance]
-                .player(role_id)
-                .unwrap()
-                .team;
-            self.survivor_team_sync(instance, team);
         }
         self.publish_life_state(session_id, false);
         self.publish_hp_sp(session_id);
@@ -2542,20 +2627,27 @@ impl crate::LoopState {
         mvp: Option<i64>,
         actual_victory: bool,
     ) {
-        if self.survivor.matches[&instance].frozen.is_some() {
+        let Some((roles, expected_players)) =
+            self.survivor.matches.get(&instance).and_then(|state| {
+                state.frozen.is_none().then(|| {
+                    (
+                        state.players.keys().copied().collect::<Vec<_>>(),
+                        state.players.len(),
+                    )
+                })
+            })
+        else {
             return;
-        }
+        };
         let end = crate::now_ms();
         let mut settlements = Vec::new();
-        let roles = self.survivor.matches[&instance]
-            .players
-            .keys()
-            .copied()
-            .collect::<Vec<_>>();
         for role in roles {
             let won = actual_victory
-                && self.survivor.matches[&instance]
-                    .player(role)
+                && self
+                    .survivor
+                    .matches
+                    .get(&instance)
+                    .and_then(|state| state.player(role))
                     .is_some_and(|player| player.team == winner);
             let Some(current) = self.timed_battle.get(&role).cloned() else {
                 return;
@@ -2578,8 +2670,11 @@ impl crate::LoopState {
                 .find(|(entry, _)| *entry == CURRENCY)
                 .map_or(0, |(_, count)| *count);
             let wallet_delta = score.saturating_sub(held);
+            let Some(match_state) = self.survivor.matches.get(&instance) else {
+                return;
+            };
             let result = result_notice(
-                &self.survivor.matches[&instance],
+                match_state,
                 role,
                 actual_victory,
                 mvp,
@@ -2595,12 +2690,24 @@ impl crate::LoopState {
                 Err(_) => return,
             };
             let grants = if wallet_delta > 0 {
-                serde_json::to_vec(&[(CURRENCY, wallet_delta)]).unwrap()
+                match serde_json::to_vec(&[(CURRENCY, wallet_delta)]) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        warn!(instance, role, %error, "failed to encode survivor grants");
+                        return;
+                    }
+                }
             } else {
                 Vec::new()
             };
             let costs = if wallet_delta < 0 {
-                serde_json::to_vec(&[(CURRENCY, -wallet_delta)]).unwrap()
+                match serde_json::to_vec(&[(CURRENCY, -wallet_delta)]) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        warn!(instance, role, %error, "failed to encode survivor costs");
+                        return;
+                    }
+                }
             } else {
                 Vec::new()
             };
@@ -2618,14 +2725,19 @@ impl crate::LoopState {
                 result,
             });
         }
-        if settlements.len() != self.survivor.matches[&instance].players.len() {
+        if settlements.len() != expected_players {
             return;
         }
-        self.survivor.matches.get_mut(&instance).unwrap().frozen = Some(settlements);
+        if let Some(state) = self.survivor.matches.get_mut(&instance) {
+            state.frozen = Some(settlements);
+        } else {
+            return;
+        }
         if let Err(error) = self.survivor_commit(instance).await {
             warn!(instance, %error, "Survivor settlement pending");
-            self.survivor.matches.get_mut(&instance).unwrap().retry_at =
-                crate::now_secs() as i64 + 1;
+            if let Some(state) = self.survivor.matches.get_mut(&instance) {
+                state.retry_at = crate::now_secs() as i64 + 1;
+            }
         }
     }
 
@@ -2642,7 +2754,9 @@ impl crate::LoopState {
             .save_casual_settlements(settlements.clone())
             .await
             .map_err(|error| format!("Survivor settlement commit failed: {error}"))?;
-        self.survivor.matches.get_mut(&instance).unwrap().settled = true;
+        if let Some(state) = self.survivor.matches.get_mut(&instance) {
+            state.settled = true;
+        }
         for settlement in settlements {
             let next = State::decode(&settlement.next_timed)
                 .map_err(|error| format!("invalid Survivor state: {error}"))?;
@@ -2772,7 +2886,9 @@ impl crate::LoopState {
         let data = self.world_data.data().clone();
         let mut taken = Vec::new();
         if result == 0 {
-            let state = self.survivor.matches.get_mut(&instance).unwrap();
+            let Some(state) = self.survivor.matches.get_mut(&instance) else {
+                return;
+            };
             let Some(item) = state
                 .chests
                 .get(&req.npc_id)
@@ -2793,51 +2909,49 @@ impl crate::LoopState {
                 return;
             };
             let wanted = if req.count > 0 { req.count } else { item.stack };
-            let fits = Self::survivor_fits(
-                state.player(role_id).unwrap(),
-                &data,
-                item.entry,
-                wanted.min(item.stack),
-            );
+            let Some(fits) = state.player(role_id).map(|player| {
+                Self::survivor_fits(player, &data, item.entry, wanted.min(item.stack))
+            }) else {
+                return;
+            };
             if fits == 0 {
                 result = 154;
             } else {
                 let entry = item.entry;
                 let owner_id = item.owner_id;
                 let owner_name = item.owner_name.clone();
-                if let Some(held) = state
-                    .chests
-                    .get_mut(&req.npc_id)
-                    .and_then(|chest| chest.items.get_mut(&item.guid))
-                {
-                    held.stack -= fits;
-                    if held.stack == 0 {
-                        state
-                            .chests
-                            .get_mut(&req.npc_id)
-                            .unwrap()
-                            .items
-                            .remove(&item.guid);
+                if let Some(chest) = state.chests.get_mut(&req.npc_id) {
+                    let remove = if let Some(held) = chest.items.get_mut(&item.guid) {
+                        held.stack -= fits;
+                        held.stack == 0
+                    } else {
+                        false
+                    };
+                    if remove {
+                        chest.items.remove(&item.guid);
                     }
+                    chest.opened = true;
                 }
-                state.chests.get_mut(&req.npc_id).unwrap().opened = true;
                 let next_guid = &mut state.next_guid;
-                let player = state.players.get_mut(&role_id).unwrap();
-                let guids = Self::survivor_add_pack(
-                    &data, next_guid, player, entry, fits, owner_id, owner_name,
-                );
-                if entry == ID_CARD && owner_id > 0 {
-                    if let Some(guid) = guids.last() {
-                        player.cards.insert(owner_id, *guid);
+                if let Some(player) = state.players.get_mut(&role_id) {
+                    let guids = Self::survivor_add_pack(
+                        &data, next_guid, player, entry, fits, owner_id, owner_name,
+                    );
+                    if entry == ID_CARD && owner_id > 0 {
+                        if let Some(guid) = guids.last() {
+                            player.cards.insert(owner_id, *guid);
+                        }
                     }
+                    taken.push(wire_item(&Item {
+                        guid: req.item_guid,
+                        entry,
+                        stack: fits,
+                        owner_id,
+                        owner_name: String::new(),
+                    }));
+                } else {
+                    result = crate::ERROR_PARAMETER;
                 }
-                taken.push(wire_item(&Item {
-                    guid: req.item_guid,
-                    entry,
-                    stack: fits,
-                    owner_id,
-                    owner_name: String::new(),
-                }));
             }
         }
         self.send_game(
@@ -2878,7 +2992,9 @@ impl crate::LoopState {
         let mut picked = Vec::new();
         let mut full = false;
         if result == 0 {
-            let state = self.survivor.matches.get_mut(&instance).unwrap();
+            let Some(state) = self.survivor.matches.get_mut(&instance) else {
+                return;
+            };
             for uid in req.npc_ids.iter().copied().collect::<HashSet<_>>() {
                 let guids = state
                     .chests
@@ -2894,12 +3010,12 @@ impl crate::LoopState {
                     else {
                         continue;
                     };
-                    let fits = Self::survivor_fits(
-                        state.player(role_id).unwrap(),
-                        &data,
-                        item.entry,
-                        item.stack,
-                    );
+                    let Some(fits) = state
+                        .player(role_id)
+                        .map(|player| Self::survivor_fits(player, &data, item.entry, item.stack))
+                    else {
+                        return;
+                    };
                     if fits == 0 {
                         full = true;
                         continue;
@@ -2907,19 +3023,22 @@ impl crate::LoopState {
                     let entry = item.entry;
                     let owner_id = item.owner_id;
                     let owner_name = item.owner_name.clone();
-                    if let Some(held) = state
-                        .chests
-                        .get_mut(&uid)
-                        .and_then(|chest| chest.items.get_mut(&guid))
-                    {
-                        held.stack -= fits;
-                        if held.stack == 0 {
-                            state.chests.get_mut(&uid).unwrap().items.remove(&guid);
+                    if let Some(chest) = state.chests.get_mut(&uid) {
+                        let remove = if let Some(held) = chest.items.get_mut(&guid) {
+                            held.stack -= fits;
+                            held.stack == 0
+                        } else {
+                            false
+                        };
+                        if remove {
+                            chest.items.remove(&guid);
                         }
+                        chest.opened = true;
                     }
-                    state.chests.get_mut(&uid).unwrap().opened = true;
                     let next_guid = &mut state.next_guid;
-                    let player = state.players.get_mut(&role_id).unwrap();
+                    let Some(player) = state.players.get_mut(&role_id) else {
+                        return;
+                    };
                     let guids = Self::survivor_add_pack(
                         &data, next_guid, player, entry, fits, owner_id, owner_name,
                     );
@@ -2976,8 +3095,14 @@ impl crate::LoopState {
         let mut result = self.survivor_can_act(instance, role_id);
         let data = self.world_data.data().clone();
         if result == 0 {
-            let state = self.survivor.matches.get_mut(&instance).unwrap();
-            let player = state.players.get_mut(&role_id).unwrap();
+            let Some(player) = self
+                .survivor
+                .matches
+                .get_mut(&instance)
+                .and_then(|state| state.players.get_mut(&role_id))
+            else {
+                return;
+            };
             if !(1..=10).contains(&req.index) || !(1..=3).contains(&req.r#type) {
                 result = crate::ERROR_PARAMETER;
             } else if req.item_guid == 0 {
@@ -3087,8 +3212,14 @@ impl crate::LoopState {
         let data = self.world_data.data().clone();
         let mut used_buff = None;
         if result == 0 {
-            let state = self.survivor.matches.get_mut(&instance).unwrap();
-            let player = state.player_mut(role_id).unwrap();
+            let Some(player) = self
+                .survivor
+                .matches
+                .get_mut(&instance)
+                .and_then(|state| state.player_mut(role_id))
+            else {
+                return;
+            };
             let Some(item) = player.pack.get(&req.item_guid).cloned() else {
                 self.send_game(
                     session_id,
@@ -3172,7 +3303,9 @@ impl crate::LoopState {
         };
         let mut result = self.survivor_can_act(instance, role_id);
         if result == 0 {
-            let state = self.survivor.matches.get_mut(&instance).unwrap();
+            let Some(state) = self.survivor.matches.get_mut(&instance) else {
+                return;
+            };
             let Some(player) = state.player_mut(role_id) else {
                 return;
             };
@@ -3196,9 +3329,10 @@ impl crate::LoopState {
                 for (guid, count) in &req.items {
                     Self::survivor_remove_pack(player, *guid, *count);
                 }
-                let target = req.npc_id != 0 && state.chests.contains_key(&req.npc_id);
-                if target {
-                    let chest = state.chests.get_mut(&req.npc_id).unwrap();
+                if let Some(chest) = (req.npc_id != 0)
+                    .then(|| state.chests.get_mut(&req.npc_id))
+                    .flatten()
+                {
                     for (item, count) in dropped {
                         survivor_add_chest_item(chest, item.entry, count, &mut state.next_guid);
                     }
@@ -3258,8 +3392,12 @@ impl crate::LoopState {
         let data = self.world_data.data().clone();
         let mut created = Vec::new();
         if result == 0 {
-            let state = self.survivor.matches.get_mut(&instance).unwrap();
-            let player = state.players.get_mut(&role_id).unwrap();
+            let Some(state) = self.survivor.matches.get_mut(&instance) else {
+                return;
+            };
+            let Some(player) = state.players.get_mut(&role_id) else {
+                return;
+            };
             let mut candidates = player
                 .pack
                 .values()
@@ -3363,26 +3501,29 @@ impl crate::LoopState {
         let Some((instance, role_id)) = self.survivor_session(session_id) else {
             return;
         };
-        let result = if self.survivor.matches[&instance].stage == 3
-            && self
-                .sessions
-                .get(&session_id)
-                .and_then(|session| session.role.as_ref())
-                .is_some_and(|live| live.dead)
-            && !self.survivor.matches[&instance]
-                .player(role_id)
-                .is_some_and(|player| player.gave_up)
+        let result = if self.survivor.matches.get(&instance).is_some_and(|state| {
+            state.stage == 3 && !state.player(role_id).is_some_and(|player| player.gave_up)
+        }) && self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+            .is_some_and(|live| live.dead)
         {
             0
         } else {
             2057
         };
         if result == 0 {
-            let state = self.survivor.matches.get_mut(&instance).unwrap();
-            let player = state.player_mut(role_id).unwrap();
-            player.gave_up = true;
-            player.eliminated = crate::now_ms() as i64;
-            player.state = RoundRoleStatus::Leave as i32;
+            if let Some(player) = self
+                .survivor
+                .matches
+                .get_mut(&instance)
+                .and_then(|state| state.player_mut(role_id))
+            {
+                player.gave_up = true;
+                player.eliminated = crate::now_ms() as i64;
+                player.state = RoundRoleStatus::Leave as i32;
+            }
         }
         self.send_game(
             session_id,
@@ -3398,11 +3539,12 @@ impl crate::LoopState {
         let Some((instance, role_id)) = self.survivor_session(session_id) else {
             return;
         };
-        let valid = self.survivor.matches[&instance].stage == 3
-            && self.survivor.matches[&instance]
-                .player(role_id)
-                .is_some_and(|player| player.relife_until > 0)
-            && (MAP_MIN..=MAP_MAX).contains(&req.position_x)
+        let valid = self.survivor.matches.get(&instance).is_some_and(|state| {
+            state.stage == 3
+                && state
+                    .player(role_id)
+                    .is_some_and(|player| player.relife_until > 0)
+        }) && (MAP_MIN..=MAP_MAX).contains(&req.position_x)
             && (MAP_MIN..=MAP_MAX).contains(&req.position_y);
         self.send_game(
             session_id,
@@ -3439,7 +3581,9 @@ impl crate::LoopState {
         if result != 0 {
             return result;
         }
-        let state = self.survivor.matches.get_mut(&instance).unwrap();
+        let Some(state) = self.survivor.matches.get_mut(&instance) else {
+            return crate::ERROR_PARAMETER;
+        };
         if state
             .channels
             .iter()
@@ -3447,9 +3591,12 @@ impl crate::LoopState {
         {
             return 7107;
         }
-        let me = state.player(role_id).unwrap();
+        let Some(me) = state.player(role_id) else {
+            return crate::ERROR_PARAMETER;
+        };
+        let team = me.team;
         let targets = state
-            .team(me.team)
+            .team(team)
             .filter(|mate| {
                 mate.role_id != role_id
                     && mate.eliminated > 0
@@ -3485,7 +3632,6 @@ impl crate::LoopState {
                 .unwrap_or_default(),
             revive_duration: RELIFE_CHANT_MS,
         };
-        let team = state.player(role_id).unwrap().team;
         let sessions = state
             .team(team)
             .filter_map(|player| self.role_owner.get(&player.role_id).copied())
@@ -4275,7 +4421,7 @@ pub fn result_notice(
     end: u64,
 ) -> ChickenResultNotify {
     let ranks = state.ranks(end as i64);
-    let me = state.player(recipient).unwrap();
+    let my_team = state.player(recipient).map_or(0, |me| me.team);
     let mut notice = ChickenResultNotify {
         has_aborted: !actual_victory,
         battle_start_time: if state.battle_start > 0 {
@@ -4284,11 +4430,12 @@ pub fn result_notice(
             state.opened
         },
         team_statistics: Some(TeamStatisticsInfo {
-            team_id: me.team,
+            team_id: my_team,
+            member_ids: state.team(my_team).map(|player| player.role_id).collect(),
             extra_data: [
                 (
                     1012001,
-                    i64::from(ranks.get(&me.team).copied().unwrap_or(0)),
+                    i64::from(ranks.get(&my_team).copied().unwrap_or(0)),
                 ),
                 (1012002, if actual_victory { mvp.unwrap_or(0) } else { 0 }),
             ]
@@ -4314,12 +4461,6 @@ pub fn result_notice(
         .collect(),
         ..Default::default()
     };
-    notice
-        .team_statistics
-        .as_mut()
-        .unwrap()
-        .member_ids
-        .extend(state.team(me.team).map(|player| player.role_id));
     for player in state.players.values() {
         let survived = if state.battle_start == 0 {
             0

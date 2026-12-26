@@ -630,7 +630,7 @@ fn audit_tasks(data: &GameData, world: &WorldData, report: &mut ContentAudit) {
                 }
                 104002 | 104014 => {
                     if target.len() < 3
-                        || crate::int_value(target.last().unwrap()).unwrap_or(0) <= 0
+                        || target.last().and_then(crate::int_value).unwrap_or(0) <= 0
                     {
                         report
                             .warnings

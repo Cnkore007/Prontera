@@ -322,11 +322,14 @@ impl crate::LoopState {
             let max_hp = unit.template.max_hp;
             if unit.hp < max_hp {
                 let change = crate::monster_hp_change(uid, max_hp);
-                self.monsters.get_mut(&uid).unwrap().hp = max_hp;
+                if let Some(monster) = self.monsters.get_mut(&uid) {
+                    monster.hp = max_hp;
+                }
                 self.broadcast_monster(scene, uid, 0, crate::msg_id::AOI_ATTR_CHANGE, &change);
             }
-            let melody = self.melody_runs.get_mut(&run_id).unwrap();
-            melody.restart(max_hp);
+            if let Some(melody) = self.melody_runs.get_mut(&run_id) {
+                melody.restart(max_hp);
+            }
             self.sync_melody_bar(run_id, uid, now);
             self.cleanup_guild_challenge_melody_staff(run_id);
             self.cleanup_guild_challenge_melody_waves(run_id);
@@ -335,57 +338,83 @@ impl crate::LoopState {
             return;
         }
         if unit.target.is_some() || unit.hp < unit.template.max_hp {
-            self.melody_runs
-                .get_mut(&run_id)
-                .unwrap()
-                .start_countdown(now);
+            if let Some(melody) = self.melody_runs.get_mut(&run_id) {
+                melody.start_countdown(now);
+            }
         }
         let previous_next = melody.next;
         let movement_ready = melody.next == 4 && melody.guard_triggered.get();
-        let (chats, healed) =
-            self.melody_runs
-                .get_mut(&run_id)
-                .unwrap()
-                .advance(unit.hp, unit.template.max_hp, now);
+        let Some((chats, healed)) = self
+            .melody_runs
+            .get_mut(&run_id)
+            .map(|melody| melody.advance(unit.hp, unit.template.max_hp, now))
+        else {
+            return;
+        };
         if let Some(hp) = healed {
             let scene = unit.scene;
             let uid = unit.uid;
             let change = crate::monster_hp_change(uid, hp);
-            self.monsters.get_mut(&uid).unwrap().hp = hp;
+            if let Some(monster) = self.monsters.get_mut(&uid) {
+                monster.hp = hp;
+            }
             self.broadcast_monster(scene, uid, 0, crate::msg_id::AOI_ATTR_CHANGE, &change);
         }
         for chat in chats {
             self.melody_say(&run, chat);
         }
-        if previous_next == 0 && self.melody_runs[&run_id].next > 0 {
+        if previous_next == 0
+            && self
+                .melody_runs
+                .get(&run_id)
+                .is_some_and(|melody| melody.next > 0)
+        {
             self.open_melody_lope_window(run_id, now, 35_000);
         }
-        if previous_next < 6 && self.melody_runs[&run_id].next >= 6 {
+        if previous_next < 6
+            && self
+                .melody_runs
+                .get(&run_id)
+                .is_some_and(|melody| melody.next >= 6)
+        {
             self.open_melody_lope_window(run_id, now, 33_000);
         }
-        if (self.melody_runs[&run_id].movement_started || movement_ready)
+        if (self
+            .melody_runs
+            .get(&run_id)
+            .is_some_and(|melody| melody.movement_started)
+            || movement_ready)
             && !self.melody_staff_runs.contains_key(&run_id)
         {
             self.begin_guild_challenge_melody_staff(run_id, now);
         }
         for index in 0..8 {
             let bit = 1u8 << index;
-            if self.melody_runs[&run_id].next > index
-                && self.melody_runs[&run_id].played_steps & bit == 0
-            {
-                if index == 0 && !self.melody_runs[&run_id].harp_started {
+            let Some((next, played_steps, harp_started)) = self
+                .melody_runs
+                .get(&run_id)
+                .map(|melody| (melody.next, melody.played_steps, melody.harp_started))
+            else {
+                break;
+            };
+            if next > index && played_steps & bit == 0 {
+                if index == 0 && !harp_started {
                     self.play_guild_challenge_melody_step(
                         run_id,
                         super::guild_challenge_melody_units::MelodyStep::Harp,
                     );
                     if self.cast_melody_harp(run_id, now) {
-                        self.melody_runs.get_mut(&run_id).unwrap().played_steps |= bit;
+                        if let Some(melody) = self.melody_runs.get_mut(&run_id) {
+                            melody.played_steps |= bit;
+                        }
                     }
                     continue;
                 }
                 if let Some(step) = super::guild_challenge_melody_units::MelodyStep::at(index) {
                     self.play_guild_challenge_melody_step(run_id, step);
-                    self.melody_runs.get_mut(&run_id).unwrap().played_steps |= bit;
+                    if let Some(melody) = self.melody_runs.get_mut(&run_id) {
+                        melody.played_steps |= bit;
+                    }
                 }
             }
         }
@@ -398,11 +427,13 @@ impl crate::LoopState {
         let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() else {
             return;
         };
-        let changes = self
-            .melody_runs
-            .get_mut(&run_id)
-            .unwrap()
-            .sync_bar(self.monsters.get_mut(&boss).unwrap(), now);
+        let (Some(melody), Some(unit)) = (
+            self.melody_runs.get_mut(&run_id),
+            self.monsters.get_mut(&boss),
+        ) else {
+            return;
+        };
+        let changes = melody.sync_bar(unit, now);
         let recipients = self.guild_challenge_room_members(&run);
         for change in changes {
             let packet = CustomDataChange {
@@ -588,27 +619,27 @@ impl crate::LoopState {
     }
 
     pub(super) fn open_melody_lope_window(&mut self, run_id: i64, now: u64, ms: u64) {
-        if !self.melody_runs.contains_key(&run_id)
-            || !self.guild_challenge.runs.contains_key(&run_id)
-        {
+        let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() else {
             return;
-        }
+        };
         let end = now.saturating_add(ms);
-        let melody = self.melody_runs.get_mut(&run_id).unwrap();
+        let Some(melody) = self.melody_runs.get_mut(&run_id) else {
+            return;
+        };
         if melody.lope_until_ms > end {
             return;
         }
         melody.lope_until_ms = end;
-        let run = self.guild_challenge.runs[&run_id].clone();
         for session_id in self.guild_challenge_room_members(&run) {
             self.melody_give_lope(session_id, end);
         }
     }
 
     fn close_melody_lope_window(&mut self, run_id: i64) {
-        let run = self.guild_challenge.runs[&run_id].clone();
-        for session_id in self.guild_challenge_room_members(&run) {
-            self.melody_stop_lope(session_id);
+        if let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() {
+            for session_id in self.guild_challenge_room_members(&run) {
+                self.melody_stop_lope(session_id);
+            }
         }
         if let Some(melody) = self.melody_runs.get_mut(&run_id) {
             melody.lope_until_ms = 0;
@@ -706,7 +737,9 @@ impl crate::LoopState {
         }
         let template = unit.template.clone();
         let origin = unit.pos;
-        let run = self.guild_challenge.runs[&run_id].clone();
+        let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() else {
+            return false;
+        };
         let target = self
             .guild_challenge_room_members(&run)
             .into_iter()
@@ -736,9 +769,12 @@ impl crate::LoopState {
         else {
             return false;
         };
+        let Some(boss_unit) = self.monsters.get(&melody.boss) else {
+            return false;
+        };
         let effective_chant = crate::boss_skills::effective_chant_ms(
             self.world_data.data(),
-            self.monsters.get(&melody.boss).unwrap(),
+            boss_unit,
             &skill,
             now,
         );
@@ -770,9 +806,13 @@ impl crate::LoopState {
         };
         let harp_cast_serial;
         {
-            let unit = self.monsters.get_mut(&melody.boss).unwrap();
+            let Some(unit) = self.monsters.get_mut(&melody.boss) else {
+                return false;
+            };
             let (serial, max_hits) = {
-                let rotation = unit.boss_rotation.as_mut().unwrap();
+                let Some(rotation) = unit.boss_rotation.as_mut() else {
+                    return false;
+                };
                 rotation.runtime.cast_serial = rotation.runtime.cast_serial.saturating_add(1);
                 rotation.runtime.busy_until_ms = (now as i64).saturating_add(busy_ms);
                 rotation.runtime.next_special_ms = (now as i64).saturating_add(
@@ -819,7 +859,9 @@ impl crate::LoopState {
             }
         }
         self.cast_serial = self.cast_serial.saturating_add(1);
-        let run_state = self.melody_runs.get_mut(&run_id).unwrap();
+        let Some(run_state) = self.melody_runs.get_mut(&run_id) else {
+            return false;
+        };
         run_state.harp_started = true;
         run_state.harp_final = final_harp;
         run_state.harp_skill_id = skill_id;

@@ -324,12 +324,14 @@ async fn commit(
     let receipt = actor
         .as_ref()
         .map(|role| receipt(role, label, before.revision, next.revision));
+    let encoded = serde_json::to_vec(&next)
+        .map_err(|error| DbError::Commit(format!("encode tavern state: {error}")))?;
     state
         .social_store
         .commit_tavern(ro3_db::social_growth::TavernCommit {
             role_id,
             expected_revision: before.revision,
-            state: serde_json::to_vec(&next).unwrap(),
+            state: encoded.clone(),
             costs: Vec::new(),
             grants: Vec::new(),
             stackable_grants: Vec::new(),
@@ -348,7 +350,7 @@ async fn commit(
         role_id,
         ro3_db::social_growth::SocialRoleState {
             revision: next.revision,
-            tavern: serde_json::to_vec(&next).unwrap(),
+            tavern: encoded,
             adventure_group: previous.adventure_group,
         },
     );
@@ -616,13 +618,13 @@ pub(crate) async fn request(state: &mut LoopState, session: u64, msg_id: u32, bo
                 .tavern
                 .room_of
                 .get(&role.row.id)
-                .and_then(|guid| state.tavern.rooms.get(guid))
-                .map(|room| {
-                    state.tavern.detail(
-                        *state.tavern.room_of.get(&role.row.id).unwrap(),
-                        room,
-                        crate::now_secs() as i64,
-                    )
+                .copied()
+                .and_then(|guid| {
+                    state
+                        .tavern
+                        .rooms
+                        .get(&guid)
+                        .map(|room| state.tavern.detail(guid, room, crate::now_secs() as i64))
                 });
             let code = if detail.is_some() {
                 0
@@ -1093,15 +1095,49 @@ async fn gift(state: &mut LoopState, session: u64, body: &[u8]) {
         .week_popularity
         .saturating_add((star * i64::from(req.gift_num)).min(i32::MAX as i64) as i32);
     let hot_add = (heat * i64::from(req.gift_num)).min(i32::MAX as i64) as i32;
+    let sender_state = match serde_json::to_vec(&next_sender) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(role = role.row.id, %error, "failed to encode tavern sender state");
+            state.send_game(
+                session,
+                GIFT,
+                &msg::PresentGiftResp {
+                    result: ERROR_CONFLICT,
+                    ..Default::default()
+                },
+            );
+            return;
+        }
+    };
+    let receiver_state = match serde_json::to_vec(&next_receiver) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(
+                target = req.target_guid,
+                %error,
+                "failed to encode tavern receiver state"
+            );
+            state.send_game(
+                session,
+                GIFT,
+                &msg::PresentGiftResp {
+                    result: ERROR_CONFLICT,
+                    ..Default::default()
+                },
+            );
+            return;
+        }
+    };
     let result = state
         .social_store
         .commit_tavern_gift(ro3_db::social_growth::TavernGiftCommit {
             sender: role.row.id,
             sender_revision: sender.revision,
-            sender_state: serde_json::to_vec(&next_sender).unwrap(),
+            sender_state,
             receiver: req.target_guid,
             receiver_revision: receiver.revision,
-            receiver_state: serde_json::to_vec(&next_receiver).unwrap(),
+            receiver_state,
             cost: (req.gift_id, i64::from(req.gift_num)),
             receipt: receipt(&role, "gift", sender.revision, next_receiver.revision + 1),
         })
@@ -1130,11 +1166,22 @@ async fn gift(state: &mut LoopState, session: u64, body: &[u8]) {
         .get(&role.row.id)
         .cloned()
         .unwrap_or_default();
+    let sender_tavern = match serde_json::to_vec(&next_sender) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(
+                role = role.row.id,
+                %error,
+                "failed to encode committed tavern sender state"
+            );
+            sender_saved.tavern.clone()
+        }
+    };
     state.social_role_states.insert(
         role.row.id,
         ro3_db::social_growth::SocialRoleState {
             revision: next_sender.revision,
-            tavern: serde_json::to_vec(&next_sender).unwrap(),
+            tavern: sender_tavern,
             adventure_group: sender_saved.adventure_group,
         },
     );
@@ -1143,11 +1190,22 @@ async fn gift(state: &mut LoopState, session: u64, body: &[u8]) {
         .get(&req.target_guid)
         .cloned()
         .unwrap_or_default();
+    let receiver_tavern = match serde_json::to_vec(&next_receiver) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(
+                target = req.target_guid,
+                %error,
+                "failed to encode committed tavern receiver state"
+            );
+            receiver_saved.tavern.clone()
+        }
+    };
     state.social_role_states.insert(
         req.target_guid,
         ro3_db::social_growth::SocialRoleState {
             revision: next_receiver.revision,
-            tavern: serde_json::to_vec(&next_receiver).unwrap(),
+            tavern: receiver_tavern,
             adventure_group: receiver_saved.adventure_group,
         },
     );
@@ -1627,27 +1685,40 @@ pub(crate) async fn load_for_role(state: &mut LoopState, role_id: i64) {
         let mut personal: RoleState = serde_json::from_slice(&saved.tavern).unwrap_or_default();
         personal.revision = saved.revision;
         let personal = roll(personal, state.config.utc_offset_seconds);
-        if serde_json::to_vec(&personal).unwrap() != saved.tavern {
-            let _ = commit(
-                state,
-                role_id,
-                RoleState {
-                    revision: saved.revision,
-                    ..personal.clone()
-                },
-                personal,
-                "roll",
-            )
-            .await;
+        match serde_json::to_vec(&personal) {
+            Ok(encoded) if encoded != saved.tavern => {
+                let _ = commit(
+                    state,
+                    role_id,
+                    RoleState {
+                        revision: saved.revision,
+                        ..personal.clone()
+                    },
+                    personal,
+                    "roll",
+                )
+                .await;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(role = role_id, %error, "failed to encode rolled tavern state");
+            }
         }
     }
     if state.social_role_states.get(&role_id).is_none() {
         let personal = roll(RoleState::default(), state.config.utc_offset_seconds);
+        let tavern = match serde_json::to_vec(&personal) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(role = role_id, %error, "failed to encode default tavern state");
+                Vec::new()
+            }
+        };
         state.social_role_states.insert(
             role_id,
             ro3_db::social_growth::SocialRoleState {
                 revision: 0,
-                tavern: serde_json::to_vec(&personal).unwrap(),
+                tavern,
                 adventure_group: Vec::new(),
             },
         );
@@ -1770,6 +1841,13 @@ pub(crate) async fn tick(state: &mut LoopState) {
                     continue;
                 }
             };
+        let encoded = match serde_json::to_vec(&personal) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(role = role.row.id, %error, "failed to encode tavern drink state");
+                continue;
+            }
+        };
         if let Some(actor) = state
             .sessions
             .get(&session)
@@ -1781,7 +1859,7 @@ pub(crate) async fn tick(state: &mut LoopState) {
                 .commit_tavern(ro3_db::social_growth::TavernCommit {
                     role_id: role.row.id,
                     expected_revision: before.revision,
-                    state: serde_json::to_vec(&personal).unwrap(),
+                    state: encoded,
                     costs: Vec::new(),
                     grants: Vec::new(),
                     stackable_grants: Vec::new(),
@@ -1799,11 +1877,22 @@ pub(crate) async fn tick(state: &mut LoopState) {
                     .cloned()
                     .unwrap_or_default();
                 personal.revision = before.revision + 1;
+                let tavern = match serde_json::to_vec(&personal) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        tracing::warn!(
+                            role = role.row.id,
+                            %error,
+                            "failed to encode committed tavern drink state"
+                        );
+                        previous.tavern.clone()
+                    }
+                };
                 state.social_role_states.insert(
                     role.row.id,
                     ro3_db::social_growth::SocialRoleState {
                         revision: personal.revision,
-                        tavern: serde_json::to_vec(&personal).unwrap(),
+                        tavern,
                         adventure_group: previous.adventure_group,
                     },
                 );

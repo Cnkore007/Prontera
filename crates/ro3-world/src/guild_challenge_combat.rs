@@ -310,20 +310,23 @@ impl crate::LoopState {
         } else if expected_scene != req.scene_entry {
             crate::ERROR_PARAMETER
         } else if let Some(run_id) = existing {
-            let run = &self.guild_challenge.runs[&run_id];
-            if run.cycle != state.cycle
-                || run.difficulty != state.difficulty
-                || run.stage != state.stage
-                || run.scene != req.scene_entry
-                || run.config_id != int(config, "_iGuildChallengeId") as i32
-            {
-                crate::ERROR_PARAMETER
-            } else if run.started_ms.is_some() {
-                7107
-            } else if run.members.len() as i64 >= limit {
-                3507
+            if let Some(run) = self.guild_challenge.runs.get(&run_id) {
+                if run.cycle != state.cycle
+                    || run.difficulty != state.difficulty
+                    || run.stage != state.stage
+                    || run.scene != req.scene_entry
+                    || run.config_id != int(config, "_iGuildChallengeId") as i32
+                {
+                    crate::ERROR_PARAMETER
+                } else if run.started_ms.is_some() {
+                    7107
+                } else if run.members.len() as i64 >= limit {
+                    3507
+                } else {
+                    0
+                }
             } else {
-                0
+                crate::ERROR_PARAMETER
             }
         } else if limit <= 0
             || self
@@ -430,9 +433,11 @@ impl crate::LoopState {
             );
             run_id
         };
-        if !self.guild_challenge.runs[&run_id]
-            .members
-            .contains(&session_id)
+        if self
+            .guild_challenge
+            .runs
+            .get(&run_id)
+            .is_some_and(|run| !run.members.contains(&session_id))
         {
             let position = if let Some(position) = new_return_point {
                 position
@@ -472,7 +477,9 @@ impl crate::LoopState {
                     }
                 }
             };
-            let run = self.guild_challenge.runs.get_mut(&run_id).unwrap();
+            let Some(run) = self.guild_challenge.runs.get_mut(&run_id) else {
+                return Ok(true);
+            };
             run.members.push(session_id);
             run.return_points.insert(role.row.id, position);
             if let Some(previous) = continued.as_ref() {
@@ -494,8 +501,9 @@ impl crate::LoopState {
                     }
                 }
             }
-            let run = self.guild_challenge.runs[&run_id].clone();
-            self.send_guild_challenge_base(&run, i32::from(run.started_ms.is_some()));
+            if let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() {
+                self.send_guild_challenge_base(&run, i32::from(run.started_ms.is_some()));
+            }
         }
         self.send_game(
             session_id,
@@ -514,17 +522,17 @@ impl crate::LoopState {
         let Some(run_id) = self.guild_challenge_run_id(session_id) else {
             return;
         };
-        {
+        let was_moving = {
             let Some(run) = self.guild_challenge.runs.get_mut(&run_id) else {
                 return;
             };
             run.loaded.insert(session_id);
-        }
-        let was_moving = self.guild_challenge.runs[&run_id]
-            .whale
-            .is_some_and(|whale| whale.moving);
+            run.whale.is_some_and(|whale| whale.moving)
+        };
         self.refresh_guild_challenge_whale_move(run_id);
-        let run = self.guild_challenge.runs[&run_id].clone();
+        let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() else {
+            return;
+        };
         if run.settled {
             let recipients = self.guild_challenge_room_members(&run);
             self.send_guild_challenge_base_to(&run, 2, &recipients);
@@ -882,11 +890,15 @@ impl crate::LoopState {
             }
             return;
         }
-        let was_moving = self.guild_challenge.runs[&run_id]
-            .whale
-            .is_some_and(|whale| whale.moving);
+        let was_moving = self
+            .guild_challenge
+            .runs
+            .get(&run_id)
+            .is_some_and(|run| run.whale.is_some_and(|whale| whale.moving));
         self.refresh_guild_challenge_whale_move(run_id);
-        let run = self.guild_challenge.runs[&run_id].clone();
+        let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() else {
+            return;
+        };
         let current_members = self.guild_challenge_present(&run);
         let all_dead = !current_members.is_empty()
             && current_members.iter().all(|member| {
@@ -924,21 +936,23 @@ impl crate::LoopState {
                 self.start_guild_challenge_ending(run_id, recipients);
             }
             if !self.guild_challenge_story_ready(run_id) {
-                self.guild_challenge.runs.get_mut(&run_id).unwrap().settled = true;
-                self.guild_challenge.runs.get_mut(&run_id).unwrap().result = Some(result);
+                if let Some(run) = self.guild_challenge.runs.get_mut(&run_id) {
+                    run.settled = true;
+                    run.result = Some(result);
+                }
                 return Ok(());
             }
-            self.guild_challenge
-                .runs
-                .get_mut(&run_id)
-                .unwrap()
-                .ending_done = true;
+            if let Some(run) = self.guild_challenge.runs.get_mut(&run_id) {
+                run.ending_done = true;
+            }
         }
         for session_id in recipients {
             self.stop_guild_challenge_chute(*session_id);
         }
-        self.guild_challenge.runs.get_mut(&run_id).unwrap().settled = true;
-        self.guild_challenge.runs.get_mut(&run_id).unwrap().result = Some(result.clone());
+        if let Some(run) = self.guild_challenge.runs.get_mut(&run_id) {
+            run.settled = true;
+            run.result = Some(result.clone());
+        }
         self.send_guild_challenge_base_to(&run, 2, recipients);
         for session_id in result_recipients {
             self.send_game_encoded(*session_id, msg_id::DUNGEON_RESULT, &result);
@@ -1274,17 +1288,17 @@ impl crate::LoopState {
                     {
                         return Err("Guild Challenge personal reward could not be granted".into());
                     }
-                    next_items = Some((items, currency));
                     state.granted.insert(claim.clone(), run.difficulty);
                     let bytes = state.encode().map_err(|error| error.to_string())?;
                     expected_personal = raw;
                     next_personal = Some(bytes);
                     if !goods.is_empty() {
                         reward = Some(ro3_db::GuildChallengeRoleReward {
-                            items: next_items.as_ref().unwrap().0.clone(),
-                            currency: next_items.as_ref().unwrap().1.clone(),
+                            items: items.clone(),
+                            currency: currency.clone(),
                         });
                     }
+                    next_items = Some((items, currency));
                 }
                 personal.insert(role.row.id, goods);
             }

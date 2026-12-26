@@ -657,7 +657,13 @@ fn advertised_host(headers: &HeaderMap, config: &HttpConfig) -> String {
 
 fn client_address(peer: SocketAddr) -> IpAddr {
     match peer.ip() {
-        IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some() => IpAddr::V4(ip.to_ipv4_mapped().unwrap()),
+        IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else {
+                IpAddr::V6(ip)
+            }
+        }
         other => other,
     }
 }

@@ -1250,12 +1250,24 @@ impl LoopState {
                 return Ok(());
             }
         }
-        let current = self
+        let Some(current) = self
             .guild_store
             .get(guild.id)
             .await
             .map_err(|error| error.to_string())?
-            .unwrap();
+        else {
+            tracing::warn!(session_id, guild_id = guild.id, "guild missing after edit");
+            self.send_game(
+                session_id,
+                msg_id::GUILD_EDIT,
+                &GuildEditResp {
+                    result: ERROR_PARAMETER,
+                    tp: req.tp as i64,
+                    ..Default::default()
+                },
+            );
+            return Ok(());
+        };
         let rights = self
             .guild_store
             .rights(current.id)
@@ -1858,33 +1870,36 @@ impl LoopState {
                     0
                 };
                 if result == 0 {
-                    self.helper_invites
-                        .retain(|_, invite| invite.expires_ms > now);
-                    self.next_helper_token = self.next_helper_token.saturating_add(1);
-                    token = self.next_helper_token;
-                    let target_session = *self.role_owner.get(&req.invite_player_id).unwrap();
-                    self.helper_invites.insert(
-                        token,
-                        GuildHelperInvite {
-                            guild_id: guild.id,
-                            recipient: req.invite_player_id,
-                            expires_ms: now
-                                + self.guild_setting_i64("GuildResponseInviteTime", 30, 1, 3600)
-                                    as u64
-                                    * 1000,
-                        },
-                    );
-                    self.send_game(
-                        target_session,
-                        msg_id::GUILD_HELPER_INVITE_NOTIFY,
-                        &InviteCreateHelperNotify {
+                    if let Some(&target_session) = self.role_owner.get(&req.invite_player_id) {
+                        self.helper_invites
+                            .retain(|_, invite| invite.expires_ms > now);
+                        self.next_helper_token = self.next_helper_token.saturating_add(1);
+                        token = self.next_helper_token;
+                        self.helper_invites.insert(
                             token,
-                            player_id: actor,
-                            guild_id: guild.id,
-                            helper_count: members.len() as i32,
-                            guild_name: guild.name,
-                        },
-                    );
+                            GuildHelperInvite {
+                                guild_id: guild.id,
+                                recipient: req.invite_player_id,
+                                expires_ms: now
+                                    + self.guild_setting_i64("GuildResponseInviteTime", 30, 1, 3600)
+                                        as u64
+                                        * 1000,
+                            },
+                        );
+                        self.send_game(
+                            target_session,
+                            msg_id::GUILD_HELPER_INVITE_NOTIFY,
+                            &InviteCreateHelperNotify {
+                                token,
+                                player_id: actor,
+                                guild_id: guild.id,
+                                helper_count: members.len() as i32,
+                                guild_name: guild.name,
+                            },
+                        );
+                    } else {
+                        result = ERROR_PARAMETER;
+                    }
                 }
             }
         }
@@ -1972,22 +1987,17 @@ impl LoopState {
         };
         let mut result = ERR_NO_PERMISSION;
         let own = self.guild_store.for_role(role_id).await.ok().flatten();
-        let can_leave = if let Some((guild, member)) = own.as_ref() {
-            guild.id == req.guild_id
+        if let Some((guild, member)) = own {
+            if guild.id == req.guild_id
                 && member.official != 1
                 && self.live_founding(guild.id).await.is_some()
-        } else {
-            false
-        };
-        if can_leave {
-            let (guild, _) = own.unwrap();
-            if self
-                .guild_store
-                .leave(role_id)
-                .await
-                .ok()
-                .flatten()
-                .is_some()
+                && self
+                    .guild_store
+                    .leave(role_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
             {
                 result = 0;
                 self.broadcast_helper_change(
@@ -2970,51 +2980,57 @@ impl LoopState {
             0
         };
         if result == 0 {
-            let limits_met = row
-                .as_ref()
-                .unwrap()
-                .get("_kLimit")
-                .and_then(serde_json::Value::as_array)
-                .is_none_or(|limits| {
-                    limits.iter().all(|limit| {
-                        let Some(limit) = limit.as_array() else {
-                            return false;
-                        };
-                        if limit.len() < 2 {
-                            return false;
-                        }
-                        let building_type = limit[0].as_i64().unwrap_or(0);
-                        let required = limit[1].as_i64().unwrap_or(0);
-                        buildings
-                            .iter()
-                            .find(|building| building.building_type == building_type)
-                            .is_some_and(|building| building.level >= required)
-                    })
-                });
-            if !limits_met {
-                result = 486;
+            if let Some(row) = row.as_ref() {
+                let limits_met = row
+                    .get("_kLimit")
+                    .and_then(serde_json::Value::as_array)
+                    .is_none_or(|limits| {
+                        limits.iter().all(|limit| {
+                            let Some(limit) = limit.as_array() else {
+                                return false;
+                            };
+                            if limit.len() < 2 {
+                                return false;
+                            }
+                            let building_type = limit[0].as_i64().unwrap_or(0);
+                            let required = limit[1].as_i64().unwrap_or(0);
+                            buildings
+                                .iter()
+                                .find(|building| building.building_type == building_type)
+                                .is_some_and(|building| building.level >= required)
+                        })
+                    });
+                if !limits_met {
+                    result = 486;
+                }
+            } else {
+                result = 487;
             }
         }
         let mut end_time = 0;
         if result == 0 {
-            let duration = ro3_data::int(row.as_ref().unwrap(), "_iTime").max(1) * 60_000;
-            match self
-                .guild_store
-                .start_building_upgrade(
-                    guild.id,
-                    req.building_id,
-                    current,
-                    cost.unwrap_or(0),
-                    duration,
-                    now,
-                )
-                .await
-            {
-                Ok(end) => {
-                    end_time = end;
-                    self.guild_building_pending.insert(guild.id);
+            if let Some(row) = row.as_ref() {
+                let duration = ro3_data::int(row, "_iTime").max(1) * 60_000;
+                match self
+                    .guild_store
+                    .start_building_upgrade(
+                        guild.id,
+                        req.building_id,
+                        current,
+                        cost.unwrap_or(0),
+                        duration,
+                        now,
+                    )
+                    .await
+                {
+                    Ok(end) => {
+                        end_time = end;
+                        self.guild_building_pending.insert(guild.id);
+                    }
+                    Err(_) => result = 10040,
                 }
-                Err(_) => result = 10040,
+            } else {
+                result = 487;
             }
         }
         self.send_game(
@@ -3181,21 +3197,21 @@ impl LoopState {
         if result == 0 {
             result = if req.level as i64 != current + 1 {
                 ERROR_PARAMETER
-            } else if row.is_none() {
-                if current > 0 {
-                    541
-                } else {
+            } else if let Some(row) = row.as_ref() {
+                if !self
+                    .guild_tech_limit_met(guild.id, ro3_data::int(row, "_iLimit"))
+                    .await
+                {
+                    542
+                } else if cost.is_none_or(|cost| cost <= 0) {
                     ERROR_PARAMETER
+                } else {
+                    0
                 }
-            } else if !self
-                .guild_tech_limit_met(guild.id, ro3_data::int(row.as_ref().unwrap(), "_iLimit"))
-                .await
-            {
-                542
-            } else if cost.is_none_or(|cost| cost <= 0) {
-                ERROR_PARAMETER
+            } else if current > 0 {
+                541
             } else {
-                0
+                ERROR_PARAMETER
             };
         }
         if result == 0 {

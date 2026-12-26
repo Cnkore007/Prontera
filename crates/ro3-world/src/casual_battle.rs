@@ -298,7 +298,9 @@ impl Match {
         if camps.len() == 1 {
             return camps.into_iter().next().unwrap_or(0);
         }
-        match self.camp_score[&1].cmp(&self.camp_score[&2]) {
+        let camp1 = self.camp_score.get(&1).copied().unwrap_or(0);
+        let camp2 = self.camp_score.get(&2).copied().unwrap_or(0);
+        match camp1.cmp(&camp2) {
             std::cmp::Ordering::Less => 2,
             std::cmp::Ordering::Equal => 0,
             std::cmp::Ordering::Greater => 1,
@@ -393,8 +395,11 @@ impl Match {
 
     pub fn result_info(&self, role_id: i64, now: i64) -> DungeonResultInfo {
         let win_camp = self.win_camp();
-        let player = &self.players[&role_id];
-        let won = win_camp != 0 && win_camp == player.camp;
+        let won = win_camp != 0
+            && self
+                .players
+                .get(&role_id)
+                .is_some_and(|player| player.camp == win_camp);
         let mvp = self
             .players
             .values()
@@ -458,7 +463,12 @@ impl Match {
             vars: vec![
                 DungeonVar {
                     var_id: CAMP_SCORE_VAR,
-                    vi64: vec![1, self.camp_score[&1], 2, self.camp_score[&2]],
+                    vi64: vec![
+                        1,
+                        self.camp_score.get(&1).copied().unwrap_or(0),
+                        2,
+                        self.camp_score.get(&2).copied().unwrap_or(0),
+                    ],
                     ..Default::default()
                 },
                 DungeonVar {
@@ -955,14 +965,23 @@ impl crate::LoopState {
             );
             return Ok(());
         };
-        let role_id = self.sessions[&session_id].role.as_ref().unwrap().row.id;
+        let Some(role_id) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+            .map(|role| role.row.id)
+        else {
+            return Ok(());
+        };
         let code;
         let mut squad_index = 0;
         let response = match message {
             TEAM_TRANSFER => {
                 let req = ro3_proto::romsg::DungeonTeamTransferReq::decode(body)
                     .map_err(|_| "bad DungeonTeamTransferReq")?;
-                let match_state = &self.casual_battle.matches[&instance_id];
+                let Some(match_state) = self.casual_battle.matches.get(&instance_id) else {
+                    return Ok(());
+                };
                 let leader = match_state.roster(camp, &self.parties).leader_guid;
                 code = if role_id != leader {
                     crate::ERROR_NO_PERMISSION
@@ -972,30 +991,34 @@ impl crate::LoopState {
                     .is_some_and(|player| !player.left && player.camp == camp)
                 {
                     crate::ERROR_PARAMETER
-                } else {
-                    self.casual_battle
-                        .matches
-                        .get_mut(&instance_id)
-                        .unwrap()
-                        .team_leader
-                        .insert(camp, req.target_guid);
+                } else if let Some(match_state) = self.casual_battle.matches.get_mut(&instance_id) {
+                    match_state.team_leader.insert(camp, req.target_guid);
                     0
+                } else {
+                    crate::ERROR_PARAMETER
                 };
                 ro3_proto::romsg::DungeonTeamTransferResp { result: code }.encode_to_vec()
             }
             TEAM_FOLLOW => {
                 let req = ro3_proto::romsg::DungeonTeamFollowReq::decode(body)
                     .map_err(|_| "bad DungeonTeamFollowReq")?;
+                let mut follow_type = 0;
+                let mut is_follow = false;
                 code = if req.is_follow && req.follow_type == 0 {
                     crate::ERROR_PARAMETER
-                } else {
-                    let match_state = self.casual_battle.matches.get_mut(&instance_id).unwrap();
+                } else if let Some(match_state) = self.casual_battle.matches.get_mut(&instance_id) {
                     if req.is_follow {
                         match_state.follow.insert(role_id, req.follow_type);
                     } else {
                         match_state.follow.remove(&role_id);
                     }
+                    if let Some(&current) = match_state.follow.get(&role_id) {
+                        follow_type = current;
+                        is_follow = true;
+                    }
                     0
+                } else {
+                    crate::ERROR_PARAMETER
                 };
                 if code == 0 {
                     self.broadcast_casual_team(
@@ -1004,17 +1027,8 @@ impl crate::LoopState {
                         TEAM_FOLLOW_NOTIFY,
                         &ro3_proto::romsg::DungeonTeamFollowNotify {
                             follower_guid: role_id,
-                            follow_type: if self.casual_battle.matches[&instance_id]
-                                .follow
-                                .contains_key(&role_id)
-                            {
-                                self.casual_battle.matches[&instance_id].follow[&role_id]
-                            } else {
-                                0
-                            },
-                            is_follow: self.casual_battle.matches[&instance_id]
-                                .follow
-                                .contains_key(&role_id),
+                            follow_type,
+                            is_follow,
                         },
                     );
                 }
@@ -1023,7 +1037,10 @@ impl crate::LoopState {
             TEAM_SWAP_POSITION => {
                 let req = ro3_proto::romsg::DungeonTeamSwapPositionReq::decode(body)
                     .map_err(|_| "bad DungeonTeamSwapPositionReq")?;
-                let roster = self.casual_battle.matches[&instance_id].roster(camp, &self.parties);
+                let Some(match_state) = self.casual_battle.matches.get(&instance_id) else {
+                    return Ok(());
+                };
+                let roster = match_state.roster(camp, &self.parties);
                 let squad = roster
                     .squads
                     .values()
@@ -1043,8 +1060,9 @@ impl crate::LoopState {
                 } else if let (Some(first), Some(second)) = (first, second) {
                     if first == second {
                         crate::ERROR_PARAMETER
-                    } else {
-                        let match_state = self.casual_battle.matches.get_mut(&instance_id).unwrap();
+                    } else if let Some(match_state) =
+                        self.casual_battle.matches.get_mut(&instance_id)
+                    {
                         match_state
                             .position_override
                             .insert(first, req.position_second);
@@ -1052,6 +1070,8 @@ impl crate::LoopState {
                             .position_override
                             .insert(second, req.position_first);
                         0
+                    } else {
+                        crate::ERROR_PARAMETER
                     }
                 } else {
                     crate::ERROR_PARAMETER
@@ -1061,36 +1081,47 @@ impl crate::LoopState {
             TEAM_SET_FLAG => {
                 let req = ro3_proto::romsg::DungeonTeamSetFlagReq::decode(body)
                     .map_err(|_| "bad DungeonTeamSetFlagReq")?;
-                let roster = self.casual_battle.matches[&instance_id].roster(camp, &self.parties);
+                let Some(match_state) = self.casual_battle.matches.get(&instance_id) else {
+                    return Ok(());
+                };
+                let roster = match_state.roster(camp, &self.parties);
                 let squad = roster
                     .squads
                     .values()
                     .find(|squad| squad.members.contains_key(&role_id));
-                code = if squad.is_none_or(|squad| squad.squad_leader_guid != role_id) {
-                    crate::ERROR_NO_PERMISSION
-                } else if let Some(flag) = req.flag_info.as_ref() {
-                    if flag.r#type == ro3_proto::romsg::DungeonTeamFlagType::Player as i32
-                        && !squad.unwrap().members.contains_key(&flag.target_guid)
-                    {
-                        crate::ERROR_PARAMETER
-                    } else {
-                        squad_index = squad.unwrap().squad_idx;
-                        let match_state = self.casual_battle.matches.get_mut(&instance_id).unwrap();
-                        if flag.r#type == ro3_proto::romsg::DungeonTeamFlagType::None as i32 {
-                            match_state.flags.remove(&squad_index);
+                code = if let Some(squad) = squad.filter(|squad| squad.squad_leader_guid == role_id)
+                {
+                    if let Some(flag) = req.flag_info.as_ref() {
+                        if flag.r#type == ro3_proto::romsg::DungeonTeamFlagType::Player as i32
+                            && !squad.members.contains_key(&flag.target_guid)
+                        {
+                            crate::ERROR_PARAMETER
+                        } else if let Some(match_state) =
+                            self.casual_battle.matches.get_mut(&instance_id)
+                        {
+                            squad_index = squad.squad_idx;
+                            if flag.r#type == ro3_proto::romsg::DungeonTeamFlagType::None as i32 {
+                                match_state.flags.remove(&squad_index);
+                            } else {
+                                match_state.flags.insert(squad_index, *flag);
+                            }
+                            0
                         } else {
-                            match_state.flags.insert(squad_index, *flag);
+                            crate::ERROR_PARAMETER
                         }
-                        0
+                    } else {
+                        crate::ERROR_PARAMETER
                     }
                 } else {
-                    crate::ERROR_PARAMETER
+                    crate::ERROR_NO_PERMISSION
                 };
                 if code == 0 {
                     let mut flags = HashMap::new();
-                    if let Some(flag) = self.casual_battle.matches[&instance_id]
-                        .flags
-                        .get(&squad_index)
+                    if let Some(flag) = self
+                        .casual_battle
+                        .matches
+                        .get(&instance_id)
+                        .and_then(|match_state| match_state.flags.get(&squad_index))
                     {
                         flags.insert(squad_index, *flag);
                     }
@@ -1114,22 +1145,25 @@ impl crate::LoopState {
                 let req = ro3_proto::romsg::DungeonTeamRallyReq::decode(body)
                     .map_err(|_| "bad DungeonTeamRallyReq")?;
                 let _ = req;
-                let roster = self.casual_battle.matches[&instance_id].roster(camp, &self.parties);
+                let Some(match_state) = self.casual_battle.matches.get(&instance_id) else {
+                    return Ok(());
+                };
+                let roster = match_state.roster(camp, &self.parties);
                 let squad = roster
                     .squads
                     .values()
                     .find(|squad| squad.members.contains_key(&role_id));
-                code = if squad.is_none_or(|squad| squad.squad_leader_guid != role_id) {
-                    crate::ERROR_NO_PERMISSION
+                code = if let Some(squad) = squad.filter(|squad| squad.squad_leader_guid == role_id)
+                {
+                    if let Some(match_state) = self.casual_battle.matches.get_mut(&instance_id) {
+                        squad_index = squad.squad_idx;
+                        match_state.rallies.insert(squad_index, role_id);
+                        0
+                    } else {
+                        crate::ERROR_PARAMETER
+                    }
                 } else {
-                    squad_index = squad.unwrap().squad_idx;
-                    self.casual_battle
-                        .matches
-                        .get_mut(&instance_id)
-                        .unwrap()
-                        .rallies
-                        .insert(squad_index, role_id);
-                    0
+                    crate::ERROR_NO_PERMISSION
                 };
                 if code == 0 {
                     self.broadcast_casual_team(
@@ -1151,17 +1185,19 @@ impl crate::LoopState {
             TEAM_RALLY_REPLY => {
                 let req = ro3_proto::romsg::DungeonTeamRallyReplyReq::decode(body)
                     .map_err(|_| "bad DungeonTeamRallyReplyReq")?;
-                let squad =
-                    self.casual_battle.matches[&instance_id].squad_index(role_id, &self.parties);
-                code = if squad.is_none_or(|index| {
-                    !self.casual_battle.matches[&instance_id]
-                        .rallies
-                        .contains_key(&index)
-                }) {
-                    crate::ERROR_PARAMETER
-                } else {
-                    squad_index = squad.unwrap();
+                let squad = self
+                    .casual_battle
+                    .matches
+                    .get(&instance_id)
+                    .and_then(|match_state| {
+                        let index = match_state.squad_index(role_id, &self.parties)?;
+                        match_state.rallies.contains_key(&index).then_some(index)
+                    });
+                code = if let Some(index) = squad {
+                    squad_index = index;
                     0
+                } else {
+                    crate::ERROR_PARAMETER
                 };
                 if code == 0 {
                     self.broadcast_casual_team(
@@ -1378,25 +1414,34 @@ impl crate::LoopState {
                 );
             }
             self.broadcast_casual_roster(instance_id, camp);
-            let role_id = self.sessions[&session_id].role.as_ref().unwrap().row.id;
-            let held = self.casual_battle.matches[&instance_id]
-                .player(role_id)
-                .map(|player| player.battlefield)
-                .unwrap_or(0);
-            if held > 0 {
-                self.send_game(
-                    session_id,
-                    SKILL_SLOT_MODIFY,
-                    &SkillSlotModifyNotify {
-                        r#type: 2,
-                        skill_id: held,
-                        slot: BATTLEFIELD_SLOT,
-                        interaction: true,
-                        enable: true,
-                        ..Default::default()
-                    },
-                );
-                self.casual_sync_wheel(session_id, role_id);
+            if let Some(role_id) = self
+                .sessions
+                .get(&session_id)
+                .and_then(|session| session.role.as_ref())
+                .map(|role| role.row.id)
+            {
+                let held = self
+                    .casual_battle
+                    .matches
+                    .get(&instance_id)
+                    .and_then(|match_state| match_state.player(role_id))
+                    .map(|player| player.battlefield)
+                    .unwrap_or(0);
+                if held > 0 {
+                    self.send_game(
+                        session_id,
+                        SKILL_SLOT_MODIFY,
+                        &SkillSlotModifyNotify {
+                            r#type: 2,
+                            skill_id: held,
+                            slot: BATTLEFIELD_SLOT,
+                            interaction: true,
+                            enable: true,
+                            ..Default::default()
+                        },
+                    );
+                    self.casual_sync_wheel(session_id, role_id);
+                }
             }
         }
         self.casual_madogear_seen(session_id);
@@ -2030,14 +2075,17 @@ impl crate::LoopState {
                 ids.iter()
                     .any(|id| int_value(id) == Some(i64::from(req.interaction_id)))
             });
-        let held = self.casual_battle.matches[&instance_id]
+        let Some(match_state) = self.casual_battle.matches.get(&instance_id) else {
+            return true;
+        };
+        let held = match_state
             .player(role.row.id)
             .is_some_and(|player| player.battlefield != 0)
             || role
                 .buffs
                 .iter()
                 .any(|buff| buff.config_id == HOLD_BUFF && buff.expire_ms > crate::now_ms());
-        let code = if self.casual_battle.matches[&instance_id].stage == 0
+        let code = if match_state.stage == 0
             || role.dead
             || role.scene_loading
             || actor.npc() == LARGE_SUPPLIES && !self.casual_supply_available(actor.npc())
@@ -2073,10 +2121,11 @@ impl crate::LoopState {
         uid: i64,
         actor: crate::scripted::SceneActorInstance,
     ) {
-        let group = self.casual_battle.matches[&instance_id]
-            .arena
-            .supply_groups
-            .get(&uid)
+        let group = self
+            .casual_battle
+            .matches
+            .get(&instance_id)
+            .and_then(|match_state| match_state.arena.supply_groups.get(&uid))
             .copied()
             .unwrap_or(0);
         let Some(placement) = self.casual_supply_placement(instance_id, uid) else {
@@ -2089,7 +2138,14 @@ impl crate::LoopState {
         let Some(skill) = pool.choose(&mut rand::thread_rng()).copied() else {
             return;
         };
-        let elapsed = self.casual_battle.matches[&instance_id].elapsed(crate::now_secs() as i64);
+        let Some(elapsed) = self
+            .casual_battle
+            .matches
+            .get(&instance_id)
+            .map(|match_state| match_state.elapsed(crate::now_secs() as i64))
+        else {
+            return;
+        };
         self.casual_remove_supply(instance_id, uid);
         if let Some(match_state) = self.casual_battle.matches.get_mut(&instance_id) {
             match_state.arena.refills.push((
@@ -2112,16 +2168,27 @@ impl crate::LoopState {
                 player.battlefield = skill;
             }
         }
-        let role_id = self.sessions[&session_id].role.as_ref().unwrap().row.id;
-        let until = self.casual_battle.matches[&instance_id].deadline().max(0) as u64 * 1000;
+        let Some(role_id) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+            .map(|role| role.row.id)
+        else {
+            return;
+        };
+        let until = self
+            .casual_battle
+            .matches
+            .get(&instance_id)
+            .map(|match_state| match_state.deadline().max(0) as u64 * 1000)
+            .unwrap_or(0);
         let data = self.world_data.data().clone();
         let now = crate::now_ms();
-        let added = {
-            let role = self
-                .sessions
-                .get_mut(&session_id)
-                .and_then(|session| session.role.as_mut())
-                .unwrap();
+        let added = if let Some(role) = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|session| session.role.as_mut())
+        {
             Some(crate::add_buff(
                 &mut role.buffs,
                 data.as_ref(),
@@ -2134,6 +2201,8 @@ impl crate::LoopState {
                 &mut self.buff_serial,
                 now,
             ))
+        } else {
+            None
         };
         if let Some(change) = added {
             if !change.removed.is_empty() {
@@ -2444,7 +2513,10 @@ impl crate::LoopState {
             .get(&session_id)
             .and_then(|session| session.role.as_ref())?;
         let (instance_id, _) = self.casual_match(session_id)?;
-        let unit = self.casual_battle.matches[&instance_id]
+        let unit = self
+            .casual_battle
+            .matches
+            .get(&instance_id)?
             .arena
             .madogears
             .values()
@@ -2674,9 +2746,10 @@ impl crate::LoopState {
                 role.face = place.face;
                 crate::mark_checkpoint_dirty(role);
             }
-            let scene = self.sessions[&session_id]
-                .role
-                .as_ref()
+            let scene = self
+                .sessions
+                .get(&session_id)
+                .and_then(|session| session.role.as_ref())
                 .map(|role| role.scene)
                 .unwrap_or(SCENE);
             self.broadcast_role(
@@ -2794,12 +2867,18 @@ impl crate::LoopState {
                 );
                 return;
             };
-            let Some(unit) = self
+            let Some((stage, ending, unit)) = self
                 .casual_battle
                 .matches
                 .get(&instance_id)
-                .and_then(|match_state| match_state.arena.madogears.get(&req.npc_uid))
-                .cloned()
+                .and_then(|match_state| {
+                    match_state
+                        .arena
+                        .madogears
+                        .get(&req.npc_uid)
+                        .cloned()
+                        .map(|unit| (match_state.stage, match_state.ending, unit))
+                })
             else {
                 self.send_game(
                     session_id,
@@ -2808,56 +2887,42 @@ impl crate::LoopState {
                 );
                 return;
             };
-            let code = if unit.removed
+            let configured_seat = self
+                .world_data
+                .data()
+                .row("NPCInteractConfig", MADOGEAR_INTERACT)
+                .and_then(|row| {
+                    let status_id = ro3_data::int(row, "_iStatusID");
+                    let valid_status = self
+                        .world_data
+                        .data()
+                        .row("GameplayStatusConfig", status_id)
+                        .is_some_and(|status| ro3_data::int(status, "_iStatusType") == 3);
+                    if !valid_status {
+                        return None;
+                    }
+                    usize::try_from(ro3_data::int(row, "_iStatusLocation") - 1).ok()
+                });
+            let (code, seat) = if unit.removed
                 || unit.camp != camp
                 || role.dead
                 || role.scene_loading
-                || self.casual_battle.matches[&instance_id].stage == 0
-                || self.casual_battle.matches[&instance_id].ending
+                || stage == 0
+                || ending
             {
-                crate::npc::ERROR_NPC_MISSING
-            } else if req.interaction_id != MADOGEAR_INTERACT as i32
-                || !self
-                    .world_data
-                    .data()
-                    .row("NPCInteractConfig", MADOGEAR_INTERACT)
-                    .is_some_and(|row| {
-                        let status_id = ro3_data::int(row, "_iStatusID");
-                        self.world_data
-                            .data()
-                            .row("GameplayStatusConfig", status_id)
-                            .is_some_and(|status| ro3_data::int(status, "_iStatusType") == 3)
-                    })
-            {
-                crate::npc::ERROR_NPC_PARAMETER
-            } else if crate::distance_xz(role.pos, unit.pos) > 7.0 {
-                crate::npc::ERROR_NPC_TOO_FAR
-            } else {
-                let configured_seat = ro3_data::int(
-                    self.world_data
-                        .data()
-                        .row("NPCInteractConfig", MADOGEAR_INTERACT)
-                        .unwrap(),
-                    "_iStatusLocation",
-                ) as usize
-                    - 1;
-                if configured_seat < unit.seats.len() && unit.seats[configured_seat].is_none() {
-                    0
+                (crate::npc::ERROR_NPC_MISSING, usize::MAX)
+            } else if req.interaction_id != MADOGEAR_INTERACT as i32 {
+                (crate::npc::ERROR_NPC_PARAMETER, usize::MAX)
+            } else if let Some(seat) = configured_seat {
+                if crate::distance_xz(role.pos, unit.pos) > 7.0 {
+                    (crate::npc::ERROR_NPC_TOO_FAR, usize::MAX)
+                } else if seat < unit.seats.len() && unit.seats[seat].is_none() {
+                    (0, seat)
                 } else {
-                    crate::npc::ERROR_NPC_PARAMETER
+                    (crate::npc::ERROR_NPC_PARAMETER, usize::MAX)
                 }
-            };
-            let seat = if code == 0 {
-                ro3_data::int(
-                    self.world_data
-                        .data()
-                        .row("NPCInteractConfig", MADOGEAR_INTERACT)
-                        .unwrap(),
-                    "_iStatusLocation",
-                ) as usize
-                    - 1
             } else {
-                usize::MAX
+                (crate::npc::ERROR_NPC_PARAMETER, usize::MAX)
             };
             self.send_game(session_id, crate::npc::INTERACTION, &echo(code));
             if code == 0 {
@@ -3237,10 +3302,10 @@ impl crate::LoopState {
         let Some((instance_id, camp)) = self.casual_match(session_id) else {
             return false;
         };
-        self.casual_battle.matches[&instance_id]
-            .arena
-            .madogears
-            .get(&uid)
+        self.casual_battle
+            .matches
+            .get(&instance_id)
+            .and_then(|match_state| match_state.arena.madogears.get(&uid))
             .is_some_and(|unit| !unit.removed && unit.camp != camp)
     }
 
@@ -3402,7 +3467,9 @@ impl crate::LoopState {
     pub(crate) fn casual_battlefield_landed(&mut self, session_id: u64, skill: i32) -> bool {
         let Some((instance_id, role_id)) =
             self.casual_match(session_id).and_then(|(instance, _)| {
-                self.casual_battle.matches[&instance]
+                self.casual_battle
+                    .matches
+                    .get(&instance)?
                     .players
                     .values()
                     .find(|player| player.session_id == session_id)
@@ -3467,12 +3534,11 @@ impl crate::LoopState {
         };
         let data = self.world_data.data().clone();
         let now = crate::now_ms();
-        let added = {
-            let role = self
-                .sessions
-                .get_mut(&session_id)
-                .and_then(|session| session.role.as_mut())
-                .unwrap();
+        let added = if let Some(role) = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|session| session.role.as_mut())
+        {
             crate::add_buff(
                 &mut role.buffs,
                 data.as_ref(),
@@ -3484,6 +3550,9 @@ impl crate::LoopState {
                 &mut self.buff_serial,
                 now,
             )
+        } else {
+            self.casual_sync_wheel(session_id, role_id);
+            return true;
         };
         if !added.removed.is_empty() {
             self.publish_buff_removed(session_id, &added.removed);
@@ -3501,13 +3570,11 @@ impl crate::LoopState {
         };
         if pulse.0 > 0 && data.row("SkillConfig", i64::from(pulse.0)).is_some() {
             self.casual_battle.effect_serial = self.casual_battle.effect_serial.saturating_add(1);
-            let until_ms = self.sessions[&session_id]
-                .role
-                .as_ref()
-                .unwrap()
-                .buffs
-                .iter()
-                .find(|held| held.config_id == buff)
+            let until_ms = self
+                .sessions
+                .get(&session_id)
+                .and_then(|session| session.role.as_ref())
+                .and_then(|role| role.buffs.iter().find(|held| held.config_id == buff))
                 .map_or(now, |held| held.expire_ms);
             if let Some(match_state) = self.casual_battle.matches.get_mut(&instance_id) {
                 match_state.supply_effects.insert(
@@ -3888,12 +3955,12 @@ impl crate::LoopState {
             self.casual_damage(session_id, damage);
             self.publish_hp_sp(target_session);
             if dead {
-                let revive_at =
-                    now.saturating_add(if self.casual_battle.matches[&instance].stage == 2 {
-                        5_000
-                    } else {
-                        10_000
-                    });
+                let stage = self
+                    .casual_battle
+                    .matches
+                    .get(&instance)
+                    .map_or(0, |match_state| match_state.stage);
+                let revive_at = now.saturating_add(if stage == 2 { 5_000 } else { 10_000 });
                 if let Some(live) = self
                     .sessions
                     .get_mut(&target_session)
@@ -4316,22 +4383,31 @@ impl crate::LoopState {
         else {
             return;
         };
-        if match_state.player(killer_id).map(|player| player.camp)
-            == match_state.player(victim_id).map(|player| player.camp)
-        {
+        let Some((victim_camp, killer_camp)) = match_state
+            .player(victim_id)
+            .zip(match_state.player(killer_id))
+            .map(|(victim, killer)| (victim.camp, killer.camp))
+        else {
+            return;
+        };
+        if killer_camp == victim_camp {
             return;
         }
-        let victim_camp = match_state.player(victim_id).unwrap().camp;
         let assistants = match_state
             .player(victim_id)
-            .unwrap()
-            .hit_by
-            .iter()
-            .filter(|(role, at)| **role != killer_id && now.saturating_sub(**at) <= 10)
-            .filter_map(|(role, _)| match_state.player(*role).map(|player| (*role, player.camp)))
-            .filter(|(_, camp)| *camp != victim_camp)
-            .map(|(role, _)| role)
-            .collect::<Vec<_>>();
+            .map(|victim| {
+                victim
+                    .hit_by
+                    .iter()
+                    .filter(|(role, at)| **role != killer_id && now.saturating_sub(**at) <= 10)
+                    .filter_map(|(role, _)| {
+                        match_state.player(*role).map(|player| (*role, player.camp))
+                    })
+                    .filter(|(_, camp)| *camp != victim_camp)
+                    .map(|(role, _)| role)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let revive_seconds = if match_state.stage == 2 {
             REVIVE_SECONDS / 2
         } else {
@@ -4355,7 +4431,6 @@ impl crate::LoopState {
             }
         }
         let factor = if match_state.stage == 2 { 2 } else { 1 };
-        let killer_camp = match_state.player(killer_id).unwrap().camp;
         match_state
             .camp_score
             .entry(killer_camp)
@@ -4709,17 +4784,26 @@ impl crate::LoopState {
                 }
                 self.broadcast_casual_base(instance_id);
             }
-            let ending = self
+            let Some((ending, frozen, retry_at, settled, deadline)) = self
                 .casual_battle
                 .matches
                 .get(&instance_id)
-                .is_some_and(|match_state| match_state.ending);
+                .map(|match_state| {
+                    (
+                        match_state.ending,
+                        match_state.frozen.is_none(),
+                        match_state.retry_at,
+                        match_state.settled,
+                        match_state.deadline(),
+                    )
+                })
+            else {
+                continue;
+            };
             if ending {
-                let frozen = self.casual_battle.matches[&instance_id].frozen.is_none();
-                let retry_at = self.casual_battle.matches[&instance_id].retry_at;
                 if frozen {
                     self.finish_casual_match(instance_id).await;
-                } else if !self.casual_battle.matches[&instance_id].settled && now >= retry_at {
+                } else if !settled && now >= retry_at {
                     if let Err(error) = self.freeze_casual_match(instance_id).await {
                         let failures = self
                             .casual_battle
@@ -4735,18 +4819,19 @@ impl crate::LoopState {
                         warn!(instance_id, failures, %error, "Mock Battle settlement retry scheduled");
                     }
                 }
-                if self.casual_battle.matches[&instance_id].settled
-                    && now >= self.casual_battle.matches[&instance_id].exit_at
+                if self
+                    .casual_battle
+                    .matches
+                    .get(&instance_id)
+                    .is_some_and(|match_state| match_state.settled && now >= match_state.exit_at)
                 {
                     self.eject_casual_match(instance_id).await;
                 }
+            } else if now >= deadline {
+                self.request_casual_end(instance_id);
             } else {
-                if now >= self.casual_battle.matches[&instance_id].deadline() {
-                    self.request_casual_end(instance_id);
-                } else {
-                    self.casual_revive_tick(instance_id, now);
-                    self.casual_arena_tick(instance_id, now);
-                }
+                self.casual_revive_tick(instance_id, now);
+                self.casual_arena_tick(instance_id, now);
             }
         }
     }
@@ -5409,19 +5494,30 @@ impl crate::LoopState {
                         if error != 0 {
                             break;
                         }
-                        let member_role = self.sessions[&member_session].role.as_ref().unwrap();
+                        let Some(member_role) = self
+                            .sessions
+                            .get(&member_session)
+                            .and_then(|session| session.role.as_ref())
+                        else {
+                            error = crate::party::ERROR_PLAYER_OFFLINE;
+                            break;
+                        };
                         members.push((member_session, member_role.row.id));
                     }
                 }
             }
         }
         if error == 0 {
-            self.casual_battle.next_id = self.casual_battle.next_id.saturating_add(1);
-            self.casual_battle.groups.push(Group {
-                id: self.casual_battle.next_id,
-                members: members.clone(),
-                window_start: window.as_ref().unwrap().start,
-            });
+            if let Some(window) = window.as_ref() {
+                self.casual_battle.next_id = self.casual_battle.next_id.saturating_add(1);
+                self.casual_battle.groups.push(Group {
+                    id: self.casual_battle.next_id,
+                    members: members.clone(),
+                    window_start: window.start,
+                });
+            } else {
+                error = crate::ERROR_UNKNOWN;
+            }
         }
         self.send_game(
             session_id,
@@ -5512,17 +5608,23 @@ impl crate::LoopState {
         self.casual_battle.last_phase = Some(phase);
         let sessions = self.sessions.keys().copied().collect::<Vec<_>>();
         for session_id in sessions {
-            if self.sessions[&session_id].role.is_some() {
+            if self
+                .sessions
+                .get(&session_id)
+                .is_some_and(|session| session.role.is_some())
+            {
                 self.send_casual_phase_sync(session_id);
             }
         }
-        if window
+        if let Some(start) = window
             .as_ref()
-            .is_some_and(|window| window.state == "Battling")
-            && self.casual_battle.formed_window != window.as_ref().unwrap().start
+            .filter(|window| {
+                window.state == "Battling" && self.casual_battle.formed_window != window.start
+            })
+            .map(|window| window.start)
         {
-            self.casual_battle.formed_window = window.as_ref().unwrap().start;
-            Box::pin(self.form_casual_matches(window.as_ref().unwrap().start)).await;
+            self.casual_battle.formed_window = start;
+            Box::pin(self.form_casual_matches(start)).await;
         } else if window
             .as_ref()
             .is_none_or(|window| window.state != "Matching" && window.state != "Battling")
@@ -5600,7 +5702,16 @@ impl crate::LoopState {
         let now = crate::now_secs() as i64;
         let mut players = BTreeMap::new();
         for (session, role) in &members {
-            let live = self.sessions.get(session).unwrap().role.as_ref().unwrap();
+            let Some(live) = self
+                .sessions
+                .get(session)
+                .and_then(|session| session.role.as_ref())
+            else {
+                continue;
+            };
+            let Some(&camp) = camps.get(role) else {
+                continue;
+            };
             players.insert(
                 *role,
                 Player {
@@ -5608,7 +5719,7 @@ impl crate::LoopState {
                     role_id: *role,
                     name: live.row.name.clone(),
                     career: live.row.career,
-                    camp: camps[role],
+                    camp,
                     ..Default::default()
                 },
             );

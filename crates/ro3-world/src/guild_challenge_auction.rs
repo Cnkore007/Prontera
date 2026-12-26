@@ -895,18 +895,33 @@ impl crate::LoopState {
                     lot.src_type = world_tab(self.world_data.data());
                     lot.state = 1;
                     let (start, end) = self.world_auction_window(now);
-                    let cfg = self
+                    let Some((price, raise, fixed_price, currency)) = self
                         .world_data
                         .data()
                         .row("AuctionConfig", i64::from(lot.entry))
-                        .unwrap();
+                        .map(|cfg| {
+                            (
+                                int(cfg, "_iAuctionPrice"),
+                                int(cfg, "_iBaseRaisePrice"),
+                                int(cfg, "_iSellPrice"),
+                                int(cfg, "_iCurrency") as i32,
+                            )
+                        })
+                    else {
+                        warn!(
+                            lot = lot.id,
+                            entry = lot.entry,
+                            "Guild Challenge auction transfer skipped: missing AuctionConfig"
+                        );
+                        continue;
+                    };
                     lot.start = start;
                     lot.end = end;
-                    lot.price = int(cfg, "_iAuctionPrice");
-                    lot.raise = int(cfg, "_iBaseRaisePrice");
-                    lot.fixed_price = int(cfg, "_iSellPrice");
+                    lot.price = price;
+                    lot.raise = raise;
+                    lot.fixed_price = fixed_price;
                     lot.max_price = lot.fixed_price;
-                    lot.currency = int(cfg, "_iCurrency") as i32;
+                    lot.currency = currency;
                     lot.reserve = 0;
                     lot.last_bidding_time = 0;
                     lot.joined.clear();
@@ -2663,12 +2678,14 @@ impl crate::LoopState {
             lot.state = 2;
         }
         lot.revision = lot.revision.saturating_add(1);
-        let expected = self
+        let Some(expected) = self
             .roles
             .guild_challenge_auction_lot(auction_id)
             .await
             .map_err(|error| error.to_string())?
-            .unwrap();
+        else {
+            return Ok(());
+        };
         self.roles
             .advance_guild_challenge_auction(expected, lot.clone())
             .await
@@ -2827,12 +2844,12 @@ impl crate::LoopState {
                 .pause_guild_challenge_auction_prebuys(role_id, true)
                 .await
                 .map_err(|error| error.to_string())?;
-            let guild_id = self.sessions[&session_id]
-                .role
-                .as_ref()
-                .unwrap()
-                .row
-                .guild_id;
+            let guild_id = self
+                .sessions
+                .get(&session_id)
+                .and_then(|session| session.role.as_ref())
+                .map(|role| role.row.guild_id)
+                .unwrap_or(0);
             let mut auto = if guild_id > 0 {
                 self.roles
                     .guild_challenge_auction_lots(guild_id)

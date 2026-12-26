@@ -127,11 +127,10 @@ fn targets(row: &serde_json::Value) -> Vec<Vec<i64>> {
         .map(|values| {
             values
                 .iter()
-                .filter(|target| target.as_array().is_some_and(|target| !target.is_empty()))
+                .filter_map(serde_json::Value::as_array)
+                .filter(|target| !target.is_empty())
                 .map(|target| {
                     target
-                        .as_array()
-                        .unwrap()
                         .iter()
                         .map(|value| int_value(value).unwrap_or(0))
                         .collect()

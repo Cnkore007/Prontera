@@ -210,12 +210,9 @@ fn repair_career(state: &LoopState, role: &RoleInWorld, appearance: &mut Appeara
             || career_row(state.world_data.data(), pendant)
                 .is_none_or(|row| int(row, "_iType") != 1))
     {
-        appearance
-            .career_special
-            .pendant_slot
-            .as_mut()
-            .unwrap()
-            .cart_remould_cfg = 0;
+        if let Some(slot) = appearance.career_special.pendant_slot.as_mut() {
+            slot.cart_remould_cfg = 0;
+        }
         changed = true;
     }
     let mount = appearance
@@ -228,12 +225,9 @@ fn repair_career(state: &LoopState, role: &RoleInWorld, appearance: &mut Appeara
         && (career_entitlement(state, role, mount) != 0
             || career_row(state.world_data.data(), mount).is_none_or(|row| int(row, "_iType") != 2))
     {
-        appearance
-            .career_special
-            .mounts_slot
-            .as_mut()
-            .unwrap()
-            .cart_remould_cfg = 0;
+        if let Some(slot) = appearance.career_special.mounts_slot.as_mut() {
+            slot.cart_remould_cfg = 0;
+        }
         changed = true;
     }
     changed
@@ -325,14 +319,12 @@ async fn career_lease(state: &mut LoopState, session_id: u64, body: &[u8]) {
         if kind == 1 {
             next.career_special
                 .pendant_slot
-                .as_mut()
-                .unwrap()
+                .get_or_insert_with(Default::default)
                 .cart_remould_cfg = id;
         } else {
             next.career_special
                 .mounts_slot
-                .as_mut()
-                .unwrap()
+                .get_or_insert_with(Default::default)
                 .cart_remould_cfg = id;
             next.mounts.mount_ids.insert(
                 BATTLE_SLOT,
@@ -398,17 +390,13 @@ async fn career_cancel(state: &mut LoopState, session_id: u64, body: &[u8]) {
     if error == 0 {
         let mut next = role.appearance.clone();
         if kind == 1 {
-            next.career_special
-                .pendant_slot
-                .as_mut()
-                .unwrap()
-                .cart_remould_cfg = 0;
+            if let Some(slot) = next.career_special.pendant_slot.as_mut() {
+                slot.cart_remould_cfg = 0;
+            }
         } else {
-            next.career_special
-                .mounts_slot
-                .as_mut()
-                .unwrap()
-                .cart_remould_cfg = 0;
+            if let Some(slot) = next.career_special.mounts_slot.as_mut() {
+                slot.cart_remould_cfg = 0;
+            }
             if next
                 .mounts
                 .mount_ids
@@ -1118,26 +1106,31 @@ async fn use_attr(state: &mut LoopState, session_id: u64, body: &[u8]) {
         now,
     );
     if error == 0 {
-        let slot = int(
-            appearance_row(data, request.appearance_id).unwrap(),
-            "_iType",
-        ) as i32;
-        let mut next = role.appearance.clone();
-        next.wardrobe
-            .cur_use_appearance_attrs
-            .insert(slot, request.appearance_id);
-        error = commit_state(
-            state,
-            &role,
-            role.appearance.clone(),
-            next,
-            Vec::new(),
-            "use-attr",
-        )
-        .await
-        .map_or(ERROR_CONFLICT, |_| 0);
-        if error == 0 {
-            sync(state, session_id).await;
+        if let Some(row) = appearance_row(data, request.appearance_id) {
+            let slot = int(row, "_iType") as i32;
+            let mut next = role.appearance.clone();
+            next.wardrobe
+                .cur_use_appearance_attrs
+                .insert(slot, request.appearance_id);
+            error = commit_state(
+                state,
+                &role,
+                role.appearance.clone(),
+                next,
+                Vec::new(),
+                "use-attr",
+            )
+            .await
+            .map_or(ERROR_CONFLICT, |_| 0);
+            if error == 0 {
+                sync(state, session_id).await;
+            }
+        } else {
+            warn!(
+                appearance_id = request.appearance_id,
+                "appearance config missing after validation"
+            );
+            error = ERROR_PARAMETER;
         }
     }
     state.send_game(
@@ -1233,59 +1226,45 @@ async fn apply_plan(state: &mut LoopState, session_id: u64, body: &[u8]) {
     };
     let data = state.world_data.data();
     let now = crate::now_ms() as i64;
-    let mut error = if !(0..5).contains(&request.index)
-        || !role
-            .appearance
-            .wardrobe
-            .appearance_plans
-            .contains_key(&request.index)
-    {
-        ERROR_PARAMETER
-    } else {
-        0
+    let plan = (0..5)
+        .contains(&request.index)
+        .then(|| role.appearance.wardrobe.appearance_plans.get(&request.index))
+        .flatten();
+    let mut error = match plan {
+        None => ERROR_PARAMETER,
+        Some(plan) if !plan.is_unlock => ERROR_FEATURE,
+        Some(plan) => validate_map(data, &role, &role.appearance, &plan.appearances, now),
     };
     if error == 0 {
-        let plan = role
-            .appearance
-            .wardrobe
-            .appearance_plans
-            .get(&request.index)
-            .unwrap();
-        if !plan.is_unlock {
-            error = ERROR_FEATURE;
-        } else {
-            error = validate_map(data, &role, &role.appearance, &plan.appearances, now);
-        }
-    }
-    if error == 0 {
-        let mut next = role.appearance.clone();
-        next.wardrobe.cur_use_appearances = role.appearance.wardrobe.appearance_plans
-            [&request.index]
-            .appearances
-            .iter()
-            .filter(|(_, id)| **id != 0)
-            .map(|(slot, id)| (*slot, *id))
-            .collect();
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            next.wardrobe.cur_use_appearances.entry(HAIR_SLOT)
-        {
-            if let Some(hair) = role.appearance.wardrobe.cur_use_appearances.get(&HAIR_SLOT) {
-                entry.insert(*hair);
+        if let Some(plan) = plan {
+            let mut next = role.appearance.clone();
+            next.wardrobe.cur_use_appearances = plan
+                .appearances
+                .iter()
+                .filter(|(_, id)| **id != 0)
+                .map(|(slot, id)| (*slot, *id))
+                .collect();
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                next.wardrobe.cur_use_appearances.entry(HAIR_SLOT)
+            {
+                if let Some(hair) = role.appearance.wardrobe.cur_use_appearances.get(&HAIR_SLOT) {
+                    entry.insert(*hair);
+                }
             }
-        }
-        error = commit_state(
-            state,
-            &role,
-            role.appearance.clone(),
-            next,
-            Vec::new(),
-            "apply-plan",
-        )
-        .await
-        .map_or(ERROR_CONFLICT, |_| 0);
-        if error == 0 {
-            sync(state, session_id).await;
-            publish_entity(state, session_id, true).await;
+            error = commit_state(
+                state,
+                &role,
+                role.appearance.clone(),
+                next,
+                Vec::new(),
+                "apply-plan",
+            )
+            .await
+            .map_or(ERROR_CONFLICT, |_| 0);
+            if error == 0 {
+                sync(state, session_id).await;
+                publish_entity(state, session_id, true).await;
+            }
         }
     }
     state.send_game(

@@ -1887,12 +1887,12 @@ impl MachineSite {
             return refused(ERROR_FEATURE_UNAVAILABLE);
         }
         let item = guild.prepay.get(&role).copied().unwrap_or(0);
-        let cannon = config.cannon_for_item(item).cloned();
-        if cannon.is_none() || pos.is_none() || guild.building.contains_key(&role) {
+        let (Some(cannon), Some(pos)) = (config.cannon_for_item(item).cloned(), pos) else {
+            return refused(ERROR_PARAMETER);
+        };
+        if guild.building.contains_key(&role) {
             return refused(ERROR_PARAMETER);
         }
-        let cannon = cannon.unwrap();
-        let pos = pos.unwrap();
         let code = self.check_cannon_place(ctx, &actor, &cannon, pos, nav_walkable);
         if code != 0 {
             return refused(code);

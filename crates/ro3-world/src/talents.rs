@@ -398,7 +398,10 @@ pub(crate) fn upgrade(
     if !tree_open(data, role, start, tree, total)
         || total < int(node, "_iNeedLevel")
         || !(int(node, "_iIsStartPoint") == 1
-            || has_parent_ready(data, &nodes, next_talents.plan.get(&active).unwrap(), id))
+            || next_talents
+                .plan
+                .get(&active)
+                .is_some_and(|plan| has_parent_ready(data, &nodes, plan, id)))
     {
         return Err(ERROR_LOCKED);
     }
@@ -410,7 +413,7 @@ pub(crate) fn upgrade(
         &mut currency,
         effect.get("_kCosts").unwrap_or(&serde_json::Value::Null),
     )?;
-    let plan = next_talents.plan.get_mut(&active).unwrap();
+    let plan = next_talents.plan.get_mut(&active).ok_or(ERROR_INVALID)?;
     plan.talent_nodes.insert(
         id,
         DbSeasonTalentNode {

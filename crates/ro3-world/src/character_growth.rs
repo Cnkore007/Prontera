@@ -169,12 +169,14 @@ fn piece(data: &GameData, id: i32, star: i32, progress: i32) -> Vec<(i32, i64)> 
     star_row(data, id, star, progress)
         .and_then(|row| row.get("_kPiece"))
         .and_then(serde_json::Value::as_array)
-        .filter(|pair| {
-            pair.len() == 2
-                && pair[0].as_i64().is_some_and(|id| id > 0)
-                && pair[1].as_i64().is_some_and(|count| count > 0)
+        .and_then(|pair| {
+            let [entry, count] = pair.as_slice() else {
+                return None;
+            };
+            let entry = entry.as_i64().filter(|id| *id > 0)?;
+            let count = count.as_i64().filter(|count| *count > 0)?;
+            Some(vec![(entry as i32, count)])
         })
-        .map(|pair| vec![(pair[0].as_i64().unwrap() as i32, pair[1].as_i64().unwrap())])
         .unwrap_or_default()
 }
 
@@ -579,24 +581,15 @@ fn normalize_schemes(_data: &GameData, growth: &mut CharacterGrowthState) -> boo
         changed = true;
     }
     for index in 0..5 {
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            growth.totems.totem_plans.entry(index)
-        {
-            entry.insert(TotemPlan::default());
+        let plan = growth.totems.totem_plans.entry(index).or_insert_with(|| {
             changed = true;
-        }
+            TotemPlan::default()
+        });
         for slot in 1..=3 {
-            if let std::collections::hash_map::Entry::Vacant(entry) = growth
-                .totems
-                .totem_plans
-                .get_mut(&index)
-                .unwrap()
-                .set_up_totem
-                .entry(slot)
-            {
-                entry.insert(0);
+            plan.set_up_totem.entry(slot).or_insert_with(|| {
                 changed = true;
-            }
+                0
+            });
         }
     }
     if !growth
@@ -942,7 +935,20 @@ async fn totem_refine(state: &mut LoopState, session_id: u64, body: &[u8]) {
     }
     let mut cost = Vec::new();
     if error == 0 {
-        let item = item.unwrap();
+        let Some(item) = item else {
+            warn!(guid = request.totem_guid, "totem missing after validation");
+            state.send_game(
+                session_id,
+                TOTEM_REFINE,
+                &RefineTotemAttrResp {
+                    result: ERROR_TOTEM,
+                    totem_pos: request.totem_pos,
+                    totem_guid: request.totem_guid,
+                    attr_id: request.attr_id,
+                },
+            );
+            return;
+        };
         let (material, count) = if request.attr_id == 0 {
             let values = public_rows(data, "TotemRefineAttrItem");
             (
@@ -1064,7 +1070,20 @@ async fn totem_learn(state: &mut LoopState, session_id: u64, body: &[u8]) {
         error = ERROR_TOTEM_MISMATCH;
     }
     if error == 0 {
-        let item = item.unwrap();
+        let Some(item) = item else {
+            warn!(guid = request.totem_guid, "totem missing after validation");
+            state.send_game(
+                session_id,
+                TOTEM_LEARN,
+                &RefineTotemSkillResp {
+                    result: ERROR_TOTEM,
+                    totem_pos: request.totem_pos,
+                    totem_guid: request.totem_guid,
+                    skill_book_guid: request.skill_book_guid,
+                },
+            );
+            return;
+        };
         let book = role
             .items
             .iter()
@@ -1151,20 +1170,26 @@ async fn totem_learn(state: &mut LoopState, session_id: u64, body: &[u8]) {
                 error = ERROR_TOTEM_SKILL;
             }
             if error == 0 {
-                let mut next = item.clone();
-                write_totem_skills(&mut next.attrs, skills.into_iter().map(i64::from).collect());
-                let mut consumed = book.clone().unwrap();
-                consumed.stack = 0;
-                error = commit_scheme(
-                    state,
-                    session_id,
-                    &role,
-                    role.growth.clone(),
-                    Vec::new(),
-                    Vec::new(),
-                    vec![next, consumed],
-                )
-                .await;
+                if let Some(mut consumed) = book.clone() {
+                    let mut next = item.clone();
+                    write_totem_skills(
+                        &mut next.attrs,
+                        skills.into_iter().map(i64::from).collect(),
+                    );
+                    consumed.stack = 0;
+                    error = commit_scheme(
+                        state,
+                        session_id,
+                        &role,
+                        role.growth.clone(),
+                        Vec::new(),
+                        Vec::new(),
+                        vec![next, consumed],
+                    )
+                    .await;
+                } else {
+                    error = ERROR_ITEM_MISSING;
+                }
             }
         }
     }
@@ -1295,11 +1320,8 @@ async fn totem_setup(state: &mut LoopState, session_id: u64, body: &[u8]) {
     };
     if error == 0 {
         let mut growth = role.growth.clone();
-        let plan = growth
-            .totems
-            .totem_plans
-            .get_mut(&growth.totems.current_plan)
-            .unwrap();
+        let current_plan = growth.totems.current_plan;
+        let plan = growth.totems.totem_plans.entry(current_plan).or_default();
         let old = plan
             .set_up_totem
             .get(&request.totem_pos)
@@ -1629,10 +1651,25 @@ async fn totem_combine(state: &mut LoopState, session_id: u64, body: &[u8]) {
             error = ERROR_TOTEM_COMBINE;
         }
         if error == 0 {
-            let left = totem_item(&role, data, request.left_totem_guid).unwrap();
-            let right = totem_item(&role, data, request.right_totem_guid).unwrap();
-            let left_config = data.row("TotemConfig", i64::from(left.entry)).unwrap();
-            let right_config = data.row("TotemConfig", i64::from(right.entry)).unwrap();
+            let Some((left, right, left_config, right_config)) =
+                totem_item(&role, data, request.left_totem_guid)
+                    .zip(totem_item(&role, data, request.right_totem_guid))
+                    .and_then(|(left, right)| {
+                        let left_config = data.row("TotemConfig", i64::from(left.entry))?;
+                        let right_config = data.row("TotemConfig", i64::from(right.entry))?;
+                        Some((left, right, left_config, right_config))
+                    })
+            else {
+                state.send_game(
+                    session_id,
+                    TOTEM_COMBINE,
+                    &CombineTotemResp {
+                        result: ERROR_TOTEM,
+                        new_totem_guid: 0,
+                    },
+                );
+                return;
+            };
             if int(left_config, "_iIfCompose") != 0 || int(right_config, "_iIfCompose") != 0 {
                 error = ERROR_TOTEM_COMBINE;
             } else {
@@ -1745,34 +1782,38 @@ async fn totem_combine(state: &mut LoopState, session_id: u64, body: &[u8]) {
         }
     }
     let new_guid = if error == 0 {
-        let output = output.clone().unwrap();
-        error = commit_growth_with_updates(
-            state,
-            &role,
-            role.growth.clone(),
-            Vec::new(),
-            Vec::new(),
-            consumed,
-            vec![output.clone()],
-        )
-        .await
-        .map_or_else(commit_error, |_| 0);
-        if error == 0 {
-            state.send_items_sync(session_id).await;
-            sync_schemes(state, session_id).await;
-            state.rebuild_player_properties(session_id);
-            state
-                .sessions
-                .get(&session_id)
-                .and_then(|session| session.role.as_ref())
-                .and_then(|role| {
-                    role.items
-                        .iter()
-                        .find(|item| item.entry == output.entry)
-                        .map(|item| item.guid)
-                })
-                .unwrap_or(0)
+        if let Some(output) = output.clone() {
+            error = commit_growth_with_updates(
+                state,
+                &role,
+                role.growth.clone(),
+                Vec::new(),
+                Vec::new(),
+                consumed,
+                vec![output.clone()],
+            )
+            .await
+            .map_or_else(commit_error, |_| 0);
+            if error == 0 {
+                state.send_items_sync(session_id).await;
+                sync_schemes(state, session_id).await;
+                state.rebuild_player_properties(session_id);
+                state
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|session| session.role.as_ref())
+                    .and_then(|role| {
+                        role.items
+                            .iter()
+                            .find(|item| item.entry == output.entry)
+                            .map(|item| item.guid)
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            }
         } else {
+            error = ERROR_TOTEM_COMBINE;
             0
         }
     } else {
@@ -1843,8 +1884,12 @@ async fn totem_appraise(state: &mut LoopState, session_id: u64, body: &[u8]) {
             error = ERROR_APPRAISE;
             break;
         }
+        let Some(attrs) = totem_attributes(data, item.entry, true) else {
+            error = ERROR_TOTEM;
+            break;
+        };
         let mut next = item.clone();
-        next.attrs = totem_attributes(data, item.entry, true).unwrap();
+        next.attrs = attrs;
         updates.push(next);
     }
     if error == 0 {
@@ -1956,22 +2001,21 @@ async fn totem_rename_plan(state: &mut LoopState, session_id: u64, body: &[u8]) 
     };
     if error == 0 {
         let mut growth = role.growth.clone();
-        growth
-            .totems
-            .totem_plans
-            .get_mut(&request.target_index)
-            .unwrap()
-            .plan_name = request.name;
-        error = commit_scheme(
-            state,
-            session_id,
-            &role,
-            growth,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        )
-        .await;
+        if let Some(plan) = growth.totems.totem_plans.get_mut(&request.target_index) {
+            plan.plan_name = request.name;
+            error = commit_scheme(
+                state,
+                session_id,
+                &role,
+                growth,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .await;
+        } else {
+            error = ERROR_TOTEM_PLAN;
+        }
     }
     state.send_game(
         session_id,
@@ -1993,11 +2037,8 @@ async fn totem_swap(state: &mut LoopState, session_id: u64, body: &[u8]) {
     };
     let data = state.world_data.data();
     let mut growth = role.growth.clone();
-    let plan = growth
-        .totems
-        .totem_plans
-        .get_mut(&growth.totems.current_plan)
-        .unwrap();
+    let current_plan = growth.totems.current_plan;
+    let plan = growth.totems.totem_plans.entry(current_plan).or_default();
     let from = plan
         .set_up_totem
         .iter()
@@ -2073,10 +2114,16 @@ async fn emblem_setup(state: &mut LoopState, session_id: u64, body: &[u8]) {
         ERROR_EMBLEM_SLOT
     } else if emblem_item(&role, data, request.emblem_guid).is_none() {
         ERROR_EMBLEM
-    } else if role.growth.emblems.emble_plans[&role.growth.emblems.current_plan]
-        .set_up_emblem
-        .values()
-        .any(|guid| *guid == request.emblem_guid)
+    } else if role
+        .growth
+        .emblems
+        .emble_plans
+        .get(&role.growth.emblems.current_plan)
+        .is_some_and(|plan| {
+            plan.set_up_emblem
+                .values()
+                .any(|guid| *guid == request.emblem_guid)
+        })
     {
         ERROR_EMBLEM_DEPLOYED
     } else {
@@ -2084,11 +2131,8 @@ async fn emblem_setup(state: &mut LoopState, session_id: u64, body: &[u8]) {
     };
     if error == 0 {
         let mut growth = role.growth.clone();
-        let plan = growth
-            .emblems
-            .emble_plans
-            .get_mut(&growth.emblems.current_plan)
-            .unwrap();
+        let current_plan = growth.emblems.current_plan;
+        let plan = growth.emblems.emble_plans.entry(current_plan).or_default();
         let old = plan
             .set_up_emblem
             .get(&request.emblem_pos)
@@ -2144,11 +2188,8 @@ async fn emblem_setdown(state: &mut LoopState, session_id: u64, body: &[u8]) {
         return;
     };
     let mut growth = role.growth.clone();
-    let plan = growth
-        .emblems
-        .emble_plans
-        .get_mut(&growth.emblems.current_plan)
-        .unwrap();
+    let current_plan = growth.emblems.current_plan;
+    let plan = growth.emblems.emble_plans.entry(current_plan).or_default();
     let guid = plan
         .set_up_emblem
         .get(&request.emblem_pos)
@@ -2384,7 +2425,7 @@ pub(crate) fn ensure_emblem_attributes(data: &GameData, item: &mut ro3_db::ItemR
             }
         }
     }
-    let level = item.attrs[&1001];
+    let level = item.attrs.get(&1001).copied().unwrap_or(0);
     add_emblem_marks(data, &mut item.attrs, item.entry, level);
     add_emblem_subattributes(data, &mut item.attrs, item.entry, level);
 }
@@ -2459,7 +2500,11 @@ fn add_emblem_subattributes(
         })
         .count() as i32;
     let mut used = (0..existing)
-        .filter_map(|index| data.row("EmblemSubAttriGroupConfig", attrs[&(1051 + index)]))
+        .filter_map(|index| {
+            attrs
+                .get(&(1051 + index))
+                .and_then(|id| data.row("EmblemSubAttriGroupConfig", *id))
+        })
         .map(|row| int(row, "_iSubAttriID"))
         .collect::<BTreeSet<_>>();
     while i64::from(existing) < wanted.min(20) {
@@ -2581,22 +2626,21 @@ async fn emblem_rename_plan(state: &mut LoopState, session_id: u64, body: &[u8])
     };
     if error == 0 {
         let mut growth = role.growth.clone();
-        growth
-            .emblems
-            .emble_plans
-            .get_mut(&request.target_index)
-            .unwrap()
-            .plan_name = request.name;
-        error = commit_scheme(
-            state,
-            session_id,
-            &role,
-            growth,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        )
-        .await;
+        if let Some(plan) = growth.emblems.emble_plans.get_mut(&request.target_index) {
+            plan.plan_name = request.name;
+            error = commit_scheme(
+                state,
+                session_id,
+                &role,
+                growth,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .await;
+        } else {
+            error = ERROR_NAME;
+        }
     }
     state.send_game(
         session_id,
@@ -2667,8 +2711,7 @@ fn paragon_groups(data: &GameData, growth: &CharacterGrowthState) -> Vec<i32> {
         .collect::<BTreeSet<_>>();
     let mut active = Vec::new();
     for group in groups {
-        if !active.is_empty() {
-            let previous = active.last().unwrap();
+        if let Some(previous) = active.last() {
             let completed = nodes
                 .values()
                 .filter(|(node_group, _, _)| node_group == previous)
@@ -3245,7 +3288,9 @@ async fn paragon_install(state: &mut LoopState, session_id: u64, body: &[u8]) {
     let mut error = if paragon_gate(state, &role) != 0 {
         ERROR_FEATURE
     } else if !valid
-        || !paragon_groups(data, &role.growth).contains(&nodes[&request.slot].0)
+        || nodes
+            .get(&request.slot)
+            .is_none_or(|(group, _, _)| !paragon_groups(data, &role.growth).contains(group))
         || role
             .growth
             .paragon
@@ -3378,12 +3423,9 @@ async fn paragon_remove(state: &mut LoopState, session_id: u64, body: &[u8]) {
         return;
     };
     let mut growth = role.growth.clone();
-    growth
-        .paragon
-        .runegroup
-        .get_mut(&request.slot_id)
-        .unwrap()
-        .rune = None;
+    if let Some(entry) = growth.paragon.runegroup.get_mut(&request.slot_id) {
+        entry.rune = None;
+    }
     let error = commit_paragon(
         state,
         session_id,
@@ -3664,7 +3706,20 @@ async fn pet_level(state: &mut LoopState, session_id: u64, body: &[u8]) {
     let mut costs = Vec::new();
     let mut level_exp = 0;
     if error == 0 {
-        let current = pet.as_mut().unwrap();
+        let Some(current) = pet.as_mut() else {
+            state.send_game(
+                session_id,
+                PET_LEVEL,
+                &PetLvUpResp {
+                    result: ERROR_PARAMETER,
+                    e_type: request.e_type,
+                    pet_id: request.pet_id,
+                    new_level: 0,
+                    level_exp: 0,
+                },
+            );
+            return;
+        };
         if let Some((level, mut need)) = book_need(data, current, count) {
             for (entry, exp) in BOOKS {
                 if need <= 0 {
@@ -3704,16 +3759,17 @@ async fn pet_level(state: &mut LoopState, session_id: u64, body: &[u8]) {
                 .and_modify(|spent| *spent += count)
                 .or_insert(*count);
         }
-        growth
-            .pets
-            .list_pet
-            .insert(request.pet_id, pet.clone().unwrap());
-        error = commit_growth(state, &role, growth, costs, Vec::new())
-            .await
-            .map_or_else(commit_error, |_| 0);
-        if error == 0 {
-            state.send_items_sync(session_id).await;
-            sync(state, session_id).await;
+        if let Some(updated_pet) = pet.clone() {
+            growth.pets.list_pet.insert(request.pet_id, updated_pet);
+            error = commit_growth(state, &role, growth, costs, Vec::new())
+                .await
+                .map_or_else(commit_error, |_| 0);
+            if error == 0 {
+                state.send_items_sync(session_id).await;
+                sync(state, session_id).await;
+            }
+        } else {
+            error = ERROR_PARAMETER;
         }
     }
     state.send_game(
@@ -3949,11 +4005,13 @@ async fn pet_lineup(state: &mut LoopState, session_id: u64, body: &[u8]) {
             return;
         }
     }
-    let role = state
+    let Some(role) = state
         .sessions
         .get(&session_id)
         .and_then(|session| session.role.clone())
-        .unwrap();
+    else {
+        return;
+    };
     let pets = &role.growth.pets;
     let plan_index = pets.current_plan;
     let source = request.source;
@@ -4009,19 +4067,19 @@ async fn pet_lineup(state: &mut LoopState, session_id: u64, body: &[u8]) {
                 .unwrap_or(0)
         };
         if source != 0 {
-            slots_mut(&mut growth.pets, source)
-                .unwrap()
-                .remove(&request.source_slot_index);
+            if let Some(map) = slots_mut(&mut growth.pets, source) {
+                map.remove(&request.source_slot_index);
+            }
         }
         if target != 0 {
-            slots_mut(&mut growth.pets, target)
-                .unwrap()
-                .insert(request.target_slot_index, request.pet_id);
+            if let Some(map) = slots_mut(&mut growth.pets, target) {
+                map.insert(request.target_slot_index, request.pet_id);
+            }
         }
         if displaced != 0 && source != 0 {
-            slots_mut(&mut growth.pets, source)
-                .unwrap()
-                .insert(request.source_slot_index, displaced);
+            if let Some(map) = slots_mut(&mut growth.pets, source) {
+                map.insert(request.source_slot_index, displaced);
+            }
         }
         error = commit_growth(state, &role, growth, Vec::new(), Vec::new())
             .await
@@ -4030,22 +4088,21 @@ async fn pet_lineup(state: &mut LoopState, session_id: u64, body: &[u8]) {
             sync(state, session_id).await;
         }
     }
-    let pets = &state
+    let (set_up_pets, support_pets) = state
         .sessions
         .get(&session_id)
         .and_then(|session| session.role.as_ref())
-        .unwrap()
-        .growth
-        .pets;
-    let plan = pets.setup_plans.get(&plan_index).unwrap();
+        .and_then(|role| role.growth.pets.setup_plans.get(&plan_index))
+        .map(|plan| (plan.set_up_pets.clone(), plan.support_pets.clone()))
+        .unwrap_or_default();
     state.send_game(
         session_id,
         PET_LINEUP,
         &PetStateUpdateResp {
             result: error,
             req: Some(request),
-            set_up_pets: plan.set_up_pets.clone(),
-            support_pets: plan.support_pets.clone(),
+            set_up_pets,
+            support_pets,
         },
     );
 }
@@ -4116,17 +4173,16 @@ async fn pet_rename_plan(state: &mut LoopState, session_id: u64, body: &[u8]) {
     };
     if error == 0 {
         let mut growth = role.growth.clone();
-        growth
-            .pets
-            .setup_plans
-            .get_mut(&request.target_index)
-            .unwrap()
-            .plan_name = request.name;
-        error = commit_growth(state, &role, growth, Vec::new(), Vec::new())
-            .await
-            .map_or_else(commit_error, |_| 0);
-        if error == 0 {
-            sync(state, session_id).await;
+        if let Some(plan) = growth.pets.setup_plans.get_mut(&request.target_index) {
+            plan.plan_name = request.name;
+            error = commit_growth(state, &role, growth, Vec::new(), Vec::new())
+                .await
+                .map_or_else(commit_error, |_| 0);
+            if error == 0 {
+                sync(state, session_id).await;
+            }
+        } else {
+            error = ERROR_PLAN;
         }
     }
     state.send_game(
@@ -4149,8 +4205,12 @@ async fn pet_activate(state: &mut LoopState, session_id: u64, body: &[u8]) {
     };
     let pet_id = i32::try_from(request.pet_id).unwrap_or(0);
     let mut error = if pet_id <= 0
-        || role.growth.pets.list_pet.get(&pet_id).is_none()
-        || role.growth.pets.list_pet[&pet_id].is_active_collect
+        || role
+            .growth
+            .pets
+            .list_pet
+            .get(&pet_id)
+            .is_none_or(|pet| pet.is_active_collect)
     {
         ERROR_PET
     } else {
@@ -4183,22 +4243,20 @@ async fn pet_activate(state: &mut LoopState, session_id: u64, body: &[u8]) {
         if let Some(row) = pet_row(state.world_data.data(), pet_id) {
             earned = int(row, "_iActiveAwardExp");
         }
-        if earned > 0 {
-            let current = growth.pets.list_pet.get_mut(&pet_id).unwrap();
-            current.level_exp = current.level_exp.saturating_add(earned);
-        }
-        growth
-            .pets
-            .list_pet
-            .get_mut(&pet_id)
-            .unwrap()
-            .is_active_collect = true;
-        error = commit_growth(state, &role, growth, Vec::new(), grants)
-            .await
-            .map_or_else(commit_error, |_| 0);
-        if error == 0 {
-            state.send_items_sync(session_id).await;
-            sync(state, session_id).await;
+        if let Some(current) = growth.pets.list_pet.get_mut(&pet_id) {
+            if earned > 0 {
+                current.level_exp = current.level_exp.saturating_add(earned);
+            }
+            current.is_active_collect = true;
+            error = commit_growth(state, &role, growth, Vec::new(), grants)
+                .await
+                .map_or_else(commit_error, |_| 0);
+            if error == 0 {
+                state.send_items_sync(session_id).await;
+                sync(state, session_id).await;
+            }
+        } else {
+            error = ERROR_PET;
         }
     }
     state.send_game(
@@ -4407,13 +4465,9 @@ async fn pet_collect_egg(state: &mut LoopState, session_id: u64, body: &[u8]) {
                 error = ERROR_PET;
                 break;
             }
-            growth
-                .pets
-                .incubation_slot
-                .get_mut(&slot)
-                .unwrap()
-                .incubate_info
-                .remove(&request.round_id);
+            if let Some(slot_entry) = growth.pets.incubation_slot.get_mut(&slot) {
+                slot_entry.incubate_info.remove(&request.round_id);
+            }
             growth
                 .pets
                 .incubation_slot
@@ -4511,21 +4565,22 @@ async fn pet_accelerate_egg(state: &mut LoopState, session_id: u64, body: &[u8])
     }
     if error == 0 {
         let mut growth = role.growth.clone();
-        growth
+        if let Some(egg) = growth
             .pets
             .incubation_slot
             .get_mut(&request.slot_id)
-            .unwrap()
-            .incubate_info
-            .get_mut(&request.round_id)
-            .unwrap()
-            .acc_time += need * 300;
-        error = commit_growth(state, &role, growth, costs, Vec::new())
-            .await
-            .map_or_else(commit_error, |_| 0);
-        if error == 0 {
-            state.send_items_sync(session_id).await;
-            sync(state, session_id).await;
+            .and_then(|slot| slot.incubate_info.get_mut(&request.round_id))
+        {
+            egg.acc_time += need * 300;
+            error = commit_growth(state, &role, growth, costs, Vec::new())
+                .await
+                .map_or_else(commit_error, |_| 0);
+            if error == 0 {
+                state.send_items_sync(session_id).await;
+                sync(state, session_id).await;
+            }
+        } else {
+            error = ERROR_PET;
         }
     }
     state.send_game(

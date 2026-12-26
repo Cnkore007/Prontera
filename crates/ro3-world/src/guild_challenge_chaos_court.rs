@@ -409,9 +409,10 @@ impl crate::LoopState {
             }
         }
         if let Some(unit) = self.monsters.get_mut(&boss) {
-            let runtime = self.chaos_court_runs.get_mut(&run_id).unwrap();
-            runtime.boss_rotation = unit.boss_rotation.take();
-            runtime.boss_skills = unit.boss_skills.take();
+            if let Some(runtime) = self.chaos_court_runs.get_mut(&run_id) {
+                runtime.boss_rotation = unit.boss_rotation.take();
+                runtime.boss_skills = unit.boss_skills.take();
+            }
         }
         self.chaos_court_say(run_id, 6_200_009);
     }
@@ -1035,46 +1036,35 @@ impl crate::LoopState {
             return;
         };
         let fighters = self.chaos_shuffled_fighters(&run, usize::MAX);
-        let boss = self.chaos_court_runs[&run_id].boss;
+        let Some(boss) = self
+            .chaos_court_runs
+            .get(&run_id)
+            .map(|runtime| runtime.boss)
+        else {
+            return;
+        };
         for (index, (session_id, _, _)) in fighters.iter().enumerate() {
             let (config, red) = if index % 2 == 0 {
                 (RED_BUFF, true)
             } else {
                 (BLUE_BUFF, false)
             };
-            if red {
-                self.chaos_court_runs
-                    .get_mut(&run_id)
-                    .unwrap()
-                    .red
-                    .insert(*session_id);
-                if let Some(role) = self
-                    .sessions
-                    .get(session_id)
-                    .and_then(|session| session.role.as_ref())
-                {
-                    self.chaos_court_runs
-                        .get_mut(&run_id)
-                        .unwrap()
-                        .red_roles
-                        .insert(role.row.id);
-                }
-            } else {
-                self.chaos_court_runs
-                    .get_mut(&run_id)
-                    .unwrap()
-                    .blue
-                    .insert(*session_id);
-                if let Some(role) = self
-                    .sessions
-                    .get(session_id)
-                    .and_then(|session| session.role.as_ref())
-                {
-                    self.chaos_court_runs
-                        .get_mut(&run_id)
-                        .unwrap()
-                        .blue_roles
-                        .insert(role.row.id);
+            let role_id = self
+                .sessions
+                .get(session_id)
+                .and_then(|session| session.role.as_ref())
+                .map(|role| role.row.id);
+            if let Some(runtime) = self.chaos_court_runs.get_mut(&run_id) {
+                if red {
+                    runtime.red.insert(*session_id);
+                    if let Some(role_id) = role_id {
+                        runtime.red_roles.insert(role_id);
+                    }
+                } else {
+                    runtime.blue.insert(*session_id);
+                    if let Some(role_id) = role_id {
+                        runtime.blue_roles.insert(role_id);
+                    }
                 }
             }
             self.chaos_give_buff(*session_id, config, NOTE_LIFE_MS, boss);
@@ -1371,8 +1361,9 @@ impl crate::LoopState {
                         if let Some(uid) =
                             self.chaos_spawn_unit(run_id, *npc, 0, points[index], true, false)
                         {
-                            self.monsters.get_mut(&uid).unwrap().scripted_idle = true;
-                            let _ = uid;
+                            if let Some(unit) = self.monsters.get_mut(&uid) {
+                                unit.scripted_idle = true;
+                            }
                         }
                     }
                     self.chaos_dress_notes(run_id);
@@ -1771,7 +1762,10 @@ impl crate::LoopState {
             return;
         };
         while next < PHASE_BP.len()
-            && hp <= self.chaos_court_runs[&run_id].floor_for_phase(next, max_hp)
+            && self
+                .chaos_court_runs
+                .get(&run_id)
+                .is_some_and(|runtime| hp <= runtime.floor_for_phase(next, max_hp))
         {
             next += 1;
         }
@@ -1980,7 +1974,10 @@ impl crate::LoopState {
             })
             .unwrap_or_default();
         for uid in notes {
-            let skill = if self.monsters[&uid].template.npc_id == NOTE_NPCS[0] {
+            let Some(npc_id) = self.monsters.get(&uid).map(|unit| unit.template.npc_id) else {
+                continue;
+            };
+            let skill = if npc_id == NOTE_NPCS[0] {
                 6_203_401
             } else {
                 6_203_501
@@ -2130,7 +2127,9 @@ impl crate::LoopState {
         }
         self.chaos_run_scheduled(run_id);
         self.chaos_note_touches(run_id);
-        let runtime = self.chaos_court_runs.get(&run_id).cloned().unwrap();
+        let Some(runtime) = self.chaos_court_runs.get(&run_id).cloned() else {
+            return;
+        };
         if runtime.transition {
             return;
         }

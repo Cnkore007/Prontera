@@ -130,7 +130,7 @@ impl crate::LoopState {
         whale.weak = 0;
         whale.hooked = false;
         whale.boarded = false;
-        let run = self.guild_challenge.runs[&run_id].clone();
+        let run = run.clone();
         let specs = self.whale_gun_specs(&run, false);
         self.sync_guild_challenge_whale_actors(run_id, &specs);
         self.guild_challenge_actors.entry(run_id).or_default();
@@ -156,11 +156,16 @@ impl crate::LoopState {
     }
 
     pub(super) fn spawn_guild_challenge_whale_boss(&mut self, run_id: i64, phase: i32) {
-        let Some(run) = self.guild_challenge.runs.get_mut(&run_id) else {
-            return;
+        let (run, hp) = {
+            let Some(run) = self.guild_challenge.runs.get_mut(&run_id) else {
+                return;
+            };
+            let Some(whale) = run.whale.as_mut() else {
+                return;
+            };
+            whale.phase = phase;
+            (run.clone(), whale.boss_hp)
         };
-        run.whale.as_mut().unwrap().phase = phase;
-        let run = self.guild_challenge.runs[&run_id].clone();
         self.exit_guild_challenge_cannons_for_run(run_id);
         // Keep the grappling marker alive after the first boarding so every
         // other member can follow it into the already-started fight. The back
@@ -171,7 +176,6 @@ impl crate::LoopState {
             self.queue_guild_challenge_settlement(run_id, false);
             return;
         }
-        let hp = run.whale.unwrap().boss_hp;
         if hp > 0 {
             let actor_uids = self
                 .guild_challenge_actors
@@ -201,8 +205,7 @@ impl crate::LoopState {
         self.send_guild_challenge_base(&run, 1);
     }
 
-    fn whale_cannon_status(&self, session_id: u64, seat: CannonSeat) -> InteractChangeNtf {
-        let role_id = self.sessions[&session_id].role.as_ref().unwrap().row.id;
+    fn whale_cannon_status(role_id: i64, seat: CannonSeat) -> InteractChangeNtf {
         InteractChangeNtf {
             uid: role_id,
             data_info: Some(InteractInfo {
@@ -220,8 +223,14 @@ impl crate::LoopState {
     }
 
     fn send_whale_cannon_status(&self, session_id: u64, seat: CannonSeat) {
-        let notify = self.whale_cannon_status(session_id, seat);
-        let role = self.sessions[&session_id].role.as_ref().unwrap();
+        let Some(role) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+        else {
+            return;
+        };
+        let notify = Self::whale_cannon_status(role.row.id, seat);
         self.send_game(
             session_id,
             war_projectiles::MSG_INTERACT_CHANGE_NTF,
@@ -410,14 +419,14 @@ impl crate::LoopState {
                 {
                     self.teleport_in_map(session_id, point);
                     if matches!(whale.phase, 1 | 6) {
-                        self.guild_challenge
+                        if let Some(whale_state) = self
+                            .guild_challenge
                             .runs
                             .get_mut(&run_id)
-                            .unwrap()
-                            .whale
-                            .as_mut()
-                            .unwrap()
-                            .passed += 1;
+                            .and_then(|run| run.whale.as_mut())
+                        {
+                            whale_state.passed += 1;
+                        }
                         self.spawn_guild_challenge_whale_boss(
                             run_id,
                             if whale.phase == 1 { 2 } else { 7 },
@@ -542,7 +551,13 @@ impl crate::LoopState {
             })
             .unwrap_or((0, 0));
         let skill_ms = cd.max(action_ms).max(1);
-        let role = self.sessions[&session_id].role.as_ref().unwrap();
+        let Some(role) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+        else {
+            return true;
+        };
         let role_id = role.row.id;
         let cast_id = self.cast_serial;
         let face = target.map_or(role.face, |(_, pos)| {
@@ -600,49 +615,41 @@ impl crate::LoopState {
         }
         if seat.npc == HEAVY_GUN && whale.weak < WEAK_TARGET {
             let weak = (whale.weak + WEAK_PER_SHOT).min(WEAK_TARGET);
-            self.guild_challenge
+            let updated_run = self
+                .guild_challenge
                 .runs
                 .get_mut(&seat.run_id)
-                .unwrap()
-                .whale
-                .as_mut()
-                .unwrap()
-                .weak = weak;
-            if weak == WEAK_TARGET {
-                self.guild_challenge
-                    .runs
-                    .get_mut(&seat.run_id)
-                    .unwrap()
-                    .whale
-                    .as_mut()
-                    .unwrap()
-                    .passed += 1;
-                let run = self.guild_challenge.runs[&seat.run_id].clone();
+                .and_then(|run| {
+                    let whale = run.whale.as_mut()?;
+                    whale.weak = weak;
+                    if weak == WEAK_TARGET {
+                        whale.passed += 1;
+                        Some(run.clone())
+                    } else {
+                        None
+                    }
+                });
+            if let Some(run) = updated_run {
                 let specs = self.whale_gun_specs(&run, true);
                 self.sync_guild_challenge_whale_actors(seat.run_id, &specs);
                 self.say_whale(seat.run_id, 6100003);
             }
         } else if seat.npc == HOOK_GUN && whale.weak >= WEAK_TARGET && !whale.hooked {
-            self.guild_challenge
+            let updated_run = self
+                .guild_challenge
                 .runs
                 .get_mut(&seat.run_id)
-                .unwrap()
-                .whale
-                .as_mut()
-                .unwrap()
-                .hooked = true;
-            self.guild_challenge
-                .runs
-                .get_mut(&seat.run_id)
-                .unwrap()
-                .whale
-                .as_mut()
-                .unwrap()
-                .passed += 1;
-            let run = self.guild_challenge.runs[&seat.run_id].clone();
-            let specs = self.whale_gun_specs(&run, true);
-            self.sync_guild_challenge_whale_actors(seat.run_id, &specs);
-            self.say_whale(seat.run_id, 6100005);
+                .and_then(|run| {
+                    let whale = run.whale.as_mut()?;
+                    whale.hooked = true;
+                    whale.passed += 1;
+                    Some(run.clone())
+                });
+            if let Some(run) = updated_run {
+                let specs = self.whale_gun_specs(&run, true);
+                self.sync_guild_challenge_whale_actors(seat.run_id, &specs);
+                self.say_whale(seat.run_id, 6100005);
+            }
         }
         if matches!(seat.npc, HEAVY_GUN | HOOK_GUN) {
             self.sync_guild_challenge_dungeon_tasks(seat.run_id);

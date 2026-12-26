@@ -205,9 +205,10 @@ impl crate::LoopState {
             .is_some_and(|row| int(row, "_iIsNormalAtk") == 1);
         if normal && self.whale_lope_form(session_id) {
             let lope = lope_transform_skill(self.world_data.data())?;
-            let double = self.sessions[&session_id]
-                .role
-                .as_ref()
+            let double = self
+                .sessions
+                .get(&session_id)
+                .and_then(|session| session.role.as_ref())
                 .is_some_and(|role| {
                     role.buffs.iter().any(|buff| {
                         buff.config_id == DOUBLE_JUMP_BUFF && buff.expire_ms > crate::now_ms()
@@ -359,11 +360,11 @@ impl crate::LoopState {
             return;
         }
         self.guild_challenge.sliding.insert(session_id);
-        let Some(role_id) = self
+        let Some((role_id, scene)) = self
             .sessions
             .get(&session_id)
             .and_then(|session| session.role.as_ref())
-            .map(|role| role.row.id)
+            .map(|role| (role.row.id, role.scene))
         else {
             return;
         };
@@ -381,7 +382,7 @@ impl crate::LoopState {
         };
         self.send_game(session_id, scripted::CUSTOM_DATA_CHANGE, &change);
         self.broadcast_role(
-            self.sessions[&session_id].role.as_ref().unwrap().scene,
+            scene,
             role_id,
             session_id,
             scripted::CUSTOM_DATA_CHANGE,
@@ -446,6 +447,7 @@ impl crate::LoopState {
             return;
         }
         let role_id = role.row.id;
+        let scene = role.scene;
         self.send_whale_chute_state(session_id, 2);
         let change = CustomDataChange {
             entity_id: role_id,
@@ -453,7 +455,7 @@ impl crate::LoopState {
         };
         self.send_game(session_id, scripted::CUSTOM_DATA_CHANGE, &change);
         self.broadcast_role(
-            self.sessions[&session_id].role.as_ref().unwrap().scene,
+            scene,
             role_id,
             session_id,
             scripted::CUSTOM_DATA_CHANGE,
@@ -632,7 +634,10 @@ impl crate::LoopState {
                 })
         });
         if !loading {
-            run.whale.as_mut().unwrap().moving = false;
+            let Some(whale) = run.whale.as_mut() else {
+                return;
+            };
+            whale.moving = false;
         }
     }
 

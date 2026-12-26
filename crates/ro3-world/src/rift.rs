@@ -555,15 +555,11 @@ fn restricted_extra(data: &GameData, group: i64) -> Result<Vec<(crate::awards::G
     let mut result = Vec::new();
     for tuple in tuples {
         let tuple = tuple.as_array().ok_or(())?;
-        if tuple.len() != 3
-            || tuple[2].as_i64() != Some(0)
-            || tuple[0].as_i64().is_none_or(|entry| entry <= 0)
-            || tuple[1].as_i64().is_none_or(|count| count <= 0)
-        {
+        if tuple.len() != 3 || tuple[2].as_i64() != Some(0) {
             return Err(());
         }
-        let entry = tuple[0].as_i64().unwrap();
-        let count = tuple[1].as_i64().unwrap();
+        let entry = tuple[0].as_i64().filter(|&entry| entry > 0).ok_or(())?;
+        let count = tuple[1].as_i64().filter(|&count| count > 0).ok_or(())?;
         if data.row("ItemConfig", entry).is_none() {
             return Err(());
         }
@@ -977,7 +973,11 @@ impl crate::LoopState {
         let mut team = None;
         let mut result = result;
         if result == 0 {
-            let stone = stone.as_ref().unwrap();
+            let Some(stone) = stone.as_ref() else {
+                return self
+                    .finish_onepiece_entry(session_id, crate::ERROR_PARAMETER)
+                    .await;
+            };
             let Some(party) = self.parties.team_of(role.row.id).cloned() else {
                 result = ERROR_NO_PARTY;
                 return self.finish_onepiece_entry(session_id, result).await;
@@ -1036,10 +1036,19 @@ impl crate::LoopState {
         if result != 0 {
             return self.finish_onepiece_entry(session_id, result).await;
         }
-        let stone = stone.unwrap();
-        let team = team.unwrap();
-        self.rift.stones.get_mut(&stone.uid).unwrap().challenger = Some(role.row.id);
-        let claimed = self.rift.stones[&stone.uid].clone();
+        let (Some(stone), Some(team)) = (stone, team) else {
+            return self
+                .finish_onepiece_entry(session_id, crate::ERROR_PARAMETER)
+                .await;
+        };
+        let Some(claimed) = self.rift.stones.get_mut(&stone.uid).map(|entry| {
+            entry.challenger = Some(role.row.id);
+            entry.clone()
+        }) else {
+            return self
+                .finish_onepiece_entry(session_id, crate::npc::ERROR_NPC_MISSING)
+                .await;
+        };
         self.send_rift_stone_state(&claimed);
         self.rift.next_vote_id = self.rift.next_vote_id.saturating_add(1);
         let vote_id = self.rift.next_vote_id;
@@ -1218,12 +1227,9 @@ impl crate::LoopState {
         if run.settled {
             return;
         }
-        self.rift
-            .runs
-            .get_mut(&run_id)
-            .unwrap()
-            .loaded
-            .insert(session_id);
+        if let Some(run) = self.rift.runs.get_mut(&run_id) {
+            run.loaded.insert(session_id);
+        }
         let init = HiddenTreasureInitData {
             npc_scene_id: run.stone.map,
             npc_id: run.stone.uid,
@@ -1255,7 +1261,12 @@ impl crate::LoopState {
                 ..Default::default()
             },
         );
-        if self.rift.runs[&run_id].boss_uid.is_some() || self.rift.runs[&run_id].spawning {
+        if self
+            .rift
+            .runs
+            .get(&run_id)
+            .is_none_or(|run| run.boss_uid.is_some() || run.spawning)
+        {
             return;
         }
         let data = self.world_data.data().clone();
@@ -1267,7 +1278,9 @@ impl crate::LoopState {
             self.rift.pending_settlements.push((run_id, false));
             return;
         };
-        self.rift.runs.get_mut(&run_id).unwrap().spawning = true;
+        if let Some(run) = self.rift.runs.get_mut(&run_id) {
+            run.spawning = true;
+        }
         let unit = self.spawn_monster(
             run.stone.scene,
             run.id,
@@ -1283,7 +1296,9 @@ impl crate::LoopState {
             0,
             0,
         );
-        let run = self.rift.runs.get_mut(&run_id).unwrap();
+        let Some(run) = self.rift.runs.get_mut(&run_id) else {
+            return;
+        };
         run.spawning = false;
         run.boss_uid = Some(unit.uid);
         let loaded = run.loaded.iter().copied().collect::<Vec<_>>();
@@ -1463,8 +1478,9 @@ impl crate::LoopState {
             } else {
                 match self.stage_onepiece_rewards(&run, &present, now_ms).await {
                     Ok(staged) if !staged.is_empty() => {
-                        self.rift.runs.get_mut(&run_id).unwrap().staged_rewards =
-                            Some(staged.clone());
+                        if let Some(run) = self.rift.runs.get_mut(&run_id) {
+                            run.staged_rewards = Some(staged.clone());
+                        }
                         settlements = staged;
                     }
                     _ => win = false,
@@ -1520,7 +1536,9 @@ impl crate::LoopState {
             ..Default::default()
         }
         .encode_to_vec();
-        self.rift.runs.get_mut(&run_id).unwrap().settled = true;
+        if let Some(run) = self.rift.runs.get_mut(&run_id) {
+            run.settled = true;
+        }
         self.rift
             .runs_by_session
             .retain(|_, current| *current != run_id);
@@ -1613,7 +1631,9 @@ impl crate::LoopState {
         let Some(vote_id) = self.rift.vote_id(session_id) else {
             return Ok(false);
         };
-        let vote = self.rift.votes[&vote_id].clone();
+        let Some(vote) = self.rift.votes.get(&vote_id).cloned() else {
+            return Ok(false);
+        };
         let error = if vote.closed {
             crate::ERROR_PARAMETER
         } else if self.rift_vote_changed(&vote) {
@@ -1640,13 +1660,12 @@ impl crate::LoopState {
             );
             return Ok(true);
         }
-        self.rift
-            .votes
-            .get_mut(&vote_id)
-            .unwrap()
-            .ready
-            .insert(session_id);
-        let vote = self.rift.votes[&vote_id].clone();
+        let Some(vote) = self.rift.votes.get_mut(&vote_id).map(|vote| {
+            vote.ready.insert(session_id);
+            vote.clone()
+        }) else {
+            return Ok(true);
+        };
         self.send_rift_vote(&vote, false, 0, 0);
         if vote.ready.len() != vote.team.members.len() {
             return Ok(true);
@@ -1681,7 +1700,9 @@ impl crate::LoopState {
         let Some(vote_id) = self.rift.vote_id(session_id) else {
             return false;
         };
-        let vote = self.rift.votes[&vote_id].clone();
+        let Some(vote) = self.rift.votes.get(&vote_id).cloned() else {
+            return false;
+        };
         let target = vote
             .team
             .members
@@ -1710,13 +1731,15 @@ impl crate::LoopState {
             &TeamConfirmRemindersResp { result: error },
         );
         if error == 0 {
-            self.send_game(
-                target.unwrap(),
-                REMIND_NOTIFY,
-                &TeamConfirmRemindersNotify {
-                    member_guid: leader_role,
-                },
-            );
+            if let Some(target) = target {
+                self.send_game(
+                    target,
+                    REMIND_NOTIFY,
+                    &TeamConfirmRemindersNotify {
+                        member_guid: leader_role,
+                    },
+                );
+            }
         }
         true
     }
@@ -1764,12 +1787,10 @@ impl crate::LoopState {
         if unloaded.is_empty() {
             return;
         }
-        self.rift
-            .runs
-            .get_mut(&run_id)
-            .unwrap()
-            .members
-            .retain(|session_id| !unloaded.contains(session_id));
+        if let Some(run) = self.rift.runs.get_mut(&run_id) {
+            run.members
+                .retain(|session_id| !unloaded.contains(session_id));
+        }
         for session_id in &unloaded {
             self.rift.runs_by_session.remove(session_id);
         }
@@ -1833,18 +1854,14 @@ impl crate::LoopState {
                     .is_some_and(|role| role.dead)
             });
             if all_dead {
-                let since = *self
-                    .rift
-                    .runs
-                    .get_mut(&run_id)
-                    .unwrap()
-                    .wipe_since_ms
-                    .get_or_insert(now_ms);
-                if now_ms.saturating_sub(since) >= 3_000 {
-                    failures.push(run_id);
+                if let Some(run) = self.rift.runs.get_mut(&run_id) {
+                    let since = *run.wipe_since_ms.get_or_insert(now_ms);
+                    if now_ms.saturating_sub(since) >= 3_000 {
+                        failures.push(run_id);
+                    }
                 }
-            } else {
-                self.rift.runs.get_mut(&run_id).unwrap().wipe_since_ms = None;
+            } else if let Some(run) = self.rift.runs.get_mut(&run_id) {
+                run.wipe_since_ms = None;
             }
         }
         for run_id in failures {

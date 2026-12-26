@@ -472,21 +472,23 @@ impl crate::LoopState {
                     staff.staged.insert(*session_id, now);
                 }
                 self.send_game(*session_id, msg_id::DUNGEON_EVENT, &scenery(scene, 2));
-                for effect in STAGE_EFFECTS {
-                    let info = SkillEffectDisplayNotify {
-                        source_id: boss,
-                        master_id: boss,
-                        target_id: boss,
-                        effect_id: effect,
-                        effect_type: 3,
-                        target_pos: Some(ro3_proto::romsg::Vec3 {
-                            x: self.monsters[&boss].pos[0],
-                            y: self.monsters[&boss].pos[1],
-                            z: self.monsters[&boss].pos[2],
-                        }),
-                        ..Default::default()
-                    };
-                    self.send_game(*session_id, msg_id::SKILL_EFFECT_DISPLAY_NOTIFY, &info);
+                if let Some(boss_pos) = self.monsters.get(&boss).map(|unit| unit.pos) {
+                    for effect in STAGE_EFFECTS {
+                        let info = SkillEffectDisplayNotify {
+                            source_id: boss,
+                            master_id: boss,
+                            target_id: boss,
+                            effect_id: effect,
+                            effect_type: 3,
+                            target_pos: Some(ro3_proto::romsg::Vec3 {
+                                x: boss_pos[0],
+                                y: boss_pos[1],
+                                z: boss_pos[2],
+                            }),
+                            ..Default::default()
+                        };
+                        self.send_game(*session_id, msg_id::SKILL_EFFECT_DISPLAY_NOTIFY, &info);
+                    }
                 }
                 let remaining =
                     i32::try_from(end_ms.saturating_sub(now).max(1)).unwrap_or(i32::MAX);
@@ -585,7 +587,9 @@ impl crate::LoopState {
         let staff = StaffRun::new(boss, skill, now);
         let finish_ms = staff.finish_ms;
         self.melody_staff_runs.insert(run_id, staff);
-        self.melody_runs.get_mut(&run_id).unwrap().movement_started = true;
+        if let Some(melody) = self.melody_runs.get_mut(&run_id) {
+            melody.movement_started = true;
+        }
         let info = UseInSkillInfo {
             src_id: boss,
             skill_id: skill,
@@ -596,8 +600,7 @@ impl crate::LoopState {
             ..Default::default()
         };
         self.cast_serial = self.cast_serial.saturating_add(1);
-        {
-            let unit = self.monsters.get_mut(&boss).unwrap();
+        if let Some(unit) = self.monsters.get_mut(&boss) {
             unit.scripted_idle = true;
             unit.busy_until_ms = finish_ms;
             unit.next_swing_ms = finish_ms;
@@ -712,7 +715,9 @@ impl crate::LoopState {
                 counts[colour] += 1;
             }
         }
-        let staff = self.melody_staff_runs.get_mut(&run_id).unwrap();
+        let Some(staff) = self.melody_staff_runs.get_mut(&run_id) else {
+            return;
+        };
         let mut rng = rand::rngs::StdRng::seed_from_u64(
             crate::now_ms() ^ staff.next_round as u64 ^ run.id as u64,
         );
@@ -800,7 +805,9 @@ impl crate::LoopState {
         if notes.is_empty() {
             return;
         }
-        self.melody_staff_runs.get_mut(&run_id).unwrap().lost = true;
+        if let Some(staff) = self.melody_staff_runs.get_mut(&run_id) {
+            staff.lost = true;
+        }
         for (point, colour) in notes {
             self.melody_staff_remove_note(run_id, point, COLOURS[colour].blast);
         }
@@ -971,16 +978,19 @@ impl crate::LoopState {
             dx / length * NOTE_KNOCK_METERS,
             dz / length * NOTE_KNOCK_METERS,
         );
-        {
-            let role = self
+        let (scene, instance_id) = {
+            let Some(role) = self
                 .sessions
                 .get_mut(&session_id)
                 .and_then(|session| session.role.as_mut())
-                .unwrap();
+            else {
+                return;
+            };
             role.pos = end;
             role.allowance.carry = Some(crate::walk::SkillCarry::new(start, end, now, 500));
             crate::mark_checkpoint_dirty(role);
-        }
+            (role.scene, role.instance_id)
+        };
         self.gathering_player_moved(session_id);
         let movement = SkillStartMoveNotify {
             entity_id: role_id as u64,
@@ -1002,15 +1012,10 @@ impl crate::LoopState {
             move_time_ms: 500,
             ..Default::default()
         };
-        let scene = self.sessions[&session_id].role.as_ref().unwrap().scene;
         self.send_game(session_id, msg_id::SKILL_START_MOVE, &movement);
         self.broadcast_entity_at_instance(
             scene,
-            self.sessions[&session_id]
-                .role
-                .as_ref()
-                .unwrap()
-                .instance_id,
+            instance_id,
             crate::aoi::Entity::Role(role_id),
             end,
             session_id,
@@ -1059,8 +1064,7 @@ impl crate::LoopState {
                 self.melody_staff_resync_stage(run_id, session_id);
                 return;
             }
-            if self.melody_staff_rebuilds.contains_key(&run_id) {
-                let boss = self.melody_staff_rebuilds[&run_id].0;
+            if let Some((boss, _, _)) = self.melody_staff_rebuilds.get(&run_id).copied() {
                 let scene = self.guild_challenge.runs.get(&run_id).map(|run| run.scene);
                 if scene
                     == self
@@ -1149,8 +1153,14 @@ impl crate::LoopState {
             self.melody_staff_rebuilds.remove(&run_id);
             return;
         }
-        let run = self.guild_challenge.runs[&run_id].clone();
-        self.melody_staff_runs.get_mut(&run_id).unwrap().over = true;
+        let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() else {
+            self.melody_staff_runs.remove(&run_id);
+            self.melody_staff_rebuilds.remove(&run_id);
+            return;
+        };
+        if let Some(staff) = self.melody_staff_runs.get_mut(&run_id) {
+            staff.over = true;
+        }
         self.melody_staff_clear_notes(run_id);
         for session_id in run.members.iter().copied() {
             self.melody_staff_take_buffs(session_id);
@@ -1267,12 +1277,7 @@ impl crate::LoopState {
                 {
                     self.sync_guild_challenge_melody_staff_form(session_id);
                 }
-                for session_id in self
-                    .melody_staff_fighters(&run)
-                    .iter()
-                    .map(|fighter| fighter.0)
-                {
-                    let role_id = self.sessions[&session_id].role.as_ref().unwrap().row.id;
+                for (_, role_id, _) in self.melody_staff_fighters(&run) {
                     if let Some(unit) = self.monsters.get_mut(&boss) {
                         crate::engage(unit, role_id, now);
                         let threat = unit.threat.entry(role_id).or_insert_with(|| crate::Threat {
@@ -1284,32 +1289,38 @@ impl crate::LoopState {
                     }
                 }
             }
-            let teleported = self.melody_staff_runs[&run_id].teleported;
+            let teleported = self
+                .melody_staff_runs
+                .get(&run_id)
+                .is_some_and(|staff| staff.teleported);
             if now >= started_ms + STAGE_AFTER_CAST_MS + 467 && !teleported {
                 let point = self.world_data.map(run.scene).points.get(&20).copied();
                 if let Some(point) = point {
-                    let unit = self.monsters.get_mut(&boss).unwrap();
-                    unit.pos = [point.x, point.y, point.z];
-                    unit.home = unit.pos;
-                    unit.face = point.face;
-                    let pos = unit.pos;
-                    let face = unit.face;
-                    self.melody_staff_runs.get_mut(&run_id).unwrap().teleported = true;
-                    let movement = crate::movement_at(
-                        boss,
-                        pos,
-                        face,
-                        ro3_proto::romsg::MovementTransitionType::MoveTransForceTeleport,
-                    );
-                    self.broadcast_entity_at_instance(
-                        run.scene,
-                        run_id,
-                        crate::aoi::Entity::Monster(boss),
-                        pos,
-                        0,
-                        msg_id::MOVEMENT_CHANGE,
-                        &movement,
-                    );
+                    if let Some((pos, face)) = self.monsters.get_mut(&boss).map(|unit| {
+                        unit.pos = [point.x, point.y, point.z];
+                        unit.home = unit.pos;
+                        unit.face = point.face;
+                        (unit.pos, unit.face)
+                    }) {
+                        if let Some(staff) = self.melody_staff_runs.get_mut(&run_id) {
+                            staff.teleported = true;
+                        }
+                        let movement = crate::movement_at(
+                            boss,
+                            pos,
+                            face,
+                            ro3_proto::romsg::MovementTransitionType::MoveTransForceTeleport,
+                        );
+                        self.broadcast_entity_at_instance(
+                            run.scene,
+                            run_id,
+                            crate::aoi::Entity::Monster(boss),
+                            pos,
+                            0,
+                            msg_id::MOVEMENT_CHANGE,
+                            &movement,
+                        );
+                    }
                 }
             }
             if now >= finish_ms {

@@ -908,13 +908,7 @@ impl LoopState {
             if top { 168 } else { 24 },
         )
         .max(1);
-        let special = special_type(
-            &data,
-            role.items
-                .iter()
-                .find(|item| item.guid == request.item_guid)
-                .unwrap(),
-        );
+        let special = special_type(&data, item);
         let hide_seconds = data
             .table("TradeItemHideTime")
             .values()

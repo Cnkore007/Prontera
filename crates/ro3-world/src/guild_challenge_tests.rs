@@ -3937,7 +3937,8 @@ async fn whale_normal_rotation_plays_the_show_and_hits_at_the_attack_point() {
     fixture.state.sessions.insert(3, observer);
     fixture.state.role_owner.insert(observer_id, 3);
     let boss_pos = fixture.state.monsters[&boss].pos;
-    let now = crate::now_ms();
+    fixture.state.clock = Arc::new(crate::clock::ManualClock::from_system());
+    let now = fixture.state.now_ms();
     {
         let unit = fixture.state.monsters.get_mut(&boss).unwrap();
         unit.target = Some(leader);
@@ -4025,8 +4026,8 @@ async fn whale_normal_rotation_plays_the_show_and_hits_at_the_attack_point() {
         observer_hp
     );
     let hit = fixture.state.monsters[&boss].pending_boss_hits[0];
-    assert!(hit.at_ms > crate::now_ms());
-    assert!((hit.at_ms - now).abs_diff(700) <= 1);
+    assert!(hit.at_ms > fixture.state.now_ms());
+    assert_eq!(hit.at_ms, now + 700);
     assert_eq!(hit.area, ro3_data::boss_skills::BossSkillArea::AroundSelf);
     assert_eq!(hit.face, 0.0);
 
@@ -4082,7 +4083,10 @@ async fn whale_normal_rotation_plays_the_show_and_hits_at_the_attack_point() {
     assert_eq!(landed.show_point, 1000002);
     assert_eq!(fixture.state.monsters[&boss].pending_boss_hits.len(), 1);
     let hp_after_first = fixture.state.sessions[&1].role.as_ref().unwrap().hp;
-    assert!((fixture.state.monsters[&boss].pending_boss_hits[0].at_ms - now).abs_diff(1_400) <= 1);
+    assert_eq!(
+        fixture.state.monsters[&boss].pending_boss_hits[0].at_ms,
+        now + 1_400
+    );
 
     fixture
         .state
@@ -4121,7 +4125,7 @@ async fn whale_normal_rotation_plays_the_show_and_hits_at_the_attack_point() {
             face: 0.0,
             ring: None,
         });
-    fixture.state.kill_monster(boss, crate::now_ms());
+    fixture.state.kill_monster(boss, fixture.state.now_ms());
     assert!(fixture
         .state
         .monsters
@@ -5166,7 +5170,8 @@ async fn whale_effect_fixture(install: fn(&mut Fixture)) -> (Fixture, i64, i64, 
     let boss = whale_boss_uid(&fixture, run_id);
     let leader = fixture.leader_id();
     let boss_pos = fixture.state.monsters[&boss].pos;
-    let now = crate::now_ms() as i64;
+    fixture.state.clock = Arc::new(crate::clock::ManualClock::from_system());
+    let now = fixture.state.now_ms() as i64;
     {
         let unit = fixture.state.monsters.get_mut(&boss).unwrap();
         unit.target = Some(leader);
@@ -5206,12 +5211,12 @@ async fn whale_effect_fixture(install: fn(&mut Fixture)) -> (Fixture, i64, i64, 
 async fn whale_boss_server_warnings_follow_eruptions_and_stop_with_the_cast() {
     let (mut fixture, _run_id, boss, leader, boss_pos) =
         whale_effect_fixture(install_whale_warning_skill).await;
-    let now = crate::now_ms();
+    let now = fixture.state.now_ms();
     fixture.state.tick_monsters().await;
     let pending = fixture.state.monsters[&boss].pending_boss_warnings.clone();
     assert_eq!(pending.len(), 2);
-    assert!((pending[0].at_ms as i64 - now as i64 - 1_000).abs() <= 1);
-    assert!((pending[1].at_ms as i64 - now as i64 - 3_000).abs() <= 1);
+    assert_eq!(pending[0].at_ms, now + 1_000);
+    assert_eq!(pending[1].at_ms, now + 3_000);
     assert_eq!(pending[0].effect, 90000100);
     assert_eq!(pending[1].effect, 90000101);
     assert_eq!(pending[0].target, leader);
@@ -5279,7 +5284,7 @@ async fn whale_boss_server_warnings_follow_eruptions_and_stop_with_the_cast() {
         .unwrap()
         .pending_boss_warnings
         .push(pending[0]);
-    fixture.state.kill_monster(boss, crate::now_ms());
+    fixture.state.kill_monster(boss, fixture.state.now_ms());
     assert!(fixture
         .state
         .monsters
@@ -5344,7 +5349,7 @@ async fn whale_boss_silence_prevents_invisible_casts_and_cooldown_consumption() 
 async fn whale_boss_effective_chant_shifts_warnings_hits_and_busy_time() {
     let (mut fixture, _run_id, boss, _leader, _center) =
         whale_effect_fixture(install_whale_chant_skill).await;
-    let now = crate::now_ms();
+    let now = fixture.state.now_ms();
     fixture
         .state
         .monsters
@@ -5378,18 +5383,17 @@ async fn whale_boss_effective_chant_shifts_warnings_hits_and_busy_time() {
         response(&outputs(&mut fixture.leader_frames), msg_id::USE_IN_SKILL);
     assert_eq!(show.chant_ms, 500);
     let unit = &fixture.state.monsters[&boss];
-    assert!((unit.busy_until_ms as i64 - now as i64 - 5_500).abs() <= 1);
-    assert!(
-        (unit.boss_rotation.as_ref().unwrap().runtime.busy_until_ms - now as i64 - 5_500).abs()
-            <= 1
-    );
-    assert!(
-        (unit.pending_boss_warnings[0].at_ms as i64 - now as i64 - 1_500).abs() <= 1,
+    assert_eq!(unit.busy_until_ms, now + 5_500);
+    let rotation_busy = unit.boss_rotation.as_ref().unwrap().runtime.busy_until_ms;
+    assert_eq!(rotation_busy, now as i64 + 5_500);
+    assert_eq!(
+        unit.pending_boss_warnings[0].at_ms,
+        now + 1_500,
         "warning at {}, now {now}, base {:?}",
         unit.pending_boss_warnings[0].at_ms,
         skill.ground_warnings
     );
-    assert!((unit.pending_boss_hits[0].at_ms as i64 - now as i64 - 2_000).abs() <= 1);
+    assert_eq!(unit.pending_boss_hits[0].at_ms, now + 2_000);
 }
 
 #[tokio::test]
@@ -5401,7 +5405,7 @@ async fn whale_boss_charge_moves_before_the_show_and_captures_the_new_origin() {
     let walk_from = whale_open_forward_line(&nav, near, 2.5);
     let segment_from = [walk_from[0] - 5.0, walk_from[1], walk_from[2]];
     fixture.state.monsters.get_mut(&boss).unwrap().pos = segment_from;
-    let now = crate::now_ms();
+    let now = fixture.state.now_ms();
     fixture.state.monsters.get_mut(&boss).unwrap().moving = Some(WalkSegment {
         from: segment_from,
         to: [walk_from[0] + 5.0, walk_from[1], walk_from[2]],
@@ -5433,7 +5437,7 @@ async fn whale_boss_charge_moves_before_the_show_and_captures_the_new_origin() {
     );
     assert_eq!(end[0], start[0]);
     assert_eq!(fixture.state.monsters[&boss].face, 0.0);
-    assert!((fixture.state.monsters[&boss].busy_until_ms as i64 - now as i64 - 5_450).abs() <= 1);
+    assert_eq!(fixture.state.monsters[&boss].busy_until_ms, now + 5_450);
     assert_eq!(
         fixture.state.monsters[&boss].pending_boss_hits[0].center,
         end
@@ -5511,7 +5515,7 @@ async fn whale_boss_knockback_moves_victims_and_respects_displacement_immunity()
         .push(ActiveBuff {
             guid: 2,
             config_id: 6100301,
-            expire_ms: crate::now_ms() + 60_000,
+            expire_ms: fixture.state.now_ms() + 60_000,
             duration_ms: 60_000,
             pile: 1,
             source_id: member,
@@ -5970,9 +5974,13 @@ async fn melody_water_wall_spawns_invulnerable_almagia_and_opens_lope_before_lau
         .unwrap()
         .waves
         .pending = vec![(0, lope_wave)];
+    let before_ms = crate::now_ms();
     fixture.state.tick_guild_challenge_melody_waves();
+    let after_ms = crate::now_ms();
     assert!(fixture.state.melody_lope_form.contains(&1));
-    assert!(fixture.state.melody_runs[&run_id].lope_until_ms >= crate::now_ms() + duration_ms - 1);
+    let lope_until_ms = fixture.state.melody_runs[&run_id].lope_until_ms;
+    assert!(lope_until_ms >= before_ms + duration_ms);
+    assert!(lope_until_ms <= after_ms + duration_ms);
     let _ = boss;
     let _ = fixture.cleanup;
 }

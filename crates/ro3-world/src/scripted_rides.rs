@@ -782,7 +782,6 @@ impl LoopState {
         let target_row = target.and_then(|seat| data.row("VehicleSeatConfig", seat));
         let allowed = target.is_some()
             && request.seat_idx != current.seat_index
-            && target_row.is_some()
             && self
                 .sessions
                 .get(&session_id)
@@ -797,7 +796,7 @@ impl LoopState {
                 .instance_scripts
                 .get(&current.instance_id)
                 .is_some_and(|script| script.actors.get(current.actor_uid).is_some());
-        if !allowed {
+        let Some(target_row) = target_row.filter(|_| allowed) else {
             self.send_game(
                 session_id,
                 war_vehicles::MSG_CHANGE_VEHICLE_SEAT,
@@ -807,8 +806,7 @@ impl LoopState {
                 },
             );
             return true;
-        }
-        let target_row = target_row.unwrap();
+        };
         let next = RideSeat {
             seat_index: request.seat_idx,
             seat_type: int(target_row, "_iType"),

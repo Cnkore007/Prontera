@@ -1823,6 +1823,8 @@ impl RoleStore {
                 )?;
                 conn.execute("DELETE FROM item WHERE role_id = ?1", [id])?;
                 for item in &items {
+                    let attrs = serialize_json(&item.attrs)?;
+                    let enchantments = serialize_json(&item.enchantments)?;
                     conn.execute(
                         "INSERT INTO item
                          (role_id, guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments,
@@ -1838,8 +1840,8 @@ impl RoleStore {
                             item.expire_tm,
                             item.is_locked,
                             item.grid,
-                            serde_json::to_string(&item.attrs).unwrap(),
-                            serde_json::to_string(&item.enchantments).unwrap(),
+                            attrs,
+                            enchantments,
                             item.bind_type,
                             item.bind_expire,
                         ],
@@ -2891,6 +2893,8 @@ pub(crate) fn replace_bag(
 ) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM item WHERE role_id = ?1", [id])?;
     for item in items {
+        let attrs = serialize_json(&item.attrs)?;
+        let enchantments = serialize_json(&item.enchantments)?;
         conn.execute(
             "INSERT INTO item
              (role_id, guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments,
@@ -2906,8 +2910,8 @@ pub(crate) fn replace_bag(
                 item.expire_tm,
                 item.is_locked,
                 item.grid,
-                serde_json::to_string(&item.attrs).unwrap(),
-                serde_json::to_string(&item.enchantments).unwrap(),
+                attrs,
+                enchantments,
                 item.bind_type,
                 item.bind_expire,
             ],
@@ -2921,6 +2925,11 @@ pub(crate) fn replace_bag(
         )?;
     }
     Ok(())
+}
+
+fn serialize_json<T: serde::Serialize>(value: &T) -> rusqlite::Result<String> {
+    serde_json::to_string(value)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
 
 fn now_secs() -> i64 {
