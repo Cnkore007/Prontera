@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      retry_failed:
+        description: "Retry each failed test once (diagnostic runs only)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -93,6 +98,9 @@ jobs:
         run: cargo check --workspace --locked
 
   test:
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUST_MIN_STACK: "16777216"
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -102,6 +110,7 @@ jobs:
           persist-credentials: false
 
       - name: Install stable Rust toolchain
+        id: rust
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: "stable"
@@ -114,16 +123,51 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-prontera-test-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-prontera-test-v2-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-prontera-test-
+            ${{ runner.os }}-prontera-test-v2-${{ steps.rust.outputs.cachekey }}-
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39
+        with:
+          tool: cargo-nextest@0.9.154
 
       - name: Test workspace
         env:
-          RUST_MIN_STACK: 16777216
-        run: cargo test --workspace --locked
+          RETRIES: ${{ github.event_name == 'workflow_dispatch' && inputs.retry_failed && '1' || '0' }}
+        run: cargo nextest run --workspace --locked --retries "$RETRIES"
+
+      - name: Test documentation
+        run: cargo test --workspace --locked --doc
+
+  paths:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip_cross: ${{ steps.diff.outputs.skip_cross }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Classify the PR merge diff
+        id: diff
+        shell: bash
+        run: |
+          # The first parent is the PR base. Treat renames as delete + add.
+          if git rev-parse --verify --quiet 'HEAD^2' >/dev/null &&
+             git diff --quiet --no-renames HEAD^1 HEAD -- . \
+               ':(top,glob,exclude)*.md' ':(top,glob,exclude)docs/**/*.md' \
+               ':(top,glob,exclude)scripts/*.sh'; then
+            echo "skip_cross=true" >> "$GITHUB_OUTPUT"
+          fi
 
   cross-check:
+    needs: paths
+    # A skipped or failed classifier must never suppress main/manual or code checks.
+    if: ${{ !cancelled() && needs.paths.outputs.skip_cross != 'true' }}
     name: Check (${{ matrix.os }})
     strategy:
       fail-fast: false
