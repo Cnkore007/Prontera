@@ -16,9 +16,9 @@
 ## 结论
 
 - Prontera 的核心服务端骨架已接近 ro3emu：登录、双 Gate、单线程世界循环、SQLite WAL、场景/AOI、战斗、背包装备、社交、公会、领土与生活职业均有可运行路径。
-- 内容广度仍有明显差距。按上游 113 个领域 `*Service.cs` 根等权统计：**20 个主路径覆盖、53 个部分覆盖、40 个缺失**。
-- 以“主路径覆盖 = 1、部分覆盖 = 0.5、缺失 = 0”计算，粗粒度覆盖率为 **41.2%**；其中至少存在可玩路径的服务占 **64.6%**。该数字只衡量功能清单广度，不代表代码质量、代码行覆盖率或真实客户端兼容率。
-- 最大缺口集中在：宠物/坐骑/图腾/时装、Paragon/Starshatter、交易/摊位/普通拍卖、冒险/酒馆/语音、Survivor/Chicken 等活动，以及完整攻城与阵营世界。Ilmata 拍卖闭环已补齐；玩家上架是上游明确不注册的客户端契约。
+- 内容广度仍有明显差距。上次按上游 113 个领域 `*Service.cs` 根等权统计的历史快照为：**20 个主路径覆盖、53 个部分覆盖、40 个缺失**；本轮新增实现后尚未重算。
+- 历史快照以“主路径覆盖 = 1、部分覆盖 = 0.5、缺失 = 0”计算，粗粒度覆盖率为 **41.2%**，至少存在可玩路径的服务占 **64.6%**。这些不是当前完成率，也不代表代码质量、代码行覆盖率或真实客户端兼容率。
+- 当前主要缺口集中在：通用宠物跟随/战斗、图腾技能效果、Emblem 完整养成、坐骑属性、Starshatter、Survivor 商店/遭遇/观战/周任务、完整攻城与阵营世界。Mock Battle 与 Survivor 核心服务端子集、经济、语音、酒馆、冒险团和基础外观/成长已补齐；Ilmata 拍卖闭环已补齐，玩家上架是上游明确不注册的客户端契约。
 - ro3emu `v1.0.42` 相对上次审计基线主要新增登录、生命周期、tick recorder、dormancy 与 combat stats 性能优化；Prontera 已补齐 Ride 路线与驾驶切片、companions、16 脚本/50 raid trial 全目录、Tower/Valhalla/Realm/Training、技能 cleanse、Melody 30% 与 ChaosCourt 服务端闭环。
 
 ## 统计口径
@@ -38,30 +38,30 @@
 | 协议 `.proto` | 147 | 147 | Prontera 的协议覆盖面较完整 |
 | 配置表类型 | 307 | 动态 JSON/TSV 读取 | 配置组织方式不同 |
 | 自动化测试证据 | 1,731 个 `[Fact]` / `[Theory]` | 1,229 个通过用例（串行、16 MiB 测试线程栈） | 上游还有 LoadTest、Bot、Setup、Patcher 测试项目；默认并行会触发既有重连测试栈上限 |
-| SQLite Schema | v9 | v64 | 迁移策略和表拆分不同，版本号不可直接比较 |
+| SQLite Schema | v9 | v70 | 迁移策略和表拆分不同，版本号不可直接比较 |
 
 ## 分系统对比
 
 | 系统 | ro3emu 当前实现 | Prontera 当前实现 | 判断 |
 | --- | --- | --- | --- |
-| 协议、HTTP、MicroGate、GameGate | 完整客户端协议、双 Gate、HTTP、面板与语音入口 | 147 份 proto、RSA/zlib/RC4、HTTP/MicroGate/GameGate、静音重连 | 核心协议覆盖高；面板、语音、启动器缺失 |
+| 协议、HTTP、MicroGate、GameGate | 完整客户端协议、双 Gate、HTTP、面板与语音入口 | 147 份 proto、RSA/zlib/RC4、HTTP/MicroGate/GameGate、静音重连、77017–77019 语音消息 | 核心协议覆盖高；面板与启动器缺失 |
 | 账号、会话、封禁、重连 | 账号、令牌、封禁、角色会话、断线恢复、关服 drain | PBKDF2、令牌、封禁、同角色重连、grace、最终保存与 drain | 主路径覆盖 |
 | 地图、场景、导航、AOI | 场景、传送、Kafra、wing、频道、区域、可见性、夜景 | 场景、导航高度、传送、Kafra、wing、频道、AOI、区域触发 | 主路径覆盖；夜景和部分最新可见性语义缺失 |
-| 角色成长、技能、天赋 | 等级/职业经验、属性、技能、天赋、共鸣、Paragon、职业专精 | 属性、等级/职业经验、技能、天赋、功能开放、战力 | 部分覆盖；Paragon、共鸣和职业专精不足 |
+| 角色成长、技能、天赋 | 等级/职业经验、属性、技能、天赋、共鸣、Paragon、职业专精 | 属性、等级/职业经验、技能、天赋、Emblem/Job Resonance、Paragon、职业专精、战力 | 部分覆盖；职业专精任务目标、坐骑属性与边界待补 |
 | 战斗、Buff、怪物 AI | 伤害/治疗、控制、能量、光环、Boss 技能、召唤、宠物战斗、cleanse | 普攻/技能、Buff/Debuff、护盾、周期效果、光环、控制、技能 cleanse、Boss 轮转/召唤/地面物/位移 | 部分覆盖；宠物战斗与完整技能族仍缺失 |
-| 背包、装备、卡牌、制造 | 装备、鉴定、词条、强化、精炼、卡牌图鉴/闪卡、制造、附魔、时装/坐骑/图腾 | 背包、装备、鉴定、强化、精炼、卡牌镶嵌/升级/方案、制造、附魔、奖励盒 | 部分覆盖；图鉴/闪卡及外观养成缺失 |
+| 背包、装备、卡牌、制造 | 装备、鉴定、词条、强化、精炼、卡牌图鉴/闪卡、制造、附魔、时装/坐骑/图腾 | 背包、装备、鉴定、强化、精炼、卡牌镶嵌/升级/方案、制造、附魔、奖励盒、时装/坐骑/职业专精/图腾 | 部分覆盖；图鉴/闪卡、图腾技能效果与坐骑属性缺失 |
 | 生活职业与 Bonus Time | 职业、配方、采集、称号、活力、魔法食物、AFK | 职业、锻造、采集/小游戏、称号/技能修正、活力药剂、魔法食物、季节重置、Bonus Time | 主路径覆盖；Type 35 同样明确排除 |
-| 任务、日常、活动 | 47 个 NewActivity 行、任务域、活动通行证、月卡、抽卡、探索、Journey、Season Eve 等 | 任务子集、每日/每周、七日签到、阶段/成长、MVP、Rift、Mock 壳 | 部分覆盖；大量活动系统缺失 |
+| 任务、日常、活动 | 47 个 NewActivity 行、任务域、活动通行证、月卡、抽卡、探索、Journey、Season Eve 等 | 任务子集、每日/每周、七日签到、阶段/成长、MVP、Rift、Mock Battle 战场、Survivor 核心流程 | 部分覆盖；大量活动与 Survivor 商店/遭遇/观战/周任务仍缺失 |
 | 普通副本与匹配 | 单人/组队实例、匹配、统计、义务结算、Phantom/Valhalla/Realm/Tower/Training | 单人/组队实例、匹配、波次、统计；Tower、Valhalla、Realm、Training 服务端闭环已接入 | 部分覆盖；Phantom 与官方客户端特殊副本完整表现未验证 |
 | 脚本化剧情副本 | 12 个重建场景及 Ride、Cannon、Companion、Raid Trials 等 | 12 个目录场景全部进入目录；guides、cannon、seek/shelter/slide/shuffle、ride/drive、companions 与续关已接入；16 个 raid 脚本、50 个 trial、12 种规则已接入 | 部分覆盖；全目录不表示真实客户端或 inferred 规则已认证 |
 | OnePiece / Rift | 公共地图、队伍 ready check、私有 Boss、奖励与 tracker | 公共石柱、轮次、ready check、私有房间、超时/团灭、持久化奖励 | 主路径覆盖；三客户端加密 E2E 待补 |
-| Mock Battle / Survivor | Mock 40v40、Survivor 职业/观战/商店/遭遇/周任务 | Mock 仅活动阶段、报名、取消和 5070 资料壳；Survivor 缺失 | Mock 部分覆盖；Survivor 缺失 |
+| Mock Battle / Survivor | Mock 40v40、Survivor 职业/观战/商店/遭遇/周任务 | Mock 40v40 战场/计分/Madogear/原子奖励，Survivor 匹配/职业/选点/毒圈/物资/复活/排名/积分 | 两者均为部分覆盖；Survivor 商店、Magic Dice/Adventure、完整 follow、观战与周任务缺失；真实客户端未验证 |
 | Ilmata / Guild Challenge | 管理、单/多场景、Whale、Melody 90%/30%/P2–P3、ChaosCourt、剧情与拍卖 | 管理、单/多场景、Whale 迁移/鲸背、Melody P2–P3/Opening Movement、ChaosCourt、剧情/Kafra/大厅、个人奖励与拍卖闭环 | 部分覆盖；代理/预购/批量/世界转移/dungeon 放弃与流拍/绑定邮件/个人历史已实现；玩家上架为上游禁止契约，inferred 规则与真实客户端兼容未验证 |
 | 公会 | 创建、科技、建筑、之家、篝火、商队、黑市、联赛、招募、弹劾、合并、狩猎、语音 | 创建、科技、建筑、之家、篝火、商队、黑市、联赛、邮件、召集 | 部分覆盖；弹劾、合并、狩猎、语音、雕像和精英赛制缺失 |
 | 领土、攻城、阵营 | 领土战、拍卖、战争机器、护送、荣耀、完整攻城与阵营日常 | 领土层级、拍卖、队列、据点、机器/载具/炮弹、护送、赛季荣耀 | 部分覆盖；攻城器械/城墙/弓箭/召唤台及阵营世界缺失 |
-| 交易与经济 | 玩家交易、摊位、世界/公会/活动拍卖、礼物码、付费商品 | NPC/点/公会商店、货币兑换、公会黑市、领土拍卖、邮件 | 部分覆盖；玩家交易、摊位、普通拍卖、礼物码缺失 |
-| 社交 | 好友群组/礼物、队伍、聊天/号角、语音、酒馆、冒险团、评价、社交外观 | 地图/队伍/私聊、离线消息、好友、五人队伍、邮件 | 部分覆盖；语音、酒馆、冒险团、好友群组/礼物缺失 |
-| 宠物、坐骑、图腾、时装 | 宠物孵化/战斗/跟随、坐骑、神圣图腾、时装 | Tower 宠物编队与战斗已接入；通用宠物孵化/跟随、坐骑、图腾与时装仍缺失 | 部分覆盖；通用宠物、坐骑、图腾和时装缺失 |
+| 交易与经济 | 玩家交易、摊位、世界/公会/活动拍卖、礼物码、付费商品 | NPC/点/公会商店、货币兑换、公会黑市、领土/世界/活动拍卖、邮件、玩家市场/托管交易、摊位、礼物码 | 部分覆盖；真实支付未接入，拍卖与玩家交易专项客户端验证待补 |
+| 社交 | 好友群组/礼物、队伍、聊天/号角、语音、酒馆、冒险团、评价、社交外观 | 地图/队伍/私聊、离线消息、好友、五人队伍、邮件、语音、酒馆、冒险团 | 部分覆盖；好友群组/礼物、评价与社交外观缺失 |
+| 宠物、坐骑、图腾、时装 | 宠物孵化/战斗/跟随、坐骑、神圣图腾、时装 | Tower 宠物编队/战斗、通用宠物孵化/升级/编队/支援、坐骑租赁/骑乘、时装、图腾/Emblem/Paragon 服务端闭环 | 部分覆盖；通用宠物跟随/战斗、图腾技能实际效果与坐骑属性缺失 |
 | Web 面板与客户端工具 | 玩家/管理面板、GM、Wiki、启动器、补丁、更新器、数据导出、负载测试 | `/status`、`/metrics`、`/online`、系统邮件与无头 bot/E2E | 明显缺失 |
 
 ## ro3emu 最新增量
@@ -108,7 +108,9 @@
 - Training 完成时原子保存 Schema v64 的权威结果 BLOB、同步 5069/30401 并推进任务 210006，重复完成不重复计数；重置重建假人并下发空闲快照。
 - Tower 结算接入 101007/101010 参与/胜利计数和 101014/104008 最高楼层，Valhalla 通关接入 334001；任务进度与副本奖励同事务提交，并在登录和接取任务时补算历史状态。
 
-## Service 根覆盖统计
+## Service 根覆盖统计（2026-12-22 历史快照）
+
+以下分类保留审计时点证据；本轮 Mock Battle、Survivor、经济和角色社交增量不在这里重新计分，不能把表中的“缺失”直接当作当前状态。当前状态以“分系统对比”和优先建议为准。
 
 | 领域 | 主路径覆盖 | 部分覆盖 | 缺失 | 合计 |
 | --- | ---: | ---: | ---: | ---: |
@@ -132,20 +134,20 @@
 - **Dungeon**：主路径 `InstanceService`、`RealmOfGodsService`、`TowerService`、`TrainingService`、`ValhallaService`；部分 `ChaosCourtService`、`DungeonMatchService`、`DungeonService`、`DungeonStatisticsService`、`MelodyBulletsService`、`MelodyStaffService`、`RaidTrialsService`、`ScriptedDungeonService`、`WhaleBackService`；缺失 无。
 - **Guild**：主路径 `GuildCampfireService`、`GuildCaravanService`、`GuildTechService`；部分 `GuildChallengeService`、`GuildHomeService`、`GuildLeagueService`、`GuildService`、`GuildWartimeService`；缺失 `DraculaWeddingService`、`GuildHuntingService`、`GuildVoiceService`。
 - **Market**：主路径 `AuctionService`；部分 `ShopService`；缺失 `GiftCodeService`、`StallsService`、`TradeService`。
-- **Social**：主路径 `MailService`；部分 `ChatService`、`FriendExtraService`、`PersonalService`、`TeamService`；缺失 `AdventureGroupService`、`EmojiService`、`FeedbackService`、`PraiseService`、`SocialOutfitService`、`TavernService`。
+- **Social**：主路径 `MailService`；部分 `ChatService`、`FriendExtraService`、`PersonalService`、`TeamService`；`AdventureGroupService` 与 `TavernService` 已补齐服务端子集，仍缺 `EmojiService`、`FeedbackService`、`PraiseService`、`SocialOutfitService`。
 - **Territory**：主路径 `TerritoryEscortService`；部分 `TerritoryWarsService`、`WarMachineService`；缺失 `FactionWorldService`、`SiegeService`。
 
 ## 优先建议
 
 1. **继续对齐 Ilmata 增量**：战斗 P2–P3、剧情/Kafra/大厅和拍卖闭环已完成；下一步是真实客户端验证。玩家上架保持关闭，与上游客户端契约一致。
 2. **验证脚本副本基础能力**：companions、ride/drive、raid trial 全目录与 Tower/Valhalla/Realm/Training 已完成；下一步是官方客户端回放与 inferred 规则录制对照。
-3. **补 Mock Battle 与 Survivor**：从当前 Mock 壳进入真实战场生成、计分、结算和奖励。
-4. **补经济闭环**：玩家交易、摊位、普通拍卖和礼物码，优先于新的外围活动。
-5. **补宠物/坐骑/图腾/时装**：这些是角色养成和客户端展示的主要缺口。
-6. **最后补产品化能力**：Web 面板、客户端补丁/启动器、语音、负载测试和真实客户端验证。
+3. **验证并补 Mock Battle 与 Survivor 剩余分支**：当前已具备 Mock 战场和 Survivor 核心闭环；下一步是官方客户端回放，以及 Survivor 商店、Magic Dice/Adventure、完整 follow、观战与周任务。
+4. **补角色成长剩余闭环**：通用宠物跟随/战斗、图腾技能效果、Emblem 完整养成、坐骑属性与职业专精任务目标。
+5. **补公会与领土**：弹劾、合并、狩猎、精英赛制、助攻、完整攻城与阵营世界。
+6. **最后补产品化能力**：Web 面板、客户端补丁/启动器、负载测试和真实客户端验证。
 
 ## 验证边界
 
 - 本报告是源码级对比，没有在当前机器上运行 ro3emu 的完整 .NET 测试套件，也没有进行官方客户端实测。
-- Prontera 侧已验证：Debug 1,229 个测试通过、严格 Clippy 零警告、`cargo audit` 通过（5 条既有警告）、加密 E2E 通过并记录 25 条 kill receipts，队伍、公会与副本专项 E2E 通过；Melody 专项 19 个测试通过。
+- 2026-12-22 审计时点已验证：Debug 1,229 个测试通过、严格 Clippy 零警告、`cargo audit` 通过（5 条既有警告）、加密 E2E 通过并记录 25 条 kill receipts，队伍、公会与副本专项 E2E 通过；Melody 专项 19 个测试通过。本轮最新验证结果见 `PROJECT_STATUS.md`。
 - 上游大量规则标有 **(inferred)**；其文档也明确说明许多行为未经过原生客户端验证。因此本报告比较的是两套服务端实现，不是原服行为认证。

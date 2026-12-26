@@ -42,7 +42,7 @@ pub const TRIGGER_TASK_EVENT: u32 = 31214;
 pub const TASK_TRACK_TELEPORT: u32 = 30016;
 pub const FINISH_PYD_TASK: u32 = 31213;
 
-const TASK_RUNNING: i32 = 2;
+pub(crate) const TASK_RUNNING: i32 = 2;
 const TASK_FINISH: i32 = 3;
 const TASK_STATUS_DELIVERY: i32 = 4;
 const TARGET_DIALOG: i64 = 104001;
@@ -75,6 +75,7 @@ const TARGET_TOWER_FLOOR: i64 = 101014;
 const TARGET_TOWER_FLOOR_REACHED: i64 = 104008;
 const TARGET_VALHALLA_LAYER: i64 = 334001;
 const TARGET_CONNECT_AFK: i64 = 106014;
+const TARGET_TAVERN_STAY: i64 = 106010;
 const ACTION_CONSUME_ITEM: i64 = 20;
 const ACTION_ENTER_CUT_SCENE: i64 = 621;
 const ERROR_TASK_MISSING: i32 = 100;
@@ -236,7 +237,7 @@ fn required(target: &[i64]) -> i64 {
         Some(TARGET_JOB_CHANGE | TARGET_TASK_DONE | TARGET_JOB_RANK) => 1,
         Some(TARGET_AFK_TIME) => target.get(1).copied().unwrap_or(0),
         Some(TARGET_RESTRICT_USE) => target.get(2).copied().unwrap_or(0),
-        Some(TARGET_CONNECT_AFK) => target.get(1).copied().unwrap_or(0),
+        Some(TARGET_CONNECT_AFK | TARGET_TAVERN_STAY) => target.get(1).copied().unwrap_or(0),
         Some(TARGET_PYD_DOWNLOAD) => 1,
         Some(TARGET_VALHALLA_LAYER) => 1,
         Some(TARGET_COLLECT | TARGET_SUBMIT | TARGET_CLIENT_INTERACT) => {
@@ -277,6 +278,7 @@ fn supported_target(target: &[i64]) -> bool {
             | TARGET_AFK_TIME
             | TARGET_RESTRICT_USE
             | TARGET_CONNECT_AFK
+            | TARGET_TAVERN_STAY
             | TARGET_ONEPIECE_COUNT
             | TARGET_VAULT_JOIN
             | TARGET_GVE_JOIN
@@ -284,6 +286,49 @@ fn supported_target(target: &[i64]) -> bool {
         ) => true,
         _ => false,
     }
+}
+
+pub(crate) fn advance_tavern_stay(
+    book: &mut DbTaskInfo,
+    defs: &HashMap<i64, TaskDef>,
+    seconds: i64,
+) -> Vec<TaskInfo> {
+    let mut changed = Vec::new();
+    if seconds <= 0 {
+        return changed;
+    }
+    for info in book.infos.values_mut() {
+        if info.status != TASK_RUNNING {
+            continue;
+        }
+        let Some(def) = defs.get(&info.task_id) else {
+            continue;
+        };
+        let mut advanced = false;
+        for (index, target) in def.targets.iter().enumerate() {
+            if index >= info.complete_num.len() || target.first() != Some(&TARGET_TAVERN_STAY) {
+                continue;
+            }
+            let needed = required(target);
+            if needed <= 0 || info.complete_num[index] >= needed {
+                continue;
+            }
+            info.complete_num[index] = info.complete_num[index].saturating_add(seconds).min(needed);
+            advanced = true;
+        }
+        if advanced {
+            if !def.targets.is_empty()
+                && def.targets.iter().all(|target| supported_target(target))
+                && def.targets.iter().enumerate().all(|(index, target)| {
+                    info.complete_num.get(index).copied().unwrap_or(0) >= required(target)
+                })
+            {
+                info.status = TASK_FINISH;
+            }
+            changed.push(info.clone());
+        }
+    }
+    changed
 }
 
 fn kill_target_matches(target: &[i64], npc_id: i32, scene: i64) -> bool {
@@ -2110,7 +2155,7 @@ impl LoopState {
         );
     }
 
-    async fn commit_task_state(
+    pub(crate) async fn commit_task_state(
         &mut self,
         session_id: u64,
         book: DbTaskInfo,
@@ -2890,6 +2935,20 @@ impl LoopState {
                 self.task_delivery_error(session_id, automatic, ERROR_UNKNOWN, one.id);
                 continue;
             }
+            if def.task_type == 23 {
+                let bond_points = ordinary
+                    .iter()
+                    .filter(|(entry, _)| *entry == i64::from(crate::adventure_group::BOND_POINTS))
+                    .map(|(_, count)| *count)
+                    .sum();
+                crate::adventure_group::task_delivered(
+                    self,
+                    role_id,
+                    def.task_type,
+                    &[(crate::adventure_group::BOND_POINTS, bond_points)],
+                )
+                .await;
+            }
             if let Some(live) = self
                 .sessions
                 .get_mut(&session_id)
@@ -3042,6 +3101,7 @@ mod tests {
             guide_routes: Vec::new(),
             guide_paths: HashMap::new(),
             patrol_paths: HashMap::new(),
+            air_walls: HashMap::new(),
         }
     }
 

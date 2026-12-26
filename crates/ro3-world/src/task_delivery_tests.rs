@@ -246,6 +246,7 @@ async fn make_fixture_with_limit(base_exp: i64, initial_exp: i64, base_limit: i3
         &[],
         &[],
         &[],
+        &[],
     );
     let role_id = created.id;
     let hp = crate::property_value(&properties, crate::attr::HP).max(1);
@@ -317,6 +318,8 @@ async fn make_fixture_with_limit(base_exp: i64, initial_exp: i64, base_limit: i3
         currency: vec![(7, 50)],
         item_use_times: Default::default(),
         shop: Default::default(),
+        appearance: Default::default(),
+        growth: Default::default(),
         task_book: None,
     };
     let (frame_tx, frames) = mpsc::channel(256);

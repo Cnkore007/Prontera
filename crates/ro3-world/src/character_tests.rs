@@ -73,6 +73,7 @@ async fn fixture() -> Fixture {
         &[],
         &[],
         &[],
+        &[],
     );
     let hp = property_value(&properties, attr::HP).max(1);
     let sp = property_value(&properties, attr::SP).max(0);
@@ -143,6 +144,8 @@ async fn fixture() -> Fixture {
         currency: Vec::new(),
         item_use_times: Default::default(),
         shop: Default::default(),
+        appearance: Default::default(),
+        growth: Default::default(),
         task_book: None,
     };
     let (tx, frames) = mpsc::channel(128);

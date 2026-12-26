@@ -141,6 +141,7 @@ async fn make_fixture_with_limit(base_limit: i32) -> Fixture {
         &[],
         &[],
         &[],
+        &[],
     );
     let hp = property_value(&properties, attr::HP).max(1);
     let sp = property_value(&properties, attr::SP).max(0);
@@ -211,6 +212,8 @@ async fn make_fixture_with_limit(base_limit: i32) -> Fixture {
         currency: vec![(7, 50)],
         item_use_times: Default::default(),
         shop: Default::default(),
+        appearance: Default::default(),
+        growth: Default::default(),
         task_book: None,
     };
     let (frame_tx, frames) = mpsc::channel(128);

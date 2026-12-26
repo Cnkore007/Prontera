@@ -23,7 +23,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use ro3_crypto::GateCrypto;
-use ro3_db::{AccountStore, Db, DbConfig, RoleStore};
+use ro3_db::{AccountStore, Db, DbConfig, GiftCodeStore, RoleStore};
 use ro3_http::{HttpConfig, HttpState, SystemMailRequest, SystemMailSender};
 use ro3_micro::{
     spawn_micro_gate, ClusterConfig, GateAuthRegistry, MicroGateState, MicroRouter,
@@ -265,6 +265,7 @@ async fn main() -> Result<()> {
     let social =
         ro3_micro::social::shared_state_with_data(db.clone(), roles.clone(), game_data.clone());
 
+    let party_service = Arc::new(ro3_micro::services::PartyService::default());
     let world = WorldHandle::start(
         WorldConfig {
             tick_ms: config.world.tick_ms,
@@ -278,6 +279,7 @@ async fn main() -> Result<()> {
             guild_blocked_words: config.world.guild_blocked_words.clone(),
             reconnect_grace_seconds: config.world.reconnect_grace_seconds,
             mail: Some(social.mail.clone()),
+            party_service: Some(party_service.clone()),
         },
         roles.clone(),
         world_data,
@@ -324,6 +326,12 @@ async fn main() -> Result<()> {
         online.clone(),
         metrics_json,
     )
+    .with_gift_codes(
+        Arc::new(GiftCodeStore::new(db.clone())),
+        roles.clone(),
+        game_data.clone(),
+        Arc::new(ro3_http::AccountRateLimiter::new(10)),
+    )
     .with_system_mail_sender(Arc::new(HttpMailSender {
         mail: social.mail.clone(),
     }));
@@ -351,8 +359,10 @@ async fn main() -> Result<()> {
             roles.db().clone(),
         )),
     ));
+    let mut micro_router = MicroRouter::with_rank_service(rank.clone());
+    micro_router.party = party_service;
     let micro_state = Arc::new(MicroGateState {
-        router: MicroRouter::with_rank_service(rank.clone()),
+        router: micro_router,
         services: MicroServiceState {
             accounts: accounts.clone(),
             roles: roles.clone(),

@@ -58,6 +58,10 @@ pub struct Letter {
     pub retain_until_claimed: bool,
     #[serde(default)]
     pub bind: Vec<i32>,
+    #[serde(default)]
+    pub item_snapshots: Vec<Option<crate::roles::ItemSnapshot>>,
+    #[serde(default)]
+    pub raw_content_params: Vec<u8>,
 }
 
 fn default_claimed() -> bool {
@@ -95,6 +99,8 @@ impl Letter {
             source_key: String::new(),
             retain_until_claimed: false,
             bind: Vec::new(),
+            item_snapshots: Vec::new(),
+            raw_content_params: Vec::new(),
         }
     }
 }
@@ -138,6 +144,31 @@ pub fn validate(mailbox: &mut Mailbox) -> Result<(), crate::DbError> {
             attachment.entry <= 0 || attachment.count <= 0 || attachment.count > i64::from(i32::MAX)
         }) {
             return Err(crate::DbError::Mailbox("invalid mail attachments".into()));
+        }
+        if letter.raw_content_params.len() > 64 * 1024
+            || (!letter.raw_content_params.is_empty()
+                && ro3_proto::romsg::StallsRecord::decode(letter.raw_content_params.as_slice())
+                    .is_err())
+        {
+            return Err(crate::DbError::Mailbox(
+                "invalid raw mail parameters".into(),
+            ));
+        }
+        if !letter.item_snapshots.is_empty()
+            && (letter.item_snapshots.len() != letter.attachments.len()
+                || letter.attachments.iter().zip(&letter.item_snapshots).any(
+                    |(attachment, snapshot)| {
+                        snapshot.as_ref().is_some_and(|item| {
+                            item.entry != attachment.entry
+                                || i64::from(item.stack) != attachment.count
+                                || item.stack <= 0
+                        })
+                    },
+                ))
+        {
+            return Err(crate::DbError::Mailbox(
+                "invalid mail item snapshots".into(),
+            ));
         }
         let source_key = std::mem::take(&mut letter.source_key);
         if !source_key.is_empty() {

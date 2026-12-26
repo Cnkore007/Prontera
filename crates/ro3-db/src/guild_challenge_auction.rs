@@ -3,7 +3,7 @@
 //! Currency movements use conditional SQL updates inside the single writer
 //! transaction, so a bid cannot spend a balance read by an older world tick.
 
-use crate::roles::ItemRow;
+use crate::roles::{ItemRow, ItemSnapshot};
 use crate::{DbError, RoleStore};
 use prost::Message as _;
 use rusqlite::OptionalExtension;
@@ -198,7 +198,7 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn save_mail_in(
+pub(crate) fn save_mail_in(
     conn: &rusqlite::Connection,
     role_id: i64,
     source_key: String,
@@ -206,6 +206,31 @@ fn save_mail_in(
     params: Vec<i64>,
     attachments: Vec<(i32, i64)>,
     bind: Vec<i32>,
+) -> Result<(), DbError> {
+    save_mail_with_items_in(
+        conn,
+        role_id,
+        source_key,
+        template_id,
+        params,
+        attachments,
+        bind,
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_mail_with_items_in(
+    conn: &rusqlite::Connection,
+    role_id: i64,
+    source_key: String,
+    template_id: i32,
+    params: Vec<i64>,
+    attachments: Vec<(i32, i64)>,
+    bind: Vec<i32>,
+    item_snapshots: Vec<Option<ItemSnapshot>>,
+    raw_content_params: Vec<u8>,
 ) -> Result<(), DbError> {
     let now = now_secs();
     let previous = conn
@@ -248,6 +273,8 @@ fn save_mail_in(
     letter.claimed = letter.attachments.is_empty();
     letter.retain_until_claimed = !letter.attachments.is_empty();
     letter.bind = bind;
+    letter.item_snapshots = item_snapshots;
+    letter.raw_content_params = raw_content_params;
     if letter.bind.is_empty() {
         letter.bind = vec![0; letter.attachments.len()];
     }
@@ -322,7 +349,10 @@ fn save_personal_in(
 
 type BagSnapshot = (Vec<ItemRow>, Vec<(i32, i64)>);
 
-fn load_bag_in(conn: &rusqlite::Connection, role_id: i64) -> rusqlite::Result<BagSnapshot> {
+pub(crate) fn load_bag_in(
+    conn: &rusqlite::Connection,
+    role_id: i64,
+) -> rusqlite::Result<BagSnapshot> {
     let mut statement = conn.prepare(
         "SELECT guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments,
                 bind_type, bind_expire

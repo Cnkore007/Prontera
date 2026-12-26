@@ -102,12 +102,15 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 pub mod activities;
+pub mod adventure_group;
 mod aoi;
+pub mod appearance;
 pub mod assets;
 pub mod awards;
 pub mod boss_skills;
 pub mod cards;
 pub mod casual_battle;
+pub mod character_growth;
 #[cfg(test)]
 mod character_tests;
 pub mod chat;
@@ -143,6 +146,7 @@ pub mod league;
 pub mod life_forge;
 pub mod life_jobs;
 pub mod life_titles;
+pub mod market;
 pub mod mvp;
 pub mod npc;
 pub mod party;
@@ -151,6 +155,7 @@ mod raid_trials;
 pub mod reconnect;
 #[cfg(test)]
 mod reconnect_tests;
+mod reward_items;
 pub mod rewards;
 pub mod rift;
 pub mod router;
@@ -162,8 +167,10 @@ mod scripted_rides;
 mod scripted_seek_tests;
 pub mod shop;
 pub mod skills;
+pub mod survivor;
 pub mod talents;
 pub mod tasks;
+pub mod tavern;
 pub mod territory;
 pub mod territory_escort;
 pub mod territory_season;
@@ -182,6 +189,9 @@ pub use walk::WalkCheck;
 pub mod msg_id {
     pub const IM_USER_SIG: u32 = 77001;
     pub const JOIN_CHAT_CHANNEL: u32 = 77002;
+    pub const VOICE_CAPABILITY: u32 = 77017;
+    pub const VOICE_UPLOAD: u32 = 77018;
+    pub const VOICE_FETCH: u32 = 77019;
     pub const CHAT_TUNNEL_UP: u32 = 77010;
     pub const CHAT_TUNNEL_DOWN: u32 = 77011;
     pub const HEARTBEAT: u32 = 1;
@@ -258,6 +268,7 @@ pub mod msg_id {
     pub const SYNC_AOI_VIEW: u32 = 31037;
     pub const AOI_ATTR_CHANGE: u32 = 31048;
     pub const ENTITY_BASE_CHANGE: u32 = 31049;
+    pub const PENDANT_UPDATE: u32 = 31015;
     pub const SELF_INFO_END_FRAME_NOTIFY: u32 = 31053;
     pub const NAME_BOARDS: u32 = 31045;
     pub const MOVEMENT_CHANGE: u32 = 31081;
@@ -569,6 +580,8 @@ pub struct WorldConfig {
     pub mail: Option<MailService>,
     /// Case-insensitive substrings refused in guild-authored text.
     pub guild_blocked_words: Vec<String>,
+    /// Shared MicroGate Tavern directory, updated from the world loop.
+    pub party_service: Option<Arc<ro3_micro::services::PartyService>>,
 }
 
 impl Default for WorldConfig {
@@ -585,6 +598,7 @@ impl Default for WorldConfig {
             guild_founding: GuildFoundingMode::Instant,
             mail: None,
             guild_blocked_words: Vec::new(),
+            party_service: None,
         }
     }
 }
@@ -829,6 +843,9 @@ struct RoleInWorld {
     item_use_times: DbItemsInfo,
     /// Durable commodity purchase counters (`ShopService.ShopState`).
     shop: shop::ShopState,
+    /// Versioned wardrobe and mount ownership, riding and worn appearances.
+    appearance: ro3_db::AppearanceState,
+    growth: ro3_db::CharacterGrowthState,
     /// Cached quest book and its last persisted protobuf blob for optimistic CAS saves.
     task_book: Option<(ro3_proto::romsg::DbTaskInfo, Option<Vec<u8>>)>,
     /// Item cooldowns by entry, as the end time in ms (`_iCD`; `CombatState.ItemCds`).
@@ -1907,7 +1924,14 @@ struct LoopState {
     party_store: PartyStore,
     guild_store: GuildStore,
     guild_league_store: GuildLeagueStore,
+    market: ro3_db::MarketStore,
+    next_market_tick_ms: u64,
+    stalls: HashMap<i64, ro3_db::StallRow>,
+    viewed_stalls: HashMap<u64, i64>,
+    stall_share_at: HashMap<u64, i64>,
     league_instances: HashMap<(i64, i32, i64, i64), i64>,
+    appearance_store: ro3_db::AppearanceStore,
+    growth_store: ro3_db::CharacterGrowthStore,
     league_instance_data: HashMap<i64, guild_league::LeagueInstance>,
     guild_home_instances: HashMap<i64, i64>,
     guild_home_data: HashMap<i64, guild_home::GuildHomeInstance>,
@@ -1998,6 +2022,7 @@ struct LoopState {
     melody_props: HashMap<i64, guild_challenge_melody_bullets::MelodyProp>,
     next_guild_challenge_auction_tick_ms: u64,
     next_activity_auction_tick_ms: u64,
+    next_world_auction_publication_secs: i64,
     melody_staff_runs: HashMap<i64, guild_challenge_melody_staff::StaffRun>,
     melody_staff_rebuilds: HashMap<i64, (i64, u64, i32)>,
     chaos_court_runs: HashMap<i64, guild_challenge_chaos_court::ChaosRun>,
@@ -2052,6 +2077,7 @@ struct LoopState {
     life_forge: HashMap<i64, life_forge::Runtime>,
     timed_battle: HashMap<i64, timed_battle::State>,
     casual_battle: casual_battle::Runtime,
+    survivor: survivor::Runtime,
     /// Role id -> last committed hostile hit, used by gathering and other combat gates.
     last_combat_ms: HashMap<i64, u64>,
     gathering: HashMap<i64, gathering::SceneGathering>,
@@ -2062,6 +2088,10 @@ struct LoopState {
     party_afk_seconds: HashMap<u64, i64>,
     routes: router::MessageRoutes,
     chat: chat::ChatState,
+    tavern: tavern::Runtime,
+    social_store: ro3_db::social_growth::SocialStore,
+    social_role_states: HashMap<i64, ro3_db::social_growth::SocialRoleState>,
+    adventure_groups: adventure_group::Runtime,
     next_scene_generation: u64,
     next_instance_id: i64,
     next_name_board_tick_ms: u64,
@@ -2096,6 +2126,13 @@ impl LoopState {
             party_store: PartyStore::new(Arc::clone(roles.db())),
             guild_store: GuildStore::new(Arc::clone(roles.db())),
             guild_league_store: GuildLeagueStore::new(Arc::clone(roles.db())),
+            market: ro3_db::MarketStore::new(Arc::clone(roles.db())),
+            appearance_store: ro3_db::AppearanceStore::new(Arc::clone(roles.db())),
+            growth_store: ro3_db::CharacterGrowthStore::new(Arc::clone(roles.db())),
+            next_market_tick_ms: 0,
+            stalls: HashMap::new(),
+            viewed_stalls: HashMap::new(),
+            stall_share_at: HashMap::new(),
             league_instances: HashMap::new(),
             league_instance_data: HashMap::new(),
             guild_home_instances: HashMap::new(),
@@ -2135,7 +2172,7 @@ impl LoopState {
             parties_disabled: false,
             last_party_refresh: std::time::Instant::now(),
             roles: roles.clone(),
-            checkpoints: roles,
+            checkpoints: roles.clone(),
             world_data: world_data.clone(),
             sessions: HashMap::new(),
             pending_final_checkpoints: HashMap::new(),
@@ -2187,6 +2224,7 @@ impl LoopState {
             melody_props: HashMap::new(),
             next_guild_challenge_auction_tick_ms: crate::now_ms().saturating_add(1_000),
             next_activity_auction_tick_ms: crate::now_ms().saturating_add(1_000),
+            next_world_auction_publication_secs: 0,
             melody_staff_runs: HashMap::new(),
             melody_staff_rebuilds: HashMap::new(),
             chaos_court_runs: HashMap::new(),
@@ -2235,6 +2273,7 @@ impl LoopState {
             life_forge: HashMap::new(),
             timed_battle: HashMap::new(),
             casual_battle: casual_battle::Runtime::default(),
+            survivor: survivor::Runtime::default(),
             last_combat_ms: HashMap::new(),
             gathering: HashMap::new(),
             gathering_pending: HashMap::new(),
@@ -2243,6 +2282,10 @@ impl LoopState {
             rift: rift::Runtime::default(),
             party_afk_seconds: HashMap::new(),
             routes: router::core_routes().expect("game message routes are unique"),
+            tavern: tavern::Runtime::default(),
+            social_store: ro3_db::social_growth::SocialStore::new(Arc::clone(roles.db())),
+            social_role_states: HashMap::new(),
+            adventure_groups: adventure_group::Runtime::default(),
             metrics,
         }
     }
@@ -2788,7 +2831,121 @@ impl LoopState {
             casual_battle::SIGNUP => {
                 Box::pin(self.casual_battle_signup(session_id, &body)).await?;
             }
+            casual_battle::TEAM_SET_FLAG
+            | casual_battle::TEAM_RALLY
+            | casual_battle::TEAM_RALLY_REPLY
+            | casual_battle::TEAM_FOLLOW
+            | casual_battle::TEAM_SWAP_POSITION
+            | casual_battle::TEAM_TRANSFER => {
+                Box::pin(self.casual_team_message(session_id, msg_id, &body)).await?;
+            }
+            30117 => {
+                let req = ro3_proto::romsg::GetDungeonStatisticsInDungeonReq::decode(&*body)
+                    .map_err(|_| "bad GetDungeonStatisticsInDungeonReq")?;
+                let _ = req;
+                let info = self.casual_statistics(session_id);
+                self.send_game(
+                    session_id,
+                    30117,
+                    &ro3_proto::romsg::GetDungeonStatisticsInDungeonResp {
+                        result: if info.is_some() {
+                            0
+                        } else {
+                            crate::ERROR_PARAMETER
+                        },
+                        dungeon_statistics: info,
+                    },
+                );
+            }
+            market::QUERY_PRODUCT
+            | market::QUERY_INVENTORY
+            | market::FIND_PRICE
+            | market::BUY_HISTORY
+            | market::SALE_HISTORY
+            | market::OWN_BOOTH
+            | market::CREDIT
+            | market::RECENT_PRICE
+            | market::SEARCH
+            | market::BUY_TOP
+            | market::PUT_ON
+            | market::UNLOCK_SLOT
+            | market::PUT_OFF
+            | market::FOLLOW
+            | market::REFRESH
+            | market::QUERY_SKUS
+            | market::BUY_NORMAL
+            | market::REPRICE
+            | market::QUERY_ALL_INVENTORY
+            | market::PENALTIES
+            | market::MULTI_QUERY
+            | market::PREORDER
+            | market::QUERY_PREORDERS
+            | market::REFUND_PREORDER
+            | market::STALL_START
+            | market::STALL_PUT
+            | market::STALL_REMOVE
+            | market::STALL_UPDATE
+            | market::STALL_BUY
+            | market::STALL_END
+            | market::STALL_INFO
+            | market::STALL_VIEW
+            | market::STALL_RENAME
+            | market::STALL_LEAVE
+            | market::STALL_PRICES
+            | market::STALL_TOP
+            | market::STALL_SHARE => {
+                Box::pin(self.market_request(session_id, msg_id, &body)).await;
+            }
             msg_id::SCENE_LOADED => self.scene_loaded(session_id, &body).await,
+            appearance::USE
+            | appearance::USE_ATTR
+            | appearance::SAVE_PLAN
+            | appearance::APPLY_PLAN
+            | appearance::SET_LIKE
+            | appearance::REDEEM
+            | appearance::MOUNT_SET
+            | appearance::MOUNT_RIDE
+            | appearance::CAREER_LEASE
+            | appearance::CAREER_CANCEL => {
+                appearance::request(self, session_id, msg_id, &body).await;
+            }
+            character_growth::PET_LEVEL
+            | character_growth::PET_PROGRESS
+            | character_growth::PET_STAR
+            | character_growth::PET_COMBINE
+            | character_growth::PET_REBIRTH
+            | character_growth::PET_LINEUP
+            | character_growth::PET_SWITCH_PLAN
+            | character_growth::PET_RENAME_PLAN
+            | character_growth::PET_ACTIVATE
+            | character_growth::PET_GENERATE_EGG
+            | character_growth::PET_COLLECT_EGG
+            | character_growth::PET_ACCELERATE_EGG => {
+                character_growth::request(self, session_id, msg_id, &body).await;
+            }
+            character_growth::TOTEM_SETUP
+            | character_growth::TOTEM_REFINE
+            | character_growth::TOTEM_LEARN
+            | character_growth::TOTEM_UPGRADE
+            | character_growth::TOTEM_COMBINE
+            | character_growth::TOTEM_SWITCH_PLAN
+            | character_growth::TOTEM_RENAME_PLAN
+            | character_growth::TOTEM_SWAP
+            | character_growth::TOTEM_APPRAISE
+            | character_growth::EMBLEM_SETUP
+            | character_growth::EMBLEM_SETDOWN
+            | character_growth::EMBLEM_UPGRADE
+            | character_growth::EMBLEM_SWITCH_PLAN
+            | character_growth::EMBLEM_RENAME_PLAN => {
+                character_growth::request(self, session_id, msg_id, &body).await;
+            }
+            character_growth::PARAGON_ALLOCATE
+            | character_growth::PARAGON_INSTALL
+            | character_growth::PARAGON_REMOVE
+            | character_growth::PARAGON_RESET_ALL
+            | character_growth::PARAGON_RESET_SINGLE => {
+                character_growth::request(self, session_id, msg_id, &body).await;
+            }
             rift::ROUND_INFO => {
                 Box::pin(self.one_piece_info(session_id, &body)).await?;
             }
@@ -2818,7 +2975,17 @@ impl LoopState {
                     .await;
             }
             msg_id::NPC_INTERACTION => {
-                if self.gathering_interact(session_id, &body) {
+                if self
+                    .casual_madogear_interact_req_ready(session_id, &body)
+                    .await
+                    .unwrap_or(false)
+                {
+                    // Mock Battle owns its dynamic vehicle UID namespace.
+                } else if self.survivor_chest_interact(session_id, &body) {
+                    // Survivor owns its dynamic chest UID namespace.
+                } else if self.casual_supply_interact(session_id, &body) {
+                    // Mock Battle owns its supply UID namespace.
+                } else if self.gathering_interact(session_id, &body) {
                     // Gathering claims its entire reserved UID namespace.
                 } else if self.rift_interact(session_id, &body) {
                     // Rift owns its separate reserved UID namespace.
@@ -3114,6 +3281,30 @@ impl LoopState {
             msg_id::DUNGEON_MATCH_CANCEL => self.cancel_dungeon_match(session_id, &body).await?,
             msg_id::DUNGEON_MATCH_READY => self.ready_dungeon_match(session_id, &body).await?,
             msg_id::DUNGEON_MATCH_REMINDER => self.remind_dungeon_match(session_id, &body).await?,
+            survivor::SELECT_CAREER => {
+                self.survivor_select_career(session_id, &body);
+            }
+            survivor::SELECT_POSITION => {
+                self.survivor_select_position(session_id, &body);
+            }
+            survivor::PICKUP
+            | survivor::PICKUP_ALL
+            | survivor::INSERT
+            | survivor::USE
+            | survivor::DISCARD
+            | survivor::ITEM_UPGRADE
+            | survivor::ITEM_UPGRADE_ALL => {
+                self.survivor_item_request(session_id, msg_id, &body);
+            }
+            survivor::FORCE_DEAD => {
+                self.survivor_force_dead(session_id);
+            }
+            survivor::RELIFE => {
+                self.survivor_relife(session_id, &body).await;
+            }
+            survivor::START_REVIVE => {
+                self.survivor_start_revive(session_id);
+            }
             msg_id::GUILD_CREATE => self.guild_create(session_id, &body).await?,
             msg_id::GUILD_RECOMMEND => self.guild_recommend(session_id, &body).await?,
             msg_id::GUILD_HELPER_LIST => self.guild_helper_list(session_id, &body).await?,
@@ -3195,12 +3386,16 @@ impl LoopState {
                 self.guild_vehicle_use(session_id, &body).await?
             }
             war_vehicles::MSG_CHANGE_VEHICLE_SEAT => {
-                if !self.scripted_ride_change_seat(session_id, &body) {
+                if !self.casual_madogear_change_seat(session_id, &body)
+                    && !self.scripted_ride_change_seat(session_id, &body)
+                {
                     self.change_vehicle_seat(session_id, &body).await?
                 }
             }
             war_vehicles::MSG_USE_INTERACT_ACTION => {
-                if self.scripted_ride_action(session_id, &body) {
+                if self.casual_madogear_action(session_id, &body) {
+                    // Mock Battle vehicle seat action.
+                } else if self.scripted_ride_action(session_id, &body) {
                     // Scripted vehicle leave button.
                 } else if self.scripted_cannon_action(session_id, &body) {
                     // Scripted CommonCannon leave button.
@@ -3213,7 +3408,9 @@ impl LoopState {
                 }
             }
             war_vehicles::MSG_SYNC_VEHICLE_REQ => {
-                if !self.scripted_ride_sync_face(session_id, &body) {
+                if !self.casual_madogear_sync_face(session_id, &body)
+                    && !self.scripted_ride_sync_face(session_id, &body)
+                {
                     self.sync_vehicle_face(session_id, &body).await?
                 }
             }
@@ -3331,6 +3528,53 @@ impl LoopState {
             msg_id::IM_USER_SIG => self.chat_user_sig(session_id),
             msg_id::JOIN_CHAT_CHANNEL => self.chat_join(session_id, &body),
             msg_id::CHAT_TUNNEL_UP => self.chat_tunnel(session_id, &body).await,
+            msg_id::VOICE_CAPABILITY => self.voice_capability(session_id, &body),
+            msg_id::VOICE_UPLOAD => self.voice_upload(session_id, &body),
+            msg_id::VOICE_FETCH => self.voice_fetch(session_id, &body),
+            id @ (tavern::CREATE
+            | tavern::ENTER
+            | tavern::EXIT
+            | tavern::GET
+            | tavern::INVITE
+            | tavern::APPLY_MIC
+            | tavern::HANDLE_APPLY
+            | tavern::DOWN_MIC
+            | tavern::MIC_ORDER
+            | tavern::MIC_TYPE
+            | tavern::SET_INFO
+            | tavern::GIFT
+            | tavern::TRANSFER
+            | tavern::FORBID
+            | tavern::UNFORBID
+            | tavern::KICK
+            | tavern::UNKICK
+            | tavern::SHUT_UP
+            | tavern::UNSHUT_UP
+            | tavern::MUTE
+            | tavern::INVITE_RESPONSE) => tavern::request(self, session_id, id, &body).await,
+            id @ (adventure_group::CREATE
+            | adventure_group::DELETE
+            | adventure_group::HELPER_LIST
+            | adventure_group::NORMAL_LIST
+            | adventure_group::HELPER_APPLICANTS
+            | adventure_group::HELPER_OPE
+            | adventure_group::NORMAL_OPE
+            | adventure_group::EDIT
+            | adventure_group::MEMBER_DATA
+            | adventure_group::FULL_DATA
+            | adventure_group::DETAIL
+            | adventure_group::CHECK_BROTHERS
+            | adventure_group::START_BROTHERS
+            | adventure_group::ENTER_RITUAL
+            | adventure_group::SELECT_SAPLING
+            | adventure_group::WATER
+            | adventure_group::DECLARE
+            | adventure_group::CONVENE
+            | adventure_group::CONFIRM_CONVENE
+            | adventure_group::COMMEMORATE
+            | adventure_group::SAPLING_DATA) => {
+                adventure_group::request(self, session_id, id, &body).await
+            }
             msg_id::TEAM_CREATE => self.party_create(session_id, &body).await?,
             msg_id::TEAM_LEAVE => self.party_leave(session_id, &body).await?,
             msg_id::TEAM_INVITE => self.party_invite(session_id, &body).await?,
@@ -4192,6 +4436,7 @@ impl LoopState {
             &[],
             &[],
             &[],
+            &[],
         );
         let hp = property_value(&properties, attr::HP);
         let sp = property_value(&properties, attr::SP);
@@ -4236,7 +4481,39 @@ impl LoopState {
             .as_deref()
             .and_then(|bytes| serde_json::from_slice(bytes).ok())
             .unwrap_or_default();
-        let power = compute_power(self.world_data.data(), &role, &items, &equip_levels);
+        let appearance = self
+            .appearance_store
+            .load(role.id)
+            .await
+            .map_err(|error| format!("appearance load failed: {error}"))?
+            .unwrap_or_default();
+        let growth = self
+            .growth_store
+            .load(role.id)
+            .await
+            .map_err(|error| format!("character growth load failed: {error}"))?
+            .unwrap_or_default();
+        let paragon_open = function_open(
+            &FunctionContext {
+                data: self.world_data.data(),
+                role: &role,
+                items: &items,
+                currency: &currency,
+                task_book: None,
+                server_start_secs: self.config.server_open_time_secs,
+                now_secs: now_secs(),
+            },
+            71,
+            0,
+        );
+        let power = compute_power(
+            self.world_data.data(),
+            &role,
+            &items,
+            &equip_levels,
+            &growth,
+            paragon_open,
+        );
         if plans_changed {
             let blob = serde_json::to_vec(&equip_levels).expect("equipment plans serialize");
             if let Err(error) = self.roles.save_equip_plans(role.id, blob).await {
@@ -4287,6 +4564,8 @@ impl LoopState {
         Box::pin(self.load_life_state_for_role(role.id)).await?;
         Box::pin(self.load_life_job_for_role(role.id)).await?;
         Box::pin(self.load_timed_battle_for_role(role.id)).await?;
+        Box::pin(tavern::load_for_role(self, role.id)).await;
+        adventure_group::load_for_role(self, role.id).await;
         let stage_rewards = match role.stage_rewards.as_deref() {
             Some(bytes) => DbStageRewardInfo::decode(bytes)
                 .map_err(|error| format!("invalid stage rewards: {error}"))?,
@@ -4356,6 +4635,8 @@ impl LoopState {
             currency,
             item_use_times,
             shop,
+            appearance,
+            growth,
             task_book: None,
         };
         let selected_power = role_in_world.power.current;
@@ -4632,16 +4913,84 @@ impl LoopState {
             return;
         };
         let new_pos = [pos.x, pos.y, pos.z];
+        if !new_pos.iter().all(|value| value.is_finite()) {
+            return;
+        }
         let now = std::time::Instant::now();
         let mode = self.config.walk_check;
         let ride_driver = self.scripted_ride_controls_walk(session_id);
+        let madogear_driver = self.casual_madogear_driver(session_id);
+        let madogear_speed_cm = self
+            .casual_madogear_rider(session_id)
+            .and_then(|rider| {
+                self.casual_battle
+                    .matches
+                    .values()
+                    .find_map(|match_state| match_state.arena.madogears.get(&rider.uid))
+            })
+            .map(|unit| i64::from(unit.template.speed_cm));
+        let prepare_return = (!madogear_driver
+            && self.casual_prepare_wall_crossed(session_id, new_pos))
+        .then(|| {
+            let role = self.sessions.get(&session_id)?.role.as_ref()?;
+            let camp = self.casual_role_camp(role.row.id)?;
+            let point = self
+                .world_data
+                .map(role.scene)
+                .points
+                .get(&if camp == 1 { 23 } else { 34 })
+                .copied()
+                .or_else(|| self.world_data.map(role.scene).arrival())?;
+            Some((
+                role.row.id,
+                role.scene,
+                role.instance_id,
+                role.pos,
+                role.face,
+                point,
+            ))
+        })
+        .flatten();
+        if let Some((role_id, scene, instance_id, previous, face, point)) = prepare_return {
+            self.metrics.walk_refused.fetch_add(1, Ordering::Relaxed);
+            if let Some(role) = self
+                .sessions
+                .get_mut(&session_id)
+                .and_then(|session| session.role.as_mut())
+            {
+                role.pos = [point.x, point.y, point.z];
+                role.face = point.face;
+                mark_checkpoint_dirty(role);
+            }
+            let movement = movement_at(
+                role_id,
+                [point.x, point.y, point.z],
+                point.face,
+                MovementTransitionType::MoveTransForceTeleport,
+            );
+            self.send_game(session_id, msg_id::MOVEMENT_CHANGE, &movement);
+            self.broadcast_scene_at(
+                scene,
+                [point.x, point.y, point.z],
+                session_id,
+                msg_id::MOVEMENT_CHANGE,
+                &movement_at(
+                    role_id,
+                    previous,
+                    face,
+                    MovementTransitionType::MoveTransNormal,
+                ),
+            );
+            self.sync_aoi(session_id, true);
+            let _ = instance_id;
+            return;
+        }
         let outcome = {
             let nav = {
-                let Some(role) = self
-                    .sessions
-                    .get(&session_id)
-                    .and_then(|session| session.role.as_ref())
-                else {
+                let Some(session) = self.sessions.get_mut(&session_id) else {
+                    return;
+                };
+                let Some(role) = session.role.as_mut() else {
                     return;
                 };
                 // Walks reported while the client is still loading refer to the previous map.
@@ -4665,9 +5014,6 @@ impl LoopState {
             let Some(role) = session.role.as_mut() else {
                 return;
             };
-            if ride_driver && !new_pos.iter().all(|value| value.is_finite()) {
-                return;
-            }
             if let Some(carry) = role.allowance.carry {
                 let now_ms = now_ms();
                 if carry.predates(new_pos, now_ms) {
@@ -4678,7 +5024,9 @@ impl LoopState {
                 }
             }
             let previous = role.pos;
-            let speed_cm = if sliding {
+            let speed_cm = if let Some(speed) = madogear_speed_cm {
+                speed
+            } else if sliding {
                 role.speed_cm.max(1_200)
             } else {
                 role.speed_cm
@@ -4731,6 +5079,23 @@ impl LoopState {
             )
         };
         let (role_id, scene, previous, accepted, face, speed_cm) = outcome;
+        if accepted {
+            if self.casual_madogear_moved(session_id, &req) {
+                return;
+            }
+        } else if madogear_driver {
+            self.send_game(
+                session_id,
+                msg_id::MOVEMENT_CHANGE,
+                &movement_at(
+                    role_id,
+                    previous,
+                    face,
+                    MovementTransitionType::MoveTransForceTeleport,
+                ),
+            );
+            return;
+        }
         if accepted {
             // Watchers extrapolate the walk from the accepted end point (`GameAoiSink.Movement`).
             let movement = movement_change(role_id, previous, new_pos, &req, speed_cm);
@@ -4910,6 +5275,9 @@ impl LoopState {
         if !valid {
             return;
         }
+        if !repeat {
+            adventure_group::scene_loaded(self, session_id).await;
+        }
         if repeat {
             // A reconnect-announced second load is presentation-only: no checkpoint write,
             // login datasets, power publication or scene spawn/reset.
@@ -4925,7 +5293,9 @@ impl LoopState {
                         &buffs,
                         control,
                         dead,
-                        self.parties.team_id_of(row.id),
+                        self.casual_role_camp(row.id)
+                            .map(i64::from)
+                            .unwrap_or_else(|| self.parties.team_id_of(row.id)),
                     )),
                 },
             );
@@ -4976,7 +5346,9 @@ impl LoopState {
                     &buffs,
                     control,
                     dead,
-                    self.parties.team_id_of(row.id),
+                    self.casual_role_camp(row.id)
+                        .map(i64::from)
+                        .unwrap_or_else(|| self.parties.team_id_of(row.id)),
                 )),
             },
         );
@@ -4991,7 +5363,9 @@ impl LoopState {
             } else if self.rift_run_id(session_id).is_some() {
                 self.on_rift_scene_loaded(session_id);
             } else {
-                let base = if let Some(base) = self.tower_base_info(row.scene_entry, instance_id) {
+                let base = if let Some(base) = self.casual_base_info(row.scene_entry, instance_id) {
+                    base
+                } else if let Some(base) = self.tower_base_info(row.scene_entry, instance_id) {
                     base
                 } else if let Some(base) = self.training_base_info(row.scene_entry, instance_id) {
                     base
@@ -5052,6 +5426,10 @@ impl LoopState {
                 .any(|attempt| attempt.instance_id == instance_id)
         {
             Box::pin(self.initialize_special_dungeon_instance(instance_id)).await;
+        } else if self.survivor.matches.contains_key(&instance_id) {
+            self.survivor_scene_loaded(session_id);
+        } else if self.casual_battle.matches.contains_key(&instance_id) {
+            self.on_casual_scene_loaded(session_id);
         } else if self.valhalla_attempts.contains_key(&instance_id) {
             let Some(attempt) = self.valhalla_attempts.get(&instance_id).cloned() else {
                 return;
@@ -6621,6 +6999,7 @@ impl LoopState {
         preserve_guild_challenge: bool,
     ) {
         self.rift_leave(session_id, instance_id);
+        self.casual_leave(session_id, instance_id);
         self.exit_scripted_cannon(session_id);
         self.exit_scripted_ride(session_id);
         if !preserve_guild_challenge {
@@ -6729,6 +7108,7 @@ impl LoopState {
         self.instance_leaders.remove(&instance_id);
         self.instance_started_ms.remove(&instance_id);
         self.instance_deadlines.remove(&instance_id);
+        self.casual_battle.matches.remove(&instance_id);
         self.tower_attempts.remove(&instance_id);
         self.tower_pet_casts
             .retain(|cast| cast.instance_id != instance_id);
@@ -6755,6 +7135,37 @@ impl LoopState {
     }
 
     fn clear_instance_actors(&mut self, instance_id: i64) {
+        let madogears = self
+            .casual_battle
+            .matches
+            .get(&instance_id)
+            .map(|match_state| {
+                match_state
+                    .arena
+                    .madogears
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for unit in madogears {
+            let tracked = self
+                .aoi
+                .iter()
+                .filter(|(_, visible)| visible.contains(&crate::aoi::Entity::Npc(unit.uid)))
+                .map(|(session, _)| *session)
+                .collect::<Vec<_>>();
+            for visible in self.aoi.values_mut() {
+                visible.remove(&crate::aoi::Entity::Npc(unit.uid));
+            }
+            for session in tracked {
+                self.send_game(
+                    session,
+                    crate::msg_id::SYNC_AOI_VIEW,
+                    &crate::scripted::actor_aoi_leave_data(vec![unit.uid as u64]),
+                );
+            }
+        }
         self.clear_raid_trials_for_instance(instance_id, crate::now_ms());
         self.clear_scripted_companions_for_instance(instance_id);
         self.instance_monsters.remove(&instance_id);
@@ -6864,6 +7275,17 @@ impl LoopState {
         candidates.extend(self.gathering_candidates(scene, instance_id));
         candidates.extend(self.rift_candidates(scene, instance_id));
         candidates.extend(self.melody_prop_candidates(scene, instance_id));
+        if instance_id == 0 {
+            candidates.extend(
+                self.stalls
+                    .values()
+                    .filter(|row| !row.ended && row.scene_entry == scene)
+                    .map(|row| aoi::Candidate {
+                        entity: aoi::Entity::Npc(self.stall_actor_uid(row)),
+                        pos: [row.x, row.y, row.z],
+                    }),
+            );
+        }
         for ground in self
             .boss_grounds
             .values()
@@ -6896,6 +7318,8 @@ impl LoopState {
             if let Some(script) = self.instance_scripts.get(&instance_id) {
                 candidates.extend(self.scripted_actor_candidates(scene, &script.actors));
             }
+            candidates.extend(self.casual_supply_candidates(instance_id));
+            candidates.extend(self.survivor_candidates(instance_id));
             candidates.extend(self.raid_trial_candidates(scene, instance_id));
             candidates.extend(tower_pets::candidates(&self.tower_pets, scene, instance_id));
             candidates.extend(self.scripted_companion_candidates(scene, instance_id));
@@ -6928,6 +7352,14 @@ impl LoopState {
                     continue;
                 }
                 if let Some(base) = self.raid_trial_entity(scene, instance_id, *entity, now) {
+                    bases.push(base);
+                    continue;
+                }
+                if let Some(base) = self.casual_supply_entity(instance_id, *entity, now) {
+                    bases.push(base);
+                    continue;
+                }
+                if let Some(base) = self.survivor_entity(instance_id, *entity, now) {
                     bases.push(base);
                     continue;
                 }
@@ -6969,7 +7401,7 @@ impl LoopState {
                         else {
                             continue;
                         };
-                        bases.push(self_entity(
+                        let mut base = self_entity(
                             &role.row,
                             &role.properties,
                             role.pos,
@@ -6977,8 +7409,15 @@ impl LoopState {
                             &role.buffs,
                             role.control,
                             role.dead,
-                            self.parties.team_id_of(role.row.id),
-                        ));
+                            self.casual_role_camp(role.row.id)
+                                .map(i64::from)
+                                .unwrap_or_else(|| self.parties.team_id_of(role.row.id)),
+                        );
+                        base.cur_use_appearances =
+                            role.appearance.wardrobe.cur_use_appearances.clone();
+                        base.cur_rider =
+                            appearance::rider_mount(self.world_data.data(), &role.appearance);
+                        bases.push(base);
                     }
                     aoi::Entity::Monster(uid) => {
                         if let Some(base) = self.territory_escort_cart_entity(
@@ -6995,6 +7434,16 @@ impl LoopState {
                         }
                     }
                     aoi::Entity::Npc(uid) => {
+                        if instance_id == 0 {
+                            if let Some(row) = self
+                                .stalls
+                                .values()
+                                .find(|row| !row.ended && self.stall_actor_uid(row) == uid)
+                            {
+                                bases.push(self.stall_actor_entity(row));
+                                continue;
+                            }
+                        }
                         if let Some(prop) = self.melody_props.get(&uid) {
                             bases.push(self.melody_prop_entity(prop, now));
                             continue;
@@ -7054,6 +7503,7 @@ impl LoopState {
             );
         }
         self.aoi.insert(session_id, selection.visible);
+        self.casual_madogear_seen(session_id);
     }
 
     fn sync_all_aoi(&mut self) {
@@ -7362,6 +7812,19 @@ impl LoopState {
             0
         } else if let Some(scene) = chat::map_scene(&req.group_id) {
             scene
+        } else if tavern::is_room_channel(&req.group_id).is_some() {
+            if !tavern::room_chat_allowed(self, session_id, &req.group_id) {
+                self.send_game(
+                    session_id,
+                    msg_id::JOIN_CHAT_CHANNEL,
+                    &JoinChatChannelRsp {
+                        result: 2578,
+                        req: Some(req),
+                    },
+                );
+                return;
+            }
+            0
         } else {
             self.send_game(
                 session_id,
@@ -7381,6 +7844,8 @@ impl LoopState {
             return;
         };
         let allowed = chat::is_party_channel(&req.group_id)
+            || (tavern::is_room_channel(&req.group_id).is_some()
+                && tavern::room_chat_allowed(self, session_id, &req.group_id))
             || self
                 .sessions
                 .get(&session_id)
@@ -7429,8 +7894,26 @@ impl LoopState {
     }
 
     async fn chat_tunnel(&mut self, session_id: u64, body: &[u8]) {
+        if let Some(command) = chat::legacy_voice_command(body) {
+            match command {
+                chat::STOP_RECORD_AND_SEND_AUDIO => self.send_chat_tunnel(
+                    session_id,
+                    command,
+                    &chat::stop_audio_response(false, None),
+                ),
+                chat::PLAY_AUDIO => {
+                    self.send_chat_tunnel(session_id, command, &chat::legacy_play_response())
+                }
+                _ => {
+                    self.send_game_encoded(session_id, msg_id::CHAT_TUNNEL_DOWN, body);
+                }
+            }
+            return;
+        }
         if let Some(req) = chat::quit_request(body) {
-            if chat::map_scene(&req.channel_id).is_some() || chat::is_party_channel(&req.channel_id)
+            if chat::map_scene(&req.channel_id).is_some()
+                || chat::is_party_channel(&req.channel_id)
+                || tavern::is_room_channel(&req.channel_id).is_some()
             {
                 self.chat.leave(session_id, &req.channel_id);
                 self.send_chat_tunnel(
@@ -7600,12 +8083,18 @@ impl LoopState {
             return;
         }
         let party_channel = chat::is_party_channel(&req.receive_id);
-        if party_channel && !self.party_chat_allowed(session_id, &req.receive_id) {
+        let room_channel = tavern::is_room_channel(&req.receive_id);
+        if (party_channel && !self.party_chat_allowed(session_id, &req.receive_id))
+            || (room_channel.is_some()
+                && !tavern::room_chat_allowed(self, session_id, &req.receive_id))
+        {
             self.send_chat_tunnel(session_id, chat::SEND_TEXT, &chat::response(false, None));
             return;
         }
         if req.chat_type != 2
-            || (!party_channel && chat::map_scene(&req.receive_id) != Some(scene))
+            || (!party_channel
+                && room_channel.is_none()
+                && chat::map_scene(&req.receive_id) != Some(scene))
             || (!party_channel && loading)
             || !self.chat.joined(session_id, &req.receive_id)
             || self
@@ -7634,6 +8123,15 @@ impl LoopState {
             self.chat.party_recipients(&req.receive_id, |session| {
                 self.party_chat_allowed(session, &req.receive_id)
             })
+        } else if let Some(guid) = room_channel {
+            let recipients = self.chat.party_recipients(&req.receive_id, |session| {
+                tavern::room_chat_allowed(self, session, &req.receive_id)
+            });
+            if !self.tavern.may_speak(role_id, guid, now_secs() as i64) {
+                self.send_chat_tunnel(session_id, chat::SEND_TEXT, &chat::response(false, None));
+                return;
+            }
+            recipients
         } else {
             self.chat
                 .recipients(&req.receive_id, scene, generation, &members)
@@ -7656,6 +8154,150 @@ impl LoopState {
         for recipient in recipients {
             self.send_chat_tunnel(recipient, chat::NOTIFY_NEW_TEXT, &push);
         }
+    }
+
+    fn voice_capability(&mut self, session_id: u64, body: &[u8]) {
+        let Some(role_id) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+            .map(|role| role.row.id)
+        else {
+            return;
+        };
+        if !chat::capability_request(body) {
+            return;
+        }
+        let response = chat::capability_answer(role_id);
+        self.send_game_encoded(session_id, msg_id::VOICE_CAPABILITY, &response);
+    }
+
+    fn voice_upload(&mut self, session_id: u64, body: &[u8]) {
+        let Some(sender) = self.sessions.get(&session_id).and_then(|session| {
+            let role = session.role.as_ref()?;
+            Some((
+                session.account.clone(),
+                role.row.id,
+                role.scene,
+                role.scene_generation,
+                role.scene_loading,
+            ))
+        }) else {
+            return;
+        };
+        let Some(upload) = chat::parse_voice_upload(body) else {
+            self.refuse_voice(session_id);
+            return;
+        };
+        let members = self
+            .sessions
+            .iter()
+            .filter_map(|(id, session)| {
+                let role = session.role.as_ref()?;
+                Some((
+                    *id,
+                    chat::Member {
+                        scene: role.scene,
+                        generation: role.scene_generation,
+                        loading: role.scene_loading,
+                    },
+                ))
+            })
+            .collect();
+        let Some(recipients) = self.chat.recipients_for(
+            session_id,
+            &upload.receive_id,
+            upload.chat_type,
+            |session| self.party_chat_allowed(session, &upload.receive_id),
+            chat::VoiceRecipientContext {
+                role_id: sender.1,
+                scene: sender.2,
+                generation: sender.3,
+                loading: sender.4,
+                members: &members,
+            },
+        ) else {
+            self.refuse_voice(session_id);
+            return;
+        };
+        if let Some(guid) = tavern::is_room_channel(&upload.receive_id) {
+            if !self.tavern.may_speak(sender.1, guid, now_secs() as i64) {
+                self.refuse_voice(session_id);
+                return;
+            }
+        }
+        let listener_roles = recipients
+            .iter()
+            .filter_map(|session| {
+                self.sessions
+                    .get(session)
+                    .and_then(|session| session.role.as_ref())
+                    .map(|role| role.row.id)
+            })
+            .collect();
+        let now = now_ms();
+        if self.chat.refuse(session_id, "", &upload.extra, now) {
+            self.refuse_voice(session_id);
+            return;
+        }
+        let id = self
+            .chat
+            .store_voice(&sender.0, listener_roles, upload.clip, now);
+        let message = self.chat.voice_message(
+            sender.1 as u64,
+            &upload.receive_id,
+            id,
+            upload.extra,
+            upload.duration,
+            now,
+        );
+        self.send_chat_tunnel(
+            session_id,
+            chat::STOP_RECORD_AND_SEND_AUDIO,
+            &chat::stop_audio_response(true, Some(message.clone())),
+        );
+        let push = chat::push_audio(message);
+        for recipient in recipients {
+            self.send_chat_tunnel(recipient, chat::NOTIFY_NEW_AUDIO, &push);
+        }
+    }
+
+    fn refuse_voice(&mut self, session_id: u64) {
+        self.send_chat_tunnel(
+            session_id,
+            chat::STOP_RECORD_AND_SEND_AUDIO,
+            &chat::stop_audio_response(false, None),
+        );
+    }
+
+    fn voice_fetch(&mut self, session_id: u64, body: &[u8]) {
+        let Some(role_id) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+            .map(|role| role.row.id)
+        else {
+            return;
+        };
+        let Some(id) = chat::parse_voice_fetch(body) else {
+            return;
+        };
+        let now = now_ms();
+        if !self.chat.voice_fetch_allowed(session_id, now) {
+            self.send_game_encoded(
+                session_id,
+                msg_id::VOICE_FETCH,
+                &chat::fetch_answer(chat::FETCH_BUSY, id, None),
+            );
+            return;
+        }
+        self.chat.expire_voice(now);
+        let (status, clip) = self.chat.voice_clip(id, role_id, now);
+        self.send_game_encoded(
+            session_id,
+            msg_id::VOICE_FETCH,
+            &chat::fetch_answer(status, id, clip),
+        );
     }
 
     fn send_game<M: Message>(&self, session_id: u64, msg_id: u32, message: &M) -> bool {
@@ -7788,11 +8430,14 @@ impl LoopState {
     }
 
     async fn tick(&mut self) {
+        self.tick_tavern().await;
+        self.tick_adventure_groups().await;
         self.settle_pending_tasks().await;
         self.tick_wild_afk(now_ms()).await;
         self.tick_gathering().await;
         Box::pin(self.tick_rift()).await;
-        self.tick_casual_battle();
+        Box::pin(self.tick_casual_battle()).await;
+        self.survivor_tick().await;
         self.tick_dungeon_matches();
         self.tick_dungeon_deadlines();
         self.tick_tower_attempts(now_ms()).await;
@@ -7821,6 +8466,7 @@ impl LoopState {
         }
         self.tick_guild_caravans().await;
         self.guild_market_tick(crate::now_ms() as i64).await;
+        self.tick_market().await;
         self.tick_war_machines().await;
         self.tick_war_vehicles().await;
         self.tick_war_projectiles().await;
@@ -10155,6 +10801,7 @@ impl LoopState {
         else {
             return;
         };
+        let casual = self.casual_match(target_session).is_some();
         if role.dead || role.scene_loading || role.scene != scene || role.instance_id != instance_id
         {
             return;
@@ -10226,12 +10873,27 @@ impl LoopState {
             role.hp = hp;
             role.dead = dead;
             if dead && !was_dead {
-                role.revive_deadline_ms = now_ms() + 30_000;
+                let casual_revive_ms = if casual {
+                    if self
+                        .casual_battle
+                        .matches
+                        .get(&instance_id)
+                        .is_some_and(|match_state| match_state.stage == 2)
+                    {
+                        5_000
+                    } else {
+                        10_000
+                    }
+                } else {
+                    30_000
+                };
+                role.revive_deadline_ms = now_ms() + casual_revive_ms;
             }
             set_property(&mut role.properties, attr::HP, hp);
         }
         self.last_combat_ms.insert(target_role_id, now_ms());
         if dead {
+            let newly_dead = !was_dead;
             self.exit_scripted_cannon(target_session);
             self.exit_scripted_ride(target_session);
             self.cancel_gathering(target_session, true);
@@ -10239,6 +10901,9 @@ impl LoopState {
                 state.suspend_at_transition(now_ms());
             }
             self.clear_player_death_buffs(target_session);
+            if newly_dead {
+                self.casual_player_died(target_session);
+            }
         } else {
             if damage > 0 {
                 self.break_player_hit_controls(target_session);
@@ -10698,8 +11363,41 @@ impl LoopState {
             return refuse(self, 3032);
         }
         let normal = ro3_data::int(row, "_iIsNormalAtk") == 1;
+        if self.chicken_skill_allowed(session_id, req.skill_id) == Some(false) {
+            return refuse(self, 3001);
+        }
+        if self.survivor.match_id(session_id).is_some()
+            && self
+                .survivor
+                .matches
+                .get(&self.survivor.match_id(session_id).unwrap())
+                .is_some_and(|state| state.stage != 3 || state.settled)
+        {
+            return refuse(self, 3004);
+        }
+        let casual = self.casual_match(session_id);
+        if casual.is_some()
+            && self
+                .casual_battle
+                .matches
+                .get(&casual.unwrap().0)
+                .is_some_and(|match_state| match_state.stage == 0 || match_state.ending)
+        {
+            return refuse(self, 3004);
+        }
         if !normal
             && !self.guild_challenge_lope_damage(session_id, req.skill_id)
+            && !self
+                .casual_madogear_skills(session_id)
+                .contains(&req.skill_id)
+            && !casual.is_some_and(|(instance, _)| {
+                self.casual_battle.matches[&instance]
+                    .players
+                    .values()
+                    .any(|player| {
+                        player.session_id == session_id && player.battlefield == req.skill_id
+                    })
+            })
             && data.has_table("SkillTreeConfig")
             && !self.skill_index.is_empty()
         {
@@ -10885,7 +11583,31 @@ impl LoopState {
             } else {
                 role.face
             };
-            (center, req.target_id, face)
+            let target_id = if self.casual_match(session_id).is_some() {
+                self.casual_enemy_target(session_id, req.target_id, center)
+                    .unwrap_or(req.target_id)
+            } else {
+                req.target_id
+            };
+            (center, target_id, face)
+        } else if self.casual_match(session_id).is_some() {
+            let Some(target) = self
+                .role_owner
+                .get(&req.target_id)
+                .and_then(|session| self.sessions.get(session))
+                .and_then(|session| session.role.as_ref())
+                .filter(|target| {
+                    !target.dead
+                        && !target.scene_loading
+                        && target.scene == scene
+                        && target.instance_id == instance_id
+                        && self.casual_enemies(session_id, req.target_id)
+                })
+            else {
+                return refuse(self, 3022);
+            };
+            let face = facing_angle(origin[0], origin[2], target.pos[0], target.pos[2]);
+            (target.pos, req.target_id, face)
         } else if instance_id == 0 {
             let target_pos = if let Some(actor) = self
                 .territory_escort_carts
@@ -11103,9 +11825,14 @@ impl LoopState {
             && !candidate_role.scene_loading
             && candidate_role.scene == caster_role.scene
             && candidate_role.instance_id == caster_role.instance_id
-            && self
-                .parties
-                .buff_recipient(caster, candidate, party_only, ordinary_ally)
+            && (self
+                .casual_match(candidate_session)
+                .is_some_and(|(instance, camp)| {
+                    self.casual_match(caster_session) == Some((instance, camp))
+                })
+                || self
+                    .parties
+                    .buff_recipient(caster, candidate, party_only, ordinary_ally))
     }
 
     /// Lands a recovery cast (`CombatEffectsService.ApplyFriendlyRecipientsAsync`): the
@@ -11271,6 +11998,8 @@ impl LoopState {
             actual = modified_healing_amount(actual, heal_done, received).min(max_hp - target.hp);
             if actual > 0 {
                 self.record_territory_stat(instance_id, swing.role, 2, actual);
+                self.casual_healing(session_id, target_id, actual);
+                self.survivor_healing(session_id, actual);
             }
             if let Some(role) = self
                 .sessions
@@ -11344,6 +12073,12 @@ impl LoopState {
     /// damage; HP, the monster's retaliation and its death follow.
     async fn resolve_player_swing(&mut self, swing: PendingSwing, now: u64) {
         self.release_cast_walk_hold(swing.role, swing.session_id);
+        if self.casual_battlefield_landed(
+            self.role_owner.get(&swing.role).copied().unwrap_or(0),
+            swing.skill,
+        ) {
+            return;
+        }
         if swing.buff {
             self.resolve_buff_swing(swing);
             return;
@@ -11405,6 +12140,7 @@ impl LoopState {
         }
         // The cast's own area (`_kRange` circle or fan), or the single monster it locked.
         let range = (ro3_data::int(&row, "_iDistanceMax") as f32 / 100.0).max(0.0);
+        let player_target = self.casual_enemies(session_id, swing.target);
         let monster_target = self.monsters.get(&swing.target).is_some_and(|unit| {
             unit.life == MonsterLife::Alive
                 && unit.scene == scene
@@ -11420,9 +12156,10 @@ impl LoopState {
                         && actor.scene == scene
                         && distance_xz(origin, actor.position) <= range + 2.0
                 });
+        let madogear_target = self.casual_madogear_target(session_id, swing.target);
         let victims = if swing.area {
             self.area_victims(&swing, &row, scene)
-        } else if monster_target || cart_target {
+        } else if monster_target || cart_target || player_target || madogear_target {
             vec![swing.target]
         } else {
             Vec::new()
@@ -11448,7 +12185,87 @@ impl LoopState {
         let mut hits = Vec::new();
         let mut cart_hits = Vec::new();
         let mut pet_hits = Vec::new();
+        let mut player_hits = Vec::new();
+        let mut madogear_hits = Vec::new();
         for uid in victims {
+            if self.casual_madogear_target(session_id, uid) {
+                let Some(unit) = self
+                    .casual_battle
+                    .matches
+                    .values()
+                    .find_map(|match_state| match_state.arena.madogears.get(&uid))
+                    .cloned()
+                else {
+                    continue;
+                };
+                if distance_xz(origin, unit.pos) > range + 2.0 {
+                    continue;
+                }
+                let skill = HitSkill::from_row(&row, 1, 0, &attacker.attributes);
+                let defender = crate::DefenderStats {
+                    def: unit.template.def,
+                    mdef: unit.template.mdef,
+                    flee: unit.template.flee,
+                    res_cri: unit.template.res_cri,
+                    attributes: Default::default(),
+                    race: unit.template.race,
+                    element: unit.template.element,
+                    size: unit.template.size,
+                    kind: if unit.template.max_hp >= 100_000 {
+                        crate::UnitKind::Boss
+                    } else {
+                        crate::UnitKind::Normal
+                    },
+                };
+                let (damage, result) = strike_damage(
+                    &attacker,
+                    skill,
+                    &defender,
+                    HitRolls::roll(),
+                    element_factor(data, skill.element, unit.template.element),
+                );
+                madogear_hits.push((
+                    uid,
+                    damage,
+                    result,
+                    unit.hp.saturating_sub(damage).max(0),
+                    unit.template.element,
+                ));
+                continue;
+            }
+            if self.casual_enemies(session_id, uid)
+                || self
+                    .survivor_enemies(session_id, self.role_owner.get(&uid).copied().unwrap_or(0))
+            {
+                let Some(target_session) = self.role_owner.get(&uid).copied() else {
+                    continue;
+                };
+                let Some(target) = self
+                    .sessions
+                    .get(&target_session)
+                    .and_then(|session| session.role.as_ref())
+                    .cloned()
+                else {
+                    continue;
+                };
+                let skill = HitSkill::from_row(&row, 1, 0, &attacker.attributes);
+                let defender = defender_stats(&target.properties);
+                let (damage, result) = if swing.heal {
+                    (0, crate::DamageHitResult::Normal)
+                } else {
+                    strike_damage(
+                        &attacker,
+                        skill,
+                        &defender,
+                        HitRolls::roll(),
+                        element_factor(data, skill.element, 1),
+                    )
+                };
+                let damage = self.absorb_player_shield(target_session, damage, skill.magic);
+                let hp = target.hp.saturating_sub(damage).max(0);
+                player_hits.push((uid, target_session, damage, result, hp));
+                continue;
+            }
             if let Some(pet_index) = self.tower_pets.values().position(|pet| {
                 pet.uid == uid
                     && !pet.dead
@@ -11571,6 +12388,7 @@ impl LoopState {
                     self.raid_trial_damage(instance_id, swing.role, uid, adjusted)
                 };
                 let hp = (current_hp - damage).max(0);
+                self.casual_boss_damage(session_id, uid, damage);
                 hits.push((uid, damage, result, hp, template));
                 if damage > 0 {
                     self.record_training_damage(instance_id, uid, damage);
@@ -11658,7 +12476,11 @@ impl LoopState {
                 }
             }
         }
-        if hits.is_empty() && committed_cart_hits.is_empty() {
+        if hits.is_empty()
+            && committed_cart_hits.is_empty()
+            && player_hits.is_empty()
+            && madogear_hits.is_empty()
+        {
             // `_kBuff1` reaches a hostile cast's caster even when nothing was hit
             // (`ApplyFriendlyRecipientsAsync` receives `[s]` for any non-friendly row).
             self.apply_skill_buffs(session_id, session_id, &row);
@@ -11690,6 +12512,30 @@ impl LoopState {
             is_dead: *hp == 0,
             ..Default::default()
         }));
+        damage_infos.extend(
+            player_hits
+                .iter()
+                .map(|(uid, _, damage, result, hp)| DamageInfo {
+                    dst_id: *uid,
+                    damage: *damage,
+                    hit_result: *result as i32,
+                    dst_element: 1,
+                    is_dead: *hp == 0,
+                    ..Default::default()
+                }),
+        );
+        damage_infos.extend(
+            madogear_hits
+                .iter()
+                .map(|(uid, damage, result, hp, element)| DamageInfo {
+                    dst_id: *uid,
+                    damage: *damage,
+                    hit_result: *result as i32,
+                    dst_element: *element,
+                    is_dead: *hp == 0,
+                    ..Default::default()
+                }),
+        );
         let hit_info = SkillHitInfo {
             src_id: swing.role,
             skill_id: swing.skill,
@@ -11702,6 +12548,11 @@ impl LoopState {
             ..Default::default()
         };
         self.broadcast_role(scene, swing.role, 0, msg_id::SKILL_HIT, &hit_info);
+        for (uid, damage, _result, _hp, _element) in madogear_hits {
+            if self.casual_madogear_damage(session_id, uid, damage).await && damage > 0 {
+                self.casual_damage(session_id, damage);
+            }
+        }
         for (uid, damage, _result, hp, template) in hits {
             if damage > 0 {
                 self.record_territory_stat(instance_id, swing.role, 0, damage);
@@ -11723,6 +12574,7 @@ impl LoopState {
                     });
                 }
                 self.kill_monster(uid, now);
+                self.casual_monster_killed(session_id, uid);
                 continue;
             }
             if let Some(unit) = self.monsters.get_mut(&uid) {
@@ -11787,6 +12639,63 @@ impl LoopState {
                 );
                 self.tower_replace_dead_pet(pet.instance_id, uid);
             }
+        }
+        for (uid, target_session, damage, result, hp) in player_hits {
+            self.casual_hit_by(session_id, uid, damage);
+            self.casual_damage(session_id, damage);
+            let survivor = self.survivor.match_id(target_session).is_some();
+            self.survivor_hit_by(session_id, uid, damage);
+            let casual_revive_ms = if survivor {
+                0
+            } else if self.casual_match(target_session).is_some() {
+                if self
+                    .casual_battle
+                    .matches
+                    .get(&instance_id)
+                    .is_some_and(|match_state| match_state.stage == 2)
+                {
+                    5_000
+                } else {
+                    10_000
+                }
+            } else {
+                30_000
+            };
+            let Some(target) = self
+                .sessions
+                .get_mut(&target_session)
+                .and_then(|session| session.role.as_mut())
+            else {
+                continue;
+            };
+            let was_dead = target.dead;
+            target.hp = hp;
+            target.dead = hp == 0;
+            set_property(&mut target.properties, attr::HP, hp);
+            if target.dead && !was_dead {
+                target.revive_deadline_ms = now_ms().saturating_add(casual_revive_ms);
+            }
+            let died = target.dead && !was_dead;
+            let _ = target;
+            if died {
+                self.clear_player_death_buffs(target_session);
+                self.casual_player_died(target_session);
+                if survivor {
+                    Box::pin(self.survivor_player_died(target_session)).await;
+                }
+            }
+            self.last_combat_ms.insert(uid, now_ms());
+            self.publish_hp_sp(target_session);
+            if hp == 0 && !was_dead {
+                self.publish_life_state(target_session, true);
+                self.send_revive_info(target_session, true);
+                if survivor {
+                    self.survivor_kill(session_id, target_session);
+                } else {
+                    self.casual_player_killed(session_id, target_session);
+                }
+            }
+            let _ = result;
         }
         self.guild_challenge_damage_committed(instance_id);
         if !committed_cart_hits.is_empty() {
@@ -11891,6 +12800,9 @@ impl LoopState {
     /// nearest first, up to `_iTargetMax`. Rectangle and arrow releases are refused at
     /// admission.
     fn area_victims(&self, swing: &PendingSwing, row: &serde_json::Value, scene: i64) -> Vec<i64> {
+        let Some(session_id) = self.role_owner.get(&swing.role).copied() else {
+            return Vec::new();
+        };
         let instance_id = self
             .role_owner
             .get(&swing.role)
@@ -11922,6 +12834,21 @@ impl LoopState {
             })
             .map(|unit| (distance_xz(swing.center, unit.pos), unit.uid))
             .collect();
+        if let Some((instance_id, _)) = self.casual_match(session_id) {
+            hits.extend(
+                self.casual_battle.matches[&instance_id]
+                    .arena
+                    .madogears
+                    .values()
+                    .filter(|unit| {
+                        !unit.removed
+                            && self.casual_madogear_target(session_id, unit.uid)
+                            && (height <= 0.0 || (unit.pos[1] - swing.center[1]).abs() <= height)
+                            && inside_area(swing.center, swing.face, release, &range, unit.pos)
+                    })
+                    .map(|unit| (distance_xz(swing.center, unit.pos), unit.uid)),
+            );
+        }
         if instance_id == 0 {
             hits.extend(
                 self.territory_escort_carts
@@ -11943,6 +12870,24 @@ impl LoopState {
                     .map(|actor| (distance_xz(swing.center, actor.position), actor.uid)),
             );
         }
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        hits.extend(
+            self.role_owner
+                .iter()
+                .filter_map(|(role_id, session)| {
+                    let role = self.sessions.get(session)?.role.as_ref()?;
+                    let present = !role.dead
+                        && !role.scene_loading
+                        && role.scene == scene
+                        && role.instance_id == instance_id
+                        && self.casual_enemies(session_id, *role_id);
+                    (present
+                        && (height <= 0.0 || (role.pos[1] - swing.center[1]).abs() <= height)
+                        && inside_area(swing.center, swing.face, release, &range, role.pos))
+                    .then_some((distance_xz(swing.center, role.pos), *role_id))
+                })
+                .collect::<Vec<_>>(),
+        );
         hits.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         hits.truncate(max);
         hits.into_iter().map(|(_, uid)| uid).collect()
@@ -15640,6 +16585,20 @@ impl LoopState {
         granted += grant_items(&data, &mut items, &mut currency, &mvp_items);
         let total_base = base.saturating_add(mvp_exp);
         let total_job = job.saturating_add(mvp_job_exp);
+        let open_day =
+            ro3_data::GameData::server_day(self.config.server_open_time_secs, now_secs());
+        let paragon_exp = if self.role_function_open(&role, 71) {
+            character_growth::paragon_base_overflow(
+                &data,
+                career,
+                level,
+                role.row.exp,
+                total_base,
+                open_day,
+            )
+        } else {
+            0
+        };
         if total_base <= 0
             && total_job <= 0
             && granted == 0
@@ -15659,7 +16618,7 @@ impl LoopState {
                 },
                 total_base,
                 total_job,
-                ro3_data::GameData::server_day(self.config.server_open_time_secs, now_secs()),
+                open_day,
             )
         } else {
             Progress {
@@ -15671,8 +16630,50 @@ impl LoopState {
         };
         // Commit before any packet shows the new level or the new items
         // (`CharacterService.AddExpAsync`).
+        let boss = data
+            .row("NPCConfig", i64::from(kill.npc_id))
+            .is_some_and(|row| {
+                ro3_data::int(row, "_iNPCSubType") == 3
+                    || ro3_data::int(row, "_iNPCSubType") == 4
+                    || ro3_data::int(row, "_iNPCSubType") == 6
+            });
+        let core_drop = if self.role_function_open(&role, 71) {
+            character_growth::paragon_kill_drop(&data, &role.growth, kill.npc_id, boss)
+        } else {
+            None
+        };
         let mut receipt_items = rolled.items.clone();
         receipt_items.extend(mvp_items.iter().copied());
+        receipt_items.extend(core_drop.map(|entry| (i64::from(entry), 1)));
+        if let Some(core_drop) = core_drop {
+            mvp_items.push((i64::from(core_drop), 1));
+        }
+        let mut growth_update = None;
+        let mut paragon_changed = false;
+        if paragon_exp > 0 {
+            let mut next = role.growth.clone();
+            character_growth::apply_paragon_exp(
+                &data,
+                &mut next,
+                paragon_exp,
+                self.config.server_open_time_secs,
+            );
+            next.revision += 1;
+            paragon_changed = next.paragon_level != role.growth.paragon_level
+                || next.paragon_exp != role.growth.paragon_exp;
+            growth_update = Some(ro3_db::CharacterGrowthCommit {
+                expected_revision: role.growth.revision,
+                state: next,
+                costs: Vec::new(),
+                grants: Vec::new(),
+                stackable_grants: Vec::new(),
+                reward_items: Default::default(),
+                stack_limit: 99,
+                item_updates: Vec::new(),
+                grant_items: Vec::new(),
+                receipt: None,
+            });
+        }
         let receipt = Self::kill_receipt(
             &role.row,
             &kill,
@@ -15749,9 +16750,10 @@ impl LoopState {
             .as_ref()
             .map(|(_, _, infos)| infos.clone())
             .unwrap_or_default();
+        let committed_growth = growth_update.as_ref().map(|update| update.state.clone());
         if let Err(error) = self
             .roles
-            .save_kill_with_task_receipt(
+            .save_kill_with_growth_progress(
                 role_id,
                 progress.level,
                 progress.exp,
@@ -15763,6 +16765,7 @@ impl LoopState {
                 task_update,
                 mvp_update,
                 wild_afk_update,
+                growth_update,
             )
             .await
         {
@@ -15794,6 +16797,12 @@ impl LoopState {
         let mvp_player_info = role.mvp_info;
         if let Some((book, raw, _)) = task_state {
             role.task_book = Some((book, raw));
+        }
+        if let Some(next) = committed_growth {
+            role.growth = next;
+        }
+        if paragon_changed {
+            character_growth::sync_paragon(self, session_id).await;
         }
         if !task_infos.is_empty() {
             self.send_task_increment(session_id, task_infos, Vec::new());
@@ -16283,6 +17292,7 @@ impl LoopState {
         self.send_life_job_sync(session_id);
         self.send_timed_battle_sync(session_id, true);
         self.send_casual_profile_sync(session_id);
+        self.sync_chicken_profile(session_id, true);
         self.send_life_health(session_id, None, 0);
         self.recover_dungeon_settlements(session_id).await;
         self.recover_territory_rewards(session_id).await;
@@ -16322,6 +17332,9 @@ impl LoopState {
         self.send_equip_sync(session_id);
         self.send_card_plan_sync(session_id);
         self.send_shop_sync(session_id);
+        self.market_login_sync(session_id).await;
+        appearance::login(self, session_id).await;
+        character_growth::login(self, session_id).await;
     }
 
     fn dungeon_role_snapshot(&self, session_id: u64) -> Option<DungeonRoleSnapshot> {
@@ -16531,6 +17544,9 @@ impl LoopState {
 
     async fn start_dungeon_match(&mut self, session_id: u64, body: &[u8]) -> Result<(), String> {
         let req = StartMatchReq::decode(body).map_err(|_| "bad StartMatchReq")?;
+        if req.match_entry_id == survivor::ENTRY {
+            return self.start_survivor_match(session_id, req).await;
+        }
         let Some(snapshot) = self.dungeon_role_snapshot(session_id) else {
             return Ok(());
         };
@@ -16811,6 +17827,10 @@ impl LoopState {
 
     async fn ready_dungeon_match(&mut self, session_id: u64, body: &[u8]) -> Result<(), String> {
         let req = MatchReadyReq::decode(body).map_err(|_| "bad MatchReadyReq")?;
+        if req.match_entry_id == survivor::ENTRY {
+            self.ready_survivor_match(session_id, req).await;
+            return Ok(());
+        }
         let Some(match_id) = self.dungeon_match_by_session.get(&session_id).copied() else {
             self.send_game(
                 session_id,
@@ -16924,6 +17944,9 @@ impl LoopState {
 
     async fn cancel_dungeon_match(&mut self, session_id: u64, body: &[u8]) -> Result<(), String> {
         let req = CancelMatchReq::decode(body).map_err(|_| "bad CancelMatchReq")?;
+        if self.survivor_cancel(session_id, &req).await {
+            return Ok(());
+        }
         if req.match_entry_id == casual_battle::ACTIVITY_ID {
             return self.cancel_casual_signup(session_id, &req).await;
         }
@@ -22103,7 +23126,14 @@ impl LoopState {
         else {
             return;
         };
-        let mut next = compute_power(&data, &role.row, &role.items, &role.equip_levels);
+        let mut next = compute_power(
+            &data,
+            &role.row,
+            &role.items,
+            &role.equip_levels,
+            &role.growth,
+            self.role_function_open(role, 71),
+        );
         if power_total(&next.current) <= power_total(&role.power.history) {
             next.history = role.power.history;
         }
@@ -22663,6 +23693,22 @@ impl LoopState {
                 self.send_wild_afk_sync(session_id, true);
                 true
             }
+            tavern::SYNC => {
+                tavern::sync(self, session_id);
+                true
+            }
+            adventure_group::RELATION_SYNC => {
+                let role_id = self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|session| session.role.as_ref())
+                    .map(|role| role.row.id);
+                let group = role_id
+                    .and_then(|role| self.adventure_groups.group_of.get(&role))
+                    .and_then(|id| self.adventure_groups.groups.get(id));
+                adventure_group::sync(self, session_id, group);
+                true
+            }
             life_jobs::RESTRICT_SYNC => {
                 self.send_life_sync(session_id);
                 true
@@ -22774,11 +23820,24 @@ impl LoopState {
     /// change, clamping current HP/SP to the new maxima and refreshing the walk speed.
     fn rebuild_player_properties(&mut self, session_id: u64) {
         let data = self.world_data.data();
+        let paragon_attributes = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+            .filter(|role| self.role_function_open(role, 71))
+            .map(|role| character_growth::paragon_attributes(data, &role.growth))
+            .unwrap_or_default();
         let food_attributes = self
             .sessions
             .get(&session_id)
             .and_then(|session| session.role.as_ref())
             .map(|role| self.life_food_attributes(role.row.id))
+            .unwrap_or_default();
+        let survivor_attributes = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+            .and_then(|role| self.survivor_match_attributes(role.row.id))
             .unwrap_or_default();
         let Some(role) = self
             .sessions
@@ -22787,6 +23846,9 @@ impl LoopState {
         else {
             return;
         };
+        let mut extra = character_growth::resonance_attributes(data, &role.items, &role.growth);
+        extra.extend(paragon_attributes);
+        let survivor_career = !survivor_attributes.is_empty();
         let mut properties = player_properties(
             data,
             &role.row,
@@ -22795,10 +23857,30 @@ impl LoopState {
             &role.equip_levels,
             &role.talent_attributes,
             &food_attributes,
+            &extra,
             self.guild_tech_role_attrs
                 .get(&role.row.id)
                 .map_or(&[][..], Vec::as_slice),
         );
+        if survivor_career {
+            let raw = survivor_attributes
+                .iter()
+                .map(|(id, value)| (*id as i32, *value))
+                .collect::<HashMap<i32, f64>>();
+            let sheet = data.compute_stats(&raw);
+            let extra_properties = sheet
+                .data
+                .iter()
+                .map(|(id, value)| AoIProperty {
+                    idx: i64::from(*id),
+                    data: *value,
+                    base_data: sheet.base_value(*id),
+                })
+                .collect::<Vec<_>>();
+            for property in extra_properties {
+                set_or_add_property(&mut properties, property.idx as i32, property.data);
+            }
+        }
         let max_hp = property_value(&properties, attr::MAX_HP).max(1);
         let max_sp = property_value(&properties, attr::MAX_SP).max(0);
         role.hp = role.hp.min(max_hp);
@@ -23097,14 +24179,23 @@ impl LoopState {
             extras.extend(attrs.iter().copied());
         }
         let progression = equipment_progression_attributes(data, &role.items, &role.equip_levels);
-        Some(player_sheet_with_split(
+        let sheet = player_sheet_with_split(
             data,
             role.row.career,
             role.row.level,
             role.row.stats,
             &extras,
             &progression,
-        ))
+        );
+        let role = self.sessions.get(&session_id)?.role.as_ref()?;
+        let Some(attributes) = self.survivor_match_attributes(role.row.id) else {
+            return Some(sheet);
+        };
+        let raw = attributes
+            .into_iter()
+            .map(|(id, value)| (id as i32, value))
+            .collect::<HashMap<i32, f64>>();
+        Some(data.compute_stats(&raw))
     }
 
     /// Upstream `SkillCleanse.Kinds`: Cleanse reads its status kinds from `_kLogicData`,
@@ -24883,7 +25974,6 @@ impl LoopState {
         let role_id = role.row.id;
         let scene = role.scene;
         let instance_id = role.instance_id;
-        let was_dead = role.dead;
         let heal = matches!(rule.kind, PeriodicKind::Heal);
         let max_hp = property_value(&role.properties, attr::MAX_HP).max(1);
         let source_id = if heal {
@@ -24908,7 +25998,7 @@ impl LoopState {
         } else {
             self.record_territory_stat(instance_id, role_id, 1, amount);
         }
-        let dead = {
+        let (dead, newly_dead) = {
             let Some(role) = self
                 .sessions
                 .get_mut(&session_id)
@@ -24927,9 +26017,9 @@ impl LoopState {
                 role.revive_deadline_ms = now_ms() + 30_000;
             }
             set_property(&mut role.properties, attr::HP, role.hp);
-            role.dead
+            (role.dead, role.dead && !was_dead)
         };
-        if dead && !was_dead {
+        if newly_dead {
             self.record_territory_stat(instance_id, role_id, 4, 1);
         }
         if !heal {
@@ -24960,6 +26050,9 @@ impl LoopState {
                 state.suspend_at_transition(now_ms());
             }
             self.clear_player_death_buffs(session_id);
+            if !heal && newly_dead {
+                self.casual_player_died(session_id);
+            }
             self.publish_life_state(session_id, true);
             self.send_revive_info(session_id, true);
         } else if !heal && amount > 0 {
@@ -27277,6 +28370,9 @@ impl LoopState {
         self.cancel_gathering(session_id, false);
         self.exit_scripted_cannon(session_id);
         self.exit_scripted_ride(session_id);
+        if let Some(rider) = self.casual_madogear_rider(session_id) {
+            self.casual_madogear_leave(session_id, rider, true, false);
+        }
         if !eligible {
             let checkpoint = self
                 .sessions
@@ -27430,6 +28526,9 @@ impl LoopState {
             self.parties.clear_role_invites(role.row.id);
         }
         self.clear_player_scene_buffs(session_id);
+        if let Some(rider) = self.casual_madogear_rider(session_id) {
+            self.casual_madogear_leave(session_id, rider, true, false);
+        }
         let Some(session) = self.sessions.remove(&session_id) else {
             return Ok(());
         };
@@ -27860,7 +28959,9 @@ impl LoopState {
                     &buffs,
                     control,
                     dead,
-                    self.parties.team_id_of(row.id),
+                    self.casual_role_camp(row.id)
+                        .map(i64::from)
+                        .unwrap_or_else(|| self.parties.team_id_of(row.id)),
                 )),
             },
         );
@@ -28094,6 +29195,9 @@ async fn run_loop(
     }
     if let Err(error) = state.recover_activity_auctions().await {
         warn!(%error, "dungeon and league auction recovery failed");
+    }
+    if let Err(error) = adventure_group::load(&mut state).await {
+        warn!(%error, "adventure group recovery failed");
     }
     match state.party_store.load_all().await {
         Ok(rows) => {
@@ -31589,6 +32693,8 @@ fn compute_power(
     role: &RoleRow,
     items: &[ItemRow],
     levels: &ro3_db::EquipLevels,
+    growth: &ro3_db::CharacterGrowthState,
+    paragon_open: bool,
 ) -> PowerSnapshot {
     let stat_power = stat_point_power(data, role.stats);
     let (equip_power, enchant_season) = equipment_rank_power(data, items);
@@ -31606,6 +32712,12 @@ fn compute_power(
         // No client config or reader defines a card set bonus (`PowerService.Compute`).
         card_suit_score: Some(power_unit(0)),
         card_fill_in_equip_score: Some(power_unit(card_power)),
+        totem_score: Some(power_unit(character_growth::totem_power(
+            data, items, growth,
+        ))),
+        emblem_score: Some(power_unit(character_growth::emblem_power(
+            data, items, growth,
+        ))),
         ..Default::default()
     };
     let base = data
@@ -31618,7 +32730,11 @@ fn compute_power(
             .saturating_add(strengthen_power)
             .saturating_add(refine_power)
             .saturating_add(card_power),
-        season_power: enchant_season,
+        season_power: enchant_season.saturating_add(if paragon_open {
+            character_growth::paragon_power_public(data, growth)
+        } else {
+            0
+        }),
     };
     let history = decode_power_history(role.power_record.as_deref()).unwrap_or(current);
     let history = if power_total(&current) > power_total(&history) {
@@ -32769,7 +33885,7 @@ fn add_equipment_special(
 /// Creates numeric itemInfos for a new equipment instance (`EquipmentAffixes.Create`).
 /// Base rolls are quality-weighted; entries and specials use weighted pools without
 /// replacement. Appraisal-required gear stores only its base rolls until appraisal exists.
-fn roll_equipment_attributes(
+pub(crate) fn roll_equipment_attributes(
     data: &ro3_data::GameData,
     entry: i32,
     mut random: impl FnMut(u64) -> u64,
@@ -33419,7 +34535,7 @@ fn self_entity(
         },
         name: role.name.clone(),
         entity_type: 3, // UT_Player
-        entity_camp: 1,
+        entity_camp: team_id,
         gender: role.sex,
         property: properties.to_vec(),
         cur_use_appearances: appearances,
@@ -33478,6 +34594,7 @@ fn player_properties(
     levels: &ro3_db::EquipLevels,
     talent_attributes: &[(i64, f64)],
     life_food_attributes: &[(i64, f64)],
+    resonance_attributes: &[(i64, f64)],
     guild_tech_attributes: &[(i64, f64)],
 ) -> Vec<AoIProperty> {
     if !data.has_table("AttributeConfig") {
@@ -33506,6 +34623,7 @@ fn player_properties(
     let mut extras = equipment_and_card_attributes(data, role.career, items);
     extras.extend(talent_attributes.iter().copied());
     extras.extend(life_food_attributes.iter().copied());
+    extras.extend(resonance_attributes.iter().copied());
     extras.extend(guild_tech_attributes.iter().copied());
     extras.extend(buff_attributes(data, buffs));
     let progression = equipment_progression_attributes(data, items, levels);
@@ -33831,7 +34949,7 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
-    struct RecordingCheckpoints {
+    pub(super) struct RecordingCheckpoints {
         inner: Arc<RoleStore>,
         failures: AtomicBool,
         persistent_failure: AtomicBool,
@@ -34018,7 +35136,7 @@ mod tests {
         (root, roles, data)
     }
 
-    async fn checkpoint_state(
+    pub(super) async fn checkpoint_state(
         roles: Arc<RoleStore>,
         data: Arc<WorldData>,
     ) -> (LoopState, Arc<RecordingCheckpoints>) {
@@ -35672,7 +36790,7 @@ mod tests {
         );
     }
 
-    fn test_game_frame(frame: ro3_net::Outbound) -> (u32, Vec<u8>) {
+    pub(super) fn test_game_frame(frame: ro3_net::Outbound) -> (u32, Vec<u8>) {
         let ro3_net::Outbound::Frame { body, .. } = frame else {
             panic!("expected an outbound game frame");
         };
@@ -35687,9 +36805,9 @@ mod tests {
         (msg_id, envelope.parameters[4..].to_vec())
     }
 
-    async fn party_chat_state() -> (LoopState, [mpsc::Receiver<ro3_net::Outbound>; 3], i64, i64) {
-        let (root, roles, data) = checkpoint_fixture();
-        let _cleanup = TestRoot(root);
+    pub(super) async fn party_chat_state(
+    ) -> (LoopState, [mpsc::Receiver<ro3_net::Outbound>; 3], i64, i64) {
+        let (_root, roles, data) = checkpoint_fixture();
         let (mut state, _) = checkpoint_state(roles, data).await;
         let mut receivers = Vec::new();
         for session_id in 1..=3u64 {
@@ -35755,6 +36873,9 @@ mod tests {
         }
         let first = state.sessions[&1].role.as_ref().unwrap().row.id;
         let second = state.sessions[&2].role.as_ref().unwrap().row.id;
+        state.chat.unbind_role(second, 2);
+        state.chat.bind_role(first, 1);
+        state.chat.bind_role(second, 2);
         let party = ro3_db::PartyRow {
             team_id: 1,
             revision: 0,
@@ -36343,6 +37464,7 @@ mod tests {
         let (mut state, mut receivers, _, _) = party_chat_state().await;
         let first = state.sessions[&1].role.as_ref().unwrap().row.id;
         let second = state.sessions[&2].role.as_ref().unwrap().row.id;
+        state.chat.unbind_role(second, 2);
         for receiver in &mut receivers {
             assert!(chat_outputs(receiver).is_empty());
         }
@@ -36430,6 +37552,7 @@ mod tests {
     async fn offline_private_chat_write_failure_refuses_ack_and_push() {
         let (mut state, mut receivers, _, _) = party_chat_state().await;
         let second = state.sessions[&2].role.as_ref().unwrap().row.id;
+        state.chat.unbind_role(second, 2);
         for receiver in &mut receivers {
             assert!(chat_outputs(receiver).is_empty());
         }
@@ -36471,6 +37594,94 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    fn voice_test_clip(samples: u32) -> Vec<u8> {
+        let mut clip = Vec::with_capacity(chat::VOICE_HEADER_SIZE + (samples as usize).div_ceil(2));
+        clip.extend_from_slice(b"RO3A");
+        clip.extend_from_slice(&[1, 1]);
+        clip.extend_from_slice(&chat::VOICE_SAMPLE_RATE.to_le_bytes()[..2]);
+        clip.extend_from_slice(&samples.to_le_bytes());
+        clip.extend_from_slice(&[0, 0, 0, 0]);
+        clip.resize(chat::VOICE_HEADER_SIZE + (samples as usize).div_ceil(2), 0);
+        clip
+    }
+
+    fn voice_upload_frame(receive_id: &str, clip: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(receive_id.len() as u16).to_le_bytes());
+        body.extend_from_slice(receive_id.as_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(clip);
+        body
+    }
+
+    #[tokio::test]
+    async fn voice_upload_routes_to_private_listener_and_fetch_enforces_ownership() {
+        let (mut state, mut receivers, first, second) = party_chat_state().await;
+        for receiver in &mut receivers {
+            assert!(chat_outputs(receiver).is_empty());
+        }
+        let role_id = first;
+        state.chat.bind_role(first, 1);
+        state.chat.bind_role(second, 2);
+        state.voice_capability(1, &[1, 2]);
+        let capability = chat_outputs(&mut receivers[0]);
+        assert_eq!(capability.len(), 1);
+        assert_eq!(capability[0].0, msg_id::VOICE_CAPABILITY);
+        assert_eq!(capability[0].1[0], 1);
+        assert_eq!(
+            u64::from_le_bytes(capability[0].1[7..15].try_into().unwrap()),
+            role_id as u64
+        );
+        let clip = voice_test_clip(8_000);
+        state.voice_upload(1, &voice_upload_frame(&second.to_string(), &clip));
+        let sent = chat_outputs(&mut receivers[0]);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].0, msg_id::CHAT_TUNNEL_DOWN);
+        assert_eq!(sent[1].0, msg_id::CHAT_TUNNEL_DOWN);
+        let (command, body) = chat::parse_tunnel(&sent[0].1).unwrap();
+        assert_eq!(command, chat::STOP_RECORD_AND_SEND_AUDIO);
+        let message = ro3_proto::tencent_im::StopRecordAndSendAudioResponse::decode(body)
+            .unwrap()
+            .msg
+            .unwrap();
+        assert!(message.audio_file.starts_with("v1_"));
+        assert_eq!(message.audio_duration, 1);
+        let pushed = chat_outputs(&mut receivers[1]);
+        assert_eq!(pushed.len(), 1);
+        let (command, body) = chat::parse_tunnel(&pushed[0].1).unwrap();
+        assert_eq!(command, chat::NOTIFY_NEW_AUDIO);
+        assert_eq!(
+            ro3_proto::tencent_im::NotifyNewAudioMessage::decode(body)
+                .unwrap()
+                .msg
+                .unwrap()
+                .audio_file,
+            message.audio_file
+        );
+        assert!(chat_outputs(&mut receivers[2]).is_empty());
+
+        let mut request = vec![message.audio_file.len() as u8];
+        request.extend_from_slice(message.audio_file.as_bytes());
+        state.voice_fetch(2, &request);
+        let fetched = chat_outputs(&mut receivers[1]);
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].0, msg_id::VOICE_FETCH);
+        assert_eq!(fetched[0].1[0], chat::FETCH_OK);
+        assert_eq!(&fetched[0].1[2 + message.audio_file.len()..], clip);
+        state.voice_fetch(2, &request);
+        assert_eq!(chat_outputs(&mut receivers[1])[0].1[0], chat::FETCH_BUSY);
+        state.voice_fetch(3, &request);
+        assert_eq!(
+            chat_outputs(&mut receivers[2])[0].1[0],
+            chat::FETCH_FORBIDDEN
+        );
+        state.voice_upload(1, &voice_upload_frame(&second.to_string(), &clip[..4]));
+        assert_eq!(chat_outputs(&mut receivers[0]).len(), 1);
+        state.voice_upload(1, &voice_upload_frame("999999", &clip));
+        assert_eq!(chat_outputs(&mut receivers[0]).len(), 1);
     }
 
     pub(crate) async fn dungeon_progress_state(
@@ -45145,6 +46356,7 @@ mod tests {
             &[],
             &[],
             &[],
+            &[],
         );
         let value = |idx: i32| {
             properties
@@ -48578,7 +49790,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    fn card_role() -> RoleInWorld {
+    pub(super) fn card_role() -> RoleInWorld {
         RoleInWorld {
             row: test_role_row(),
             scene: 10111,
@@ -48642,6 +49854,8 @@ mod tests {
             currency: Vec::new(),
             item_use_times: Default::default(),
             shop: Default::default(),
+            appearance: Default::default(),
+            growth: Default::default(),
             task_book: None,
             item_cds: HashMap::new(),
             item_group_cds: HashMap::new(),
@@ -48650,7 +49864,7 @@ mod tests {
         }
     }
 
-    fn card_item(guid: i64, entry: i32, pack: i32, grid: i32, stack: i32) -> ItemRow {
+    pub(super) fn card_item(guid: i64, entry: i32, pack: i32, grid: i32, stack: i32) -> ItemRow {
         ItemRow {
             guid,
             entry,
@@ -49032,7 +50246,14 @@ mod tests {
             assert!(info.item_infos.contains_key(&id));
         }
         let levels = ro3_db::EquipLevels::default();
-        let power = compute_power(&data, &role.row, &role.items, &levels);
+        let power = compute_power(
+            &data,
+            &role.row,
+            &role.items,
+            &levels,
+            &Default::default(),
+            false,
+        );
         assert_eq!(power.package.card_fill_in_equip_score, Some(power_unit(12)));
         assert_eq!(power.package.card_suit_score, Some(power_unit(0)));
         assert!(power.current.normal_power >= 12);
@@ -49911,7 +51132,9 @@ mod tests {
                 data.data(),
                 &state.sessions[&1].role.as_ref().unwrap().row,
                 &state.sessions[&1].role.as_ref().unwrap().items,
-                &state.sessions[&1].role.as_ref().unwrap().equip_levels
+                &state.sessions[&1].role.as_ref().unwrap().equip_levels,
+                &Default::default(),
+                false
             )
             .package
             .card_fill_in_equip_score,
@@ -50210,7 +51433,9 @@ mod tests {
                 data.data(),
                 &state.sessions[&1].role.as_ref().unwrap().row,
                 &state.sessions[&1].role.as_ref().unwrap().items,
-                &state.sessions[&1].role.as_ref().unwrap().equip_levels
+                &state.sessions[&1].role.as_ref().unwrap().equip_levels,
+                &Default::default(),
+                false
             )
             .package
             .card_fill_in_equip_score,
@@ -50568,6 +51793,8 @@ mod tests {
             currency: Vec::new(),
             item_use_times: Default::default(),
             shop: Default::default(),
+            appearance: Default::default(),
+            growth: Default::default(),
             task_book: None,
             item_cds: HashMap::new(),
             item_group_cds: HashMap::new(),
@@ -50786,6 +52013,8 @@ mod tests {
             &role,
             std::slice::from_ref(&worn),
             &ro3_db::EquipLevels::default(),
+            &Default::default(),
+            false,
         );
         assert_eq!(power.current, power_unit(260)); // 120 base + 10 points + 100 rating + 30 rank.
         assert_eq!(power.history, power.current);
@@ -50796,7 +52025,9 @@ mod tests {
                 &data,
                 &role,
                 &[bag.clone()],
-                &ro3_db::EquipLevels::default()
+                &ro3_db::EquipLevels::default(),
+                &Default::default(),
+                false
             )
             .current,
             power_unit(130)
@@ -50816,6 +52047,8 @@ mod tests {
             &role,
             std::slice::from_ref(&enchanted),
             &ro3_db::EquipLevels::default(),
+            &Default::default(),
+            false,
         );
         assert_eq!(power.current.normal_power, 267);
         assert_eq!(power.current.season_power, 5);
@@ -50830,7 +52063,9 @@ mod tests {
                 &data,
                 &role,
                 &[bag_enchanted],
-                &ro3_db::EquipLevels::default()
+                &ro3_db::EquipLevels::default(),
+                &Default::default(),
+                false
             )
             .current
             .normal_power,
@@ -50918,7 +52153,14 @@ mod tests {
             },
         );
         levels.craft_rank_count.insert(3, 3);
-        let progressed = compute_power(&data, &role, std::slice::from_ref(&worn), &levels);
+        let progressed = compute_power(
+            &data,
+            &role,
+            std::slice::from_ref(&worn),
+            &levels,
+            &Default::default(),
+            false,
+        );
         assert_eq!(progressed.current, power_unit(430));
         assert_eq!(
             progressed.package.equip_strengthen_score,
@@ -51037,12 +52279,28 @@ mod tests {
         assert_eq!(record.len(), 32);
         role.power_record = Some(record);
         assert_eq!(
-            compute_power(&data, &role, &[worn], &ro3_db::EquipLevels::default()).history,
+            compute_power(
+                &data,
+                &role,
+                &[worn],
+                &ro3_db::EquipLevels::default(),
+                &Default::default(),
+                false
+            )
+            .history,
             power_unit(500)
         );
         role.power_record = Some(vec![1, 2, 3]);
         assert_eq!(
-            compute_power(&data, &role, &[], &ro3_db::EquipLevels::default()).history,
+            compute_power(
+                &data,
+                &role,
+                &[],
+                &ro3_db::EquipLevels::default(),
+                &Default::default(),
+                false
+            )
+            .history,
             power_unit(130)
         );
         let _ = std::fs::remove_dir_all(root);
@@ -51264,6 +52522,8 @@ mod tests {
             currency: Vec::new(),
             item_use_times: Default::default(),
             shop: Default::default(),
+            appearance: Default::default(),
+            growth: Default::default(),
             task_book: None,
         };
         let request = ItemUseReq {

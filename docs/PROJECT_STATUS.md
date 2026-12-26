@@ -11,8 +11,8 @@
 ## 结论
 
 - v0.0.3 发布整理与 Issue #9 修复已合并到 `main`；本轮没有重置或覆盖既有功能改动。
-- 当前数据库 Schema 为 **v64**，工作区包含 12 个 crate，输出 `prontera-server` 与 `prontera-bot`。
-- 基础服务端链路、生活职业、Rift 权威运行时、Mock Battle 可用性壳、Guild Challenge/Whale/Melody 子集和 Boss 轮转均有自动化测试覆盖。
+- 当前数据库 Schema 为 **v70**，工作区包含 12 个 crate，输出 `prontera-server` 与 `prontera-bot`。
+- 基础服务端链路、生活职业、Rift 权威运行时、Mock Battle 战场、Survivor 核心流程、Guild Challenge/Whale/Melody 子集和 Boss 轮转均有自动化测试覆盖。
 - 脚本化 guides 路线已接入，`1000401 Maya's nest` 进入目录并通过实际准入测试。
 - 脚本化 cannon 已接入，`1000501 Airship` 进入目录；登炮、离炮、开火、飞船巡航、远程 AOI 与 10003 击杀进度均有自动化覆盖。
 - 脚本化 ride/drive 已接入，`1000301 Bobo and the Deniro` 进入目录；alone 路线、座位/3C/carry、驾驶区域采样、下车延迟与 `continuesTo=1000401` 均有自动化覆盖。
@@ -25,6 +25,9 @@
 - raid trial 全目录已接入：16 个脚本、50 个 trial、12 种规则，包含占位、击杀、携带、牵引、连线、移动扫掠、旋转激光、引信、波次、冲锋与组合回放；重复调度、Boss 阶段、buff、AOI 与实例清理均有回归。
 - Tower/Valhalla/Realm/Training 已接入：楼层与宠物编队战斗、属性压制、首通奖励、Valhalla 挑战/祈祷、Realm 准备/共享复活/荣誉、Training 倒数/DPS/奖励；Schema v63 保存权威宠物名册，v64 保存 Training 结果并接入任务 210006。真实客户端表现仍未验证。
 - Tower/Valhalla 任务目标已接入：101007/101010 参与与胜利计数、101014/104008 最高楼层、334001 指定 Valhalla 层；任务进度与副本奖励同事务提交，并在登录和接取任务时补算历史通关状态。
+- 经济与角色社交切片已接入：礼物码、玩家市场、摊位、普通拍卖生产端、语音消息、酒馆与冒险团形成服务端闭环；Schema v65–v70 保存市场、外观/职业专精、通用宠物/图腾/Emblem/Paragon 和社交状态，冒险团仪式/召集/奖励与重开恢复有专项回归。
+- Mock Battle 战场子集已接入：40v40 整队平衡、准备/主战场/死亡决战、PvP/PvE 与助攻/Boss 血量计分、刷怪/物资、虚拟队伍、Madogear 座位/驾驶/技能/伤害/摧毁、30117/30132、原子结算与登录重放；官方客户端表现未验证。
+- Survivor 核心服务端闭环已接入：100 人/5 队、整队匹配、职业/选点、毒圈、物资与升级、死亡/掉落/免费复活/ID 卡/队友复活/放弃、排名/积分/段位、货币奖励、5003 同步、原子义务与登录重放；商店、Magic Dice/Adventure、完整 follow、观战和周任务仍待补。
 - 首章 `101000 → 102016` 的 24 个任务已形成服务端闭环并测试到首次转职；真实导出首章审计零错误，但仍有 3 个客户端追踪点和 2 个任务材料来源缺口，未宣称真实客户端完整跑通。
 - 已修复 v0.0.2 反馈中的公会创建不扣展示材料、队伍标记未接线和野外 MVP 简报缺失/无复活倒计时；相关协议与重连路径已补自动化覆盖。
 - “已实现”仅表示当前服务端与加密协议路径形成闭环，不等于完整上游 parity 或真实客户端显示兼容。
@@ -46,8 +49,10 @@
 | 新手首章 | 24 个任务服务端链已跑通到一转 | 真实导出缺 3 个追踪点与 2 个任务材料来源 |
 | 生活职业、锻造、采集、称号、活力药剂、魔法食物 | 已实现 | Type 35 因缺少 recipe 20054 保持排除，与上游一致 |
 | OnePiece / Rift | 权威公共地图与私有房间已实现 | 三客户端加密 Boss/奖励 E2E 仍待补 |
-| Mock Battle / Leisure Forty | 非可玩可用性壳 | 战场生成、PvP/PvE 计分、虚拟队伍、Madogear 与奖励未实现 |
+| Mock Battle / Leisure Forty | 40v40 战场、PvP/PvE 计分、虚拟队伍、Madogear、原子奖励与恢复已实现当前子集 | 官方客户端回放、载具/技能/经济边界和上游 inferred 规则待校准 |
+| Survivor / Chicken | 核心匹配、职业/选点、毒圈、物资、复活、排名、积分与奖励已实现当前子集 | 商店、Magic Dice/Adventure、完整 follow、观战、周任务与官方客户端验证仍缺失 |
 | Ilmata / Guild Challenge | 管理、单/多场景战斗、Whale 迁移/鲸背、Melody 90%/30%/P2–P3、ChaosCourt、剧情/Kafra/大厅、活动/普通副本/联赛拍卖闭环已实现 | 联赛完整赛制、Event/GM 发布边界、通用邮件精确装备快照仍待补；玩家上架为上游明确禁止的客户端契约；真实客户端兼容未验证 |
+| 经济与角色社交 | 礼物码、市场、摊位、普通拍卖、语音、酒馆、冒险团及通用角色成长已实现当前子集 | 宠物跟随/战斗、图腾技能效果、Emblem 完整养成、坐骑属性与部分职业专精目标仍待补；真实客户端未验证 |
 | Boss 技能 | 普通轮转、show 时间轴、增益、召唤、地面物、预警、环带与位移子集已实现 | 仍使用 `HitEffect` 回退，完整 EffectData 表现未移植 |
 | 技能净化 | Cleanse/Cleanse2、Antidote 与 Detoxify 已接入锁定、范围与治疗命中路径 | 覆盖指定类别及 +50/+79 副本、可驱散限制与 Detoxify 持续毒免疫；真实客户端表现未验证 |
 | 脚本化副本 | 12 个重建场景全部进入目录；guides、cannon、飞船巡航、远程 AOI、ride/drive、companions、续关与 16/50 raid trial 已实现 | 真实客户端 companion 战斗、raid 预警/移动/命中与 ride 手感未验证 |
@@ -92,15 +97,32 @@
 
 ## 本轮 raid 与特殊副本验证（2026-12-26）
 
-- `cargo fmt --all -- --check`、严格 Clippy、服务端/机器人构建、1,229 个串行 workspace 测试、四条加密 E2E、全部 Shell 语法检查与 `git diff --check` 均通过；主 E2E 核验 25 条 kill receipts。
+- 该切片完成时：`cargo fmt --all -- --check`、严格 Clippy、服务端/机器人构建、1,229 个串行 workspace 测试、四条加密 E2E、全部 Shell 语法检查与 `git diff --check` 均通过；主 E2E 核验 25 条 kill receipts。
 - Raid 专项覆盖 28 个用例：全目录解析、12 种规则、波次逐次生成/清理、激光预警启动与单次扫掠、引信提前/延后判定、冲锋冻结目标/导航截止、携带 buff 消费、Boss 范围破坏、组合回放与中断清理。
 - 特殊副本专项覆盖 15 个集成用例与 6 个纯函数用例：Tower 宠物编队/顺位补位/40% 支援/护盾吸收/清理、Valhalla 超时、Realm 队长与共享复活、Training 权威倒数、结果持久化/任务计数、重置、离场/并发结算与假人更新准入，以及 DPS/祈祷/动态难度和 Tower/Valhalla 结算与历史补算。
 - Schema v63 的宠物名册测试覆盖降级到 v62、重开、stale revision 与损坏数据；Schema v64 增加 Training 权威结果 BLOB；未修改 protobuf 字段。
 - 本轮仍只验证服务端与合成/加密协议路径；官方客户端表现和上游 **(inferred)** 规则不属于已验证结论。
 
+## 经济与角色社交收尾验证（2026-12-26）
+
+- 奖励实例化复用上游 `CharacterService.Awards`/`EquipmentAffixes` 的配置、背包页、堆叠与按实例生成规则；图腾/Emblem 不堆叠，装备缺配置失败关闭，背包满转邮件并保留快照。
+- 修复成长、酒馆和冒险团发奖使用旧货币快照覆盖新余额的问题；关系 revision CAS、奖励、邮件和经济 receipt 在同一事务提交。
+- 修复首次登录宠物/方案规范化重复递增 revision 的告警；角色上线只按加载到的 revision 提交一次规范化。
+- `cargo fmt --all -- --check`、严格 Clippy、`cargo build -p ro3-server -p ro3-bot --offline`、1,269 个串行 workspace 测试、四条加密 E2E、Shell 语法检查与 `git diff --check` 通过；主 E2E 核验 25 条 kill receipts。
+- 当前仍缺 Mock Battle 上游完整对齐、Survivor 商店/遭遇/观战/周任务、公会与领土后续，以及宠物跟随/战斗、图腾技能效果、Emblem 完整养成、坐骑属性、部分职业专精目标和普通拍卖专项客户端验证；未宣称经济与角色社交全部完成。
+
 Melody 战斗与剧情切片没有修改数据库 Schema 或 protobuf 字段；拍卖闭环将 Schema 升级为 v61。新增测试使用合成配置，仍未进行官方客户端实测。
 
 普通副本与联赛拍卖增量将 Schema 升级为 v62，未修改 protobuf 字段。
+
+## Mock Battle 与 Survivor 进度整理（2026-12-26）
+
+- Mock Battle 从可用性壳扩展为当前服务端战场子集：40v40 整队平衡、准备/主战场/死亡决战、PvP/PvE、助攻、Boss 血量、刷怪/物资、虚拟队伍、MMR/最近 20 场/统计、30117/30132 和原子恢复。Madogear 使用动态座位与配置入口，不再硬编码 seat 0，覆盖上车/换座/朝向/驾驶/技能/Buff/伤害/摧毁/清理。
+- Survivor 核心流程已接入：entry 2、场景 2240101、100 人/5 队配置、整队队列/人数通知/ready、选职业/选点、毒圈、物资箱、拾取/丢弃/装栏/使用/升级、死亡掉落、免费复活、ID 卡、队友复活、放弃、排名、82633、积分/段位和货币 7 奖励。
+- 结算使用 typed `TimedBattleState` 的 Chicken 字段，与 Mock Battle 共用原子义务路径；`DbChickenInfo` 通过 5003 同步。空 costs、货币成本、负积分、重复结算和重开恢复均有回归；未升级 Schema。
+- 明确保留：Survivor 商店、Magic Dice/Adventure、完整 follow、观战、周任务；Mock Battle 上游完整规则与真实客户端表现。不要把本切片写成两个玩法全部完成。
+
+最终验证：`cargo fmt --all -- --check`、严格 Clippy、`cargo build --locked --offline --bin prontera-server --bin prontera-bot` 与 `RUST_MIN_STACK=16777216 cargo test --workspace --locked --offline -- --test-threads=1` 通过，共 1,410 个测试（ro3-world 938、ro3-db 148、ro3-micro 59、ro3-data 91、ro3-bot 12、ro3-http 5、ro3-metrics 8、ro3-net 10、ro3-crypto 4、ro3-private-files 4、ro3-server 7）；`git diff --check` 通过。数据库保持 Schema v70。
 
 ## Melody 剧情与拍卖闭环（2026-12-25）
 
@@ -145,17 +167,18 @@ Melody 战斗与剧情切片没有修改数据库 Schema 或 protobuf 字段；�
 - 移除模块级和函数级失效的 `dead_code` 抑制；清理后严格 Clippy 保持零警告。
 - 修正 README、路线图和 parity 文档中的 Schema 版本、失效链接、过期任务描述与断裂项目符号。
 
-ride/drive 与首章任务增量没有修改数据库 Schema 或 protobuf 字段；后续 Melody P2–P3 也未修改，剧情/活动拍卖切片将 Schema 升级为 v61，普通副本/联赛拍卖切片升级为 v62，Tower 宠物名册切片升级为 v63，Training 权威结果切片升级为 v64。
+ride/drive 与首章任务增量没有修改数据库 Schema 或 protobuf 字段；后续 Melody P2–P3 也未修改，剧情/活动拍卖切片将 Schema 升级为 v61，普通副本/联赛拍卖切片升级为 v62，Tower 宠物名册切片升级为 v63，Training 权威结果切片升级为 v64；当前经济/外观/成长/社交切片升级到 v70。
 
-按上游 113 个领域 Service 根等权统计，Prontera 当前为 20 个主路径覆盖、53 个部分覆盖、40 个缺失，粗粒度功能覆盖率约 41.2%。该指标只表示功能清单广度，不代表代码质量或客户端兼容率。
+2026-12-22 按上游 113 个领域 Service 根等权统计的历史快照为 20 个主路径覆盖、53 个部分覆盖、40 个缺失，粗粒度覆盖率约 41.2%。本轮新增 Mock Battle、Survivor、经济与角色社交实现后尚未重算该指标；它只表示历史功能清单广度，不代表当前完成率、代码质量或客户端兼容率。
 
 ## 后续优先
 
 1. 补齐首章真实客户端追踪点与任务材料来源，完成真机 walkthrough。
 2. 补 Rift 三客户端加密 Boss/奖励 E2E，验证多人 readiness、私有房间、结算与重启补发。
-3. 完成 Mock Battle 战场生成与计分，或继续明确维持非可玩壳。
+3. 对 Mock Battle 当前战场子集做官方客户端回放，并继续校准载具、技能、计分与经济边界。
 4. 对 Guild Challenge 拍卖闭环进行真实客户端验证；玩家上架保持关闭，与上游未注册客户端上架路由的契约一致。
 5. 对已完成的 raid trial 全目录与 Tower/Valhalla/Realm/Training 做官方客户端回放，优先验证预警、移动、命中与结算表现。
+6. 补齐 Survivor 商店、Magic Dice/Adventure、完整 follow、观战与周任务；继续补宠物跟随/战斗、图腾技能效果、Emblem 完整养成、坐骑属性与职业专精目标，再处理公会与领土。
 
 ## 结构债
 

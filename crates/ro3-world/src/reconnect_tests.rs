@@ -503,6 +503,8 @@ impl Fixture {
             currency: Vec::new(),
             item_use_times: Default::default(),
             shop: Default::default(),
+            appearance: Default::default(),
+            growth: Default::default(),
             task_book: None,
             item_cds: HashMap::new(),
             item_group_cds: HashMap::new(),
@@ -4322,6 +4324,8 @@ async fn reconnect_resync_publishes_active_card_stats_and_power() {
         &fixture.state.sessions[&7].role.as_ref().unwrap().row,
         &fixture.state.sessions[&7].role.as_ref().unwrap().items,
         &ro3_db::EquipLevels::default(),
+        &Default::default(),
+        false,
     );
     fixture
         .state

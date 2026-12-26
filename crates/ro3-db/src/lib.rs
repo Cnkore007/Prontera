@@ -17,10 +17,13 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use tokio::sync::{mpsc, oneshot};
 
 pub mod accounts;
+pub mod appearance;
+pub mod character_growth;
 pub mod dungeon_auction;
 pub mod economy;
 #[cfg(test)]
 mod economy_tests;
+pub mod gift_codes;
 pub mod guild;
 pub mod guild_campfire;
 pub mod guild_caravan;
@@ -28,18 +31,25 @@ pub mod guild_challenge_auction;
 pub mod guild_market;
 pub mod league;
 pub mod mailbox;
+pub mod market;
 pub mod party;
+#[cfg(test)]
+mod reward_tests;
 pub mod roles;
 pub mod social;
+pub mod social_growth;
 pub mod territory;
 pub mod territory_escort;
 pub mod territory_season;
 pub mod war_machines;
 
 pub use accounts::{AccountStore, LoginOutcome};
+pub use appearance::{AppearanceCommit, AppearanceState, AppearanceStore};
+pub use character_growth::{CharacterGrowthCommit, CharacterGrowthState, CharacterGrowthStore};
 pub use economy::{
     append_economy_receipt, append_economy_receipt_in, EconomyAppend, EconomyCommit, EconomyReceipt,
 };
+pub use gift_codes::{CreateGiftCodes, CreateGiftCodesResult, GiftCodeState, GiftCodeStore};
 pub use guild::{
     ExpiredFounding, GuildApplicationRow, GuildBuildingRow, GuildChallengeUpdate, GuildFoundingRow,
     GuildLogParam, GuildLogRow, GuildMemberRow, GuildRow, GuildStore, HelperDecision,
@@ -56,13 +66,19 @@ pub use guild_market::{
 pub use league::{
     GuildLeagueEntryRow, GuildLeagueOutcomeRow, GuildLeaguePairRow, GuildLeagueStore,
 };
+pub use market::{
+    MarketError, MarketStore, StallBuyRequest, StallRow, StallStartRequest, TradeBuyRequest,
+    TradeBuyResult, TradeDelistRequest, TradeHistory, TradeListRequest, TradeListResult,
+    TradeListing, TradePreferences, TradePreorder, TradePreorderRequest,
+};
 pub use party::{PartyMember, PartyRow, PartyStore, PARTY_CAPACITY};
 pub use roles::{
     DungeonJournalRow, DungeonSettlementPayload, EquipCraftInfo, EquipLevels, EquipPlan,
     GuildChallengeAttemptRecord, GuildChallengeGood, GuildChallengeRoleReward,
-    GuildChallengeRoleUpdate, GuildChallengeSettlement, ItemEnchantment, ItemRow, LifeJobUpdate,
-    LifeStateUpdate, MvpInfo, MvpInfoUpdate, NewRole, OnePieceSettlement, RoleRow, RoleStore,
-    Spawn, TimedBattleAward, TimedBattleObligationRow, TimedBattleUpdate, WildAfkUpdate,
+    GuildChallengeRoleUpdate, GuildChallengeSettlement, InstanceGrant, ItemEnchantment, ItemRow,
+    ItemSnapshot, LifeJobUpdate, LifeStateUpdate, MvpInfo, MvpInfoUpdate, NewRole,
+    OnePieceSettlement, RewardItems, RoleRow, RoleStore, Spawn, StackableGrant, TimedBattleAward,
+    TimedBattleObligationRow, TimedBattleUpdate, WildAfkUpdate,
 };
 pub use social::{FriendStore, MailboxStore, PrivateChatStore, PRIVATE_CHAT_RETENTION_SECONDS};
 pub use territory::{
@@ -77,7 +93,7 @@ pub use territory_season::{
 pub use war_machines::WarMachineStore;
 
 /// Schema version written to `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i32 = 64;
+pub const SCHEMA_VERSION: i32 = 70;
 
 /// Minimum auto-assigned player role ID.
 ///
@@ -580,6 +596,14 @@ fn validate_content_state_schema(
     Ok(())
 }
 
+fn table_has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool, DbError> {
+    Ok(tx.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+        [table, column],
+        |row| row.get::<_, i32>(0),
+    )? > 0)
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), DbError> {
     let version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
     if version > SCHEMA_VERSION {
@@ -591,6 +615,25 @@ fn migrate(conn: &mut Connection) -> Result<(), DbError> {
             validate_guild_challenge_auction_schema(&tx)?;
             tx.execute_batch(dungeon_auction::DUNGEON_AUCTION_SCHEMA_SQL)?;
             tx.execute_batch(dungeon_auction::GUILD_LEAGUE_AUCTION_SCHEMA_SQL)?;
+            tx.execute_batch(market::PREORDER_SCHEMA_SQL)?;
+            tx.execute_batch(appearance::APPEARANCE_SCHEMA_SQL)?;
+            tx.execute_batch(character_growth::CHARACTER_GROWTH_SCHEMA_SQL)?;
+            tx.execute_batch(social_growth::SOCIAL_SCHEMA_SQL)?;
+            if !table_has_column(&tx, "role_appearance", "career_special")? {
+                tx.execute_batch("ALTER TABLE role_appearance ADD COLUMN career_special BLOB NOT NULL DEFAULT X'';")?;
+            }
+            let has_pet_books = tx.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('role_character_growth') WHERE name = 'pet_books'",
+                [],
+                |row| row.get::<_, i32>(0),
+            )? > 0;
+            if !has_pet_books {
+                tx.execute_batch("ALTER TABLE role_character_growth ADD COLUMN pet_books TEXT NOT NULL DEFAULT '{}';")?;
+            }
+            let has_paragon_progress = tx.query_row("SELECT COUNT(*) FROM pragma_table_info('role_character_growth') WHERE name = 'paragon_level'", [], |row| row.get::<_, i32>(0))? > 0;
+            if !has_paragon_progress {
+                tx.execute_batch("ALTER TABLE role_character_growth ADD COLUMN paragon_level INTEGER NOT NULL DEFAULT 1; ALTER TABLE role_character_growth ADD COLUMN paragon_exp INTEGER NOT NULL DEFAULT 0;")?;
+            }
         }
         validate_content_state_schema(
             &tx,
@@ -1809,6 +1852,43 @@ fn migrate(conn: &mut Connection) -> Result<(), DbError> {
         tx.execute_batch(dungeon_auction::DUNGEON_AUCTION_SCHEMA_SQL)?;
         tx.execute_batch(dungeon_auction::GUILD_LEAGUE_AUCTION_SCHEMA_SQL)?;
     }
+    if version < 65 {
+        tx.execute_batch(gift_codes::GIFT_CODE_SCHEMA_SQL)?;
+    }
+    if version < 66 {
+        tx.execute_batch(market::MARKET_SCHEMA_SQL)?;
+    }
+    if version < 67 {
+        tx.execute_batch(market::PREORDER_SCHEMA_SQL)?;
+    }
+    if version < 68 {
+        tx.execute_batch(appearance::APPEARANCE_SCHEMA_SQL)?;
+    }
+    if version < 69 {
+        tx.execute_batch(character_growth::CHARACTER_GROWTH_SCHEMA_SQL)?;
+    }
+    if version < 70 {
+        tx.execute_batch(social_growth::SOCIAL_SCHEMA_SQL)?;
+    }
+    if !table_has_column(&tx, "role_appearance", "career_special")? {
+        tx.execute_batch(
+            "ALTER TABLE role_appearance ADD COLUMN career_special BLOB NOT NULL DEFAULT X'';",
+        )?;
+    }
+    let has_pet_books = tx.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('role_character_growth') WHERE name = 'pet_books'",
+        [],
+        |row| row.get::<_, i32>(0),
+    )? > 0;
+    if !has_pet_books {
+        tx.execute_batch(
+            "ALTER TABLE role_character_growth ADD COLUMN pet_books TEXT NOT NULL DEFAULT '{}';",
+        )?;
+    }
+    let has_paragon_progress = tx.query_row("SELECT COUNT(*) FROM pragma_table_info('role_character_growth') WHERE name = 'paragon_level'", [], |row| row.get::<_, i32>(0))? > 0;
+    if !has_paragon_progress {
+        tx.execute_batch("ALTER TABLE role_character_growth ADD COLUMN paragon_level INTEGER NOT NULL DEFAULT 1; ALTER TABLE role_character_growth ADD COLUMN paragon_exp INTEGER NOT NULL DEFAULT 0;")?;
+    }
     validate_guild_challenge_auction_schema(&tx)?;
     validate_content_state_schema(
         &tx,
@@ -2027,6 +2107,8 @@ impl Pool {
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
+    #[error("market refusal: {0:?}")]
+    Market(#[from] market::MarketError),
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("io: {0}")]
@@ -2103,7 +2185,7 @@ mod tests {
         .await
         .unwrap();
         drop(db);
-        let db = Db::open(DbConfig::new(&path)).unwrap();
+        let db = Arc::new(Db::open(DbConfig::new(&path)).unwrap());
         let columns = db
             .read(|conn| {
                 Ok(conn.query_row(
@@ -2661,6 +2743,140 @@ mod tests {
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
         drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn migrates_v68_character_growth_and_appearance_without_losing_state() {
+        use prost::Message;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ro3db-v68-growth-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let path = dir.join("prontera.db");
+        let db = Arc::new(Db::open(DbConfig::new(&path)).unwrap());
+        let roles = RoleStore::new(db.clone(), 1);
+        let role = roles
+            .create(NewRole {
+                account: "v68-growth",
+                area: 1,
+                name: "LegacyGrowth",
+                sex: 1,
+                career: 1000,
+                hair: 1,
+                spawn: Spawn::default(),
+            })
+            .await
+            .unwrap();
+        drop(db);
+        drop(roles);
+
+        let wardrobe = ro3_proto::romsg::DbWardRobeInfo {
+            is_init: true,
+            ..Default::default()
+        };
+        let mounts = ro3_proto::romsg::DbMountsInfo {
+            mount_ids: [(5012, ro3_proto::romsg::MountInfo::default())].into(),
+            ..Default::default()
+        };
+        let pets = ro3_proto::romsg::DbPetInfo {
+            inited: true,
+            current_plan: 2,
+            ..Default::default()
+        };
+        let totems = ro3_proto::romsg::DbTotemInfo {
+            inited: true,
+            ..Default::default()
+        };
+        let emblems = ro3_proto::romsg::DbEmblemInfo {
+            inited: true,
+            ..Default::default()
+        };
+        let paragon = ro3_proto::romsg::DbParagonLevel {
+            lv: 3,
+            exp: 40,
+            ..Default::default()
+        };
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP TABLE role_character_growth;
+                 CREATE TABLE role_character_growth(
+                    role_id INTEGER PRIMARY KEY,
+                    revision INTEGER NOT NULL CHECK(revision >= 0),
+                    pets BLOB NOT NULL,
+                    totems BLOB NOT NULL,
+                    emblems BLOB NOT NULL,
+                    paragon BLOB NOT NULL
+                 );
+                 ALTER TABLE role_appearance DROP COLUMN career_special;
+                 PRAGMA user_version = 68;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO role_character_growth(role_id, revision, pets, totems, emblems, paragon)
+                 VALUES(?1, 7, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    role.id,
+                    pets.encode_to_vec(),
+                    totems.encode_to_vec(),
+                    emblems.encode_to_vec(),
+                    paragon.encode_to_vec()
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO role_appearance(role_id, revision, wardrobe, mounts)
+                 VALUES(?3, 9, ?1, ?2)",
+                rusqlite::params![wardrobe.encode_to_vec(), mounts.encode_to_vec(), role.id],
+            )
+            .unwrap();
+        }
+
+        let db = Arc::new(Db::open(DbConfig::new(&path)).unwrap());
+        let growth = character_growth::CharacterGrowthStore::new(db.clone())
+            .load(role.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(growth.revision, 7);
+        assert_eq!(growth.pets, pets);
+        assert_eq!(growth.totems, totems);
+        assert_eq!(growth.emblems, emblems);
+        assert_eq!(growth.paragon, paragon);
+        assert_eq!(growth.pet_books, Default::default());
+        assert_eq!(growth.paragon_level, 1);
+        assert_eq!(growth.paragon_exp, 0);
+        let appearance = appearance::AppearanceStore::new(db.clone())
+            .load(role.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(appearance.revision, 9);
+        assert_eq!(appearance.wardrobe, wardrobe);
+        assert_eq!(appearance.mounts, mounts);
+        assert_eq!(appearance.career_special, Default::default());
+        assert_eq!(
+            db.read(|conn| {
+                Ok(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))?)
+            })
+            .await
+            .unwrap(),
+            SCHEMA_VERSION
+        );
+        drop(db);
+
+        let reopened = Db::open(DbConfig::new(&path)).unwrap();
+        assert_eq!(
+            character_growth::CharacterGrowthStore::new(Arc::new(reopened))
+                .load(role.id)
+                .await
+                .unwrap()
+                .unwrap(),
+            growth
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

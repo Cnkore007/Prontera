@@ -7,6 +7,7 @@ description = "SDK login, server list, gate key and operator HTTP endpoints"
 
 [dependencies]
 ro3-db = { path = "../ro3-db" }
+ro3-data = { path = "../ro3-data" }
 axum.workspace = true
 tokio.workspace = true
 serde.workspace = true

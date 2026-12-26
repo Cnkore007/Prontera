@@ -420,6 +420,258 @@ pub struct ItemRow {
     pub enchantments: HashMap<i32, ItemEnchantment>,
 }
 
+/// A complete item instance without its role-local bag GUID.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ItemSnapshot {
+    pub entry: i32,
+    pub stack: i32,
+    pub expire_tm: i64,
+    pub is_locked: bool,
+    pub bind_type: i32,
+    pub bind_expire: i64,
+    pub attrs: std::collections::BTreeMap<i32, i64>,
+    pub enchantments: HashMap<i32, ItemEnchantment>,
+}
+
+impl From<&ItemRow> for ItemSnapshot {
+    fn from(item: &ItemRow) -> Self {
+        Self {
+            entry: item.entry,
+            stack: item.stack,
+            expire_tm: item.expire_tm,
+            is_locked: item.is_locked,
+            bind_type: item.bind_type,
+            bind_expire: item.bind_expire,
+            attrs: item.attrs.clone(),
+            enchantments: item.enchantments.clone(),
+        }
+    }
+}
+
+impl ItemSnapshot {
+    pub fn into_item(self, guid: i64, pack: i32, sort: i64) -> ItemRow {
+        ItemRow {
+            guid,
+            entry: self.entry,
+            stack: self.stack,
+            pack,
+            sort,
+            expire_tm: self.expire_tm,
+            is_locked: self.is_locked,
+            bind_type: self.bind_type,
+            bind_expire: self.bind_expire,
+            grid: 0,
+            attrs: self.attrs,
+            enchantments: self.enchantments,
+        }
+    }
+}
+
+/// A plain, stackable award terminal resolved from authoritative item configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackableGrant {
+    pub entry: i32,
+    pub count: i64,
+    pub pack: i32,
+    pub stack_limit: i32,
+    pub capacity: i32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstanceGrant {
+    pub item: ItemRow,
+    pub capacity: i32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RewardItems {
+    pub currency: Vec<(i32, i64)>,
+    pub stackable: Vec<StackableGrant>,
+    pub instances: Vec<InstanceGrant>,
+}
+
+/// Grants plain items with upstream pack, stacking, binding and bag-capacity semantics.
+/// Overflow is mailed atomically; exact equipment instances are returned separately.
+pub(crate) fn grant_stackable_items(
+    conn: &rusqlite::Connection,
+    role_id: i64,
+    items: &mut Vec<ItemRow>,
+    next_guid: &mut i64,
+    source: &str,
+    grants: &[StackableGrant],
+) -> Result<(), DbError> {
+    for grant in grants {
+        if grant.entry <= 0
+            || grant.count <= 0
+            || !(1..=5).contains(&grant.pack)
+            || grant.stack_limit <= 0
+            || grant.capacity <= 0
+        {
+            return Err(DbError::Commit("invalid stackable grant".into()));
+        }
+        let mut left = grant.count;
+        for item in items.iter_mut().filter(|item| {
+            item.grid == 0
+                && item.pack == grant.pack
+                && item.entry == grant.entry
+                && item.stack < grant.stack_limit
+                && !item.is_locked
+                && item.bind_type == 0
+                && item.bind_expire == 0
+                && item.attrs.is_empty()
+                && item.enchantments.is_empty()
+        }) {
+            let take = left.min(i64::from(grant.stack_limit - item.stack));
+            item.stack += take as i32;
+            left -= take;
+            if left == 0 {
+                break;
+            }
+        }
+        let sort = items
+            .iter()
+            .filter(|item| item.grid == 0 && item.pack == grant.pack)
+            .map(|item| item.sort)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let mut sort = sort;
+        let mut overflow = Vec::new();
+        while left > 0 {
+            let stack = left.min(i64::from(grant.stack_limit)) as i32;
+            left -= i64::from(stack);
+            let occupied = items
+                .iter()
+                .filter(|item| item.grid == 0 && item.pack == grant.pack)
+                .count();
+            if occupied < grant.capacity as usize {
+                let guid = *next_guid;
+                *next_guid = next_guid.saturating_add(1);
+                let item = ItemRow {
+                    guid,
+                    entry: grant.entry,
+                    stack,
+                    pack: grant.pack,
+                    sort,
+                    expire_tm: 0,
+                    is_locked: false,
+                    bind_type: 0,
+                    bind_expire: 0,
+                    grid: 0,
+                    attrs: Default::default(),
+                    enchantments: Default::default(),
+                };
+                sort = sort.saturating_add(1);
+                items.push(item.clone());
+            } else {
+                overflow.push((grant.entry, i64::from(stack)));
+            }
+        }
+        if !overflow.is_empty() {
+            let snapshot = overflow
+                .iter()
+                .map(|(_, count)| {
+                    Some(ItemSnapshot {
+                        entry: grant.entry,
+                        stack: *count as i32,
+                        expire_tm: 0,
+                        is_locked: false,
+                        bind_type: 0,
+                        bind_expire: 0,
+                        attrs: Default::default(),
+                        enchantments: Default::default(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            crate::guild_challenge_auction::save_mail_with_items_in(
+                conn,
+                role_id,
+                source.to_string(),
+                0,
+                Vec::new(),
+                overflow,
+                Vec::new(),
+                snapshot,
+                Vec::new(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn grant_instance_items(
+    conn: &rusqlite::Connection,
+    role_id: i64,
+    items: &mut Vec<ItemRow>,
+    next_guid: &mut i64,
+    source: &str,
+    grants: &[InstanceGrant],
+) -> Result<(), DbError> {
+    for (index, grant) in grants.iter().enumerate() {
+        let item = &grant.item;
+        if item.entry <= 0 || item.stack <= 0 || item.grid != 0 || !(1..=5).contains(&item.pack) {
+            return Err(DbError::Commit("invalid reward instance".into()));
+        }
+        if grant.capacity <= 0 {
+            return Err(DbError::Commit("invalid reward bag capacity".into()));
+        }
+        let occupied = items
+            .iter()
+            .filter(|held| held.grid == 0 && held.pack == item.pack)
+            .count();
+        if occupied >= grant.capacity as usize {
+            crate::guild_challenge_auction::save_mail_with_items_in(
+                conn,
+                role_id,
+                format!("{source}:{index}"),
+                0,
+                Vec::new(),
+                vec![(item.entry, i64::from(item.stack))],
+                vec![item.bind_type],
+                vec![Some(ItemSnapshot::from(item))],
+                Vec::new(),
+            )?;
+            continue;
+        }
+        let mut granted = item.clone();
+        granted.guid = *next_guid;
+        *next_guid = next_guid.saturating_add(1);
+        granted.sort = items
+            .iter()
+            .filter(|held| held.grid == 0 && held.pack == granted.pack)
+            .map(|held| held.sort)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        items.push(granted);
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_reward_items(
+    conn: &rusqlite::Connection,
+    role_id: i64,
+    items: &mut Vec<ItemRow>,
+    currency: &mut Vec<(i32, i64)>,
+    next_guid: &mut i64,
+    source: &str,
+    rewards: &RewardItems,
+) -> Result<(), DbError> {
+    for (entry, count) in &rewards.currency {
+        if *entry <= 0 || *count <= 0 {
+            return Err(DbError::Commit("invalid currency reward".into()));
+        }
+        if let Some((_, amount)) = currency.iter_mut().find(|(known, _)| known == entry) {
+            *amount = amount.saturating_add(*count);
+        } else {
+            currency.push((*entry, *count));
+        }
+    }
+    grant_stackable_items(conn, role_id, items, next_guid, source, &rewards.stackable)?;
+    grant_instance_items(conn, role_id, items, next_guid, source, &rewards.instances)
+}
+
 impl RoleStore {
     pub fn db(&self) -> &Arc<Db> {
         &self.db
@@ -946,6 +1198,82 @@ impl RoleStore {
             .await
     }
 
+    /// Atomically commits every Mock Battle recipient's ranked state and frozen
+    /// award obligation before any asset delivery or result notification.
+    pub async fn save_casual_settlements(
+        &self,
+        settlements: Vec<OnePieceSettlement>,
+    ) -> Result<(), DbError> {
+        self.db
+            .write(move |conn| {
+                for settlement in settlements {
+                    type ExistingObligation = (i64, i32, i64, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+                    let existing: Option<ExistingObligation> = conn
+                        .query_row(
+                            "SELECT match_id, entry, role_id, grants, costs, next_state, result
+                             FROM timed_battle_obligation WHERE source_key = ?1",
+                            [&settlement.source_key],
+                            |row| {
+                                Ok((
+                                    row.get(0)?,
+                                    row.get(1)?,
+                                    row.get(2)?,
+                                    row.get(3)?,
+                                    row.get(4)?,
+                                    row.get(5)?,
+                                    row.get(6)?,
+                                ))
+                            },
+                        )
+                        .optional()?;
+                    if let Some(existing) = existing {
+                        if existing
+                            != (
+                                settlement.match_id,
+                                settlement.entry,
+                                settlement.role_id,
+                                settlement.grants.clone(),
+                                settlement.costs.clone(),
+                                settlement.next_timed.clone(),
+                                settlement.result.clone(),
+                            )
+                        {
+                            return Err(DbError::EconomyConflict(format!(
+                                "Mock Battle settlement {} is already bound to different semantics",
+                                settlement.source_key
+                            )));
+                        }
+                        continue;
+                    }
+                    write_timed_battle_in(
+                        conn,
+                        settlement.role_id,
+                        &TimedBattleUpdate {
+                            expected: settlement.expected_timed,
+                            next: settlement.next_timed.clone(),
+                        },
+                    )?;
+                    conn.execute(
+                        "INSERT INTO timed_battle_obligation(
+                            source_key, match_id, entry, role_id, grants, costs, next_state, result
+                         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        rusqlite::params![
+                            settlement.source_key,
+                            settlement.match_id,
+                            settlement.entry,
+                            settlement.role_id,
+                            settlement.grants,
+                            settlement.costs,
+                            settlement.next_timed,
+                            settlement.result
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
     /// Applies a frozen award and marks it delivered atomically. Returns false
     /// when an earlier attempt already committed the assets.
     pub async fn apply_timed_battle_obligation(
@@ -955,10 +1283,10 @@ impl RoleStore {
     ) -> Result<bool, DbError> {
         self.db
             .write(move |conn| {
-                let (obligation_role, delivered): (i64, bool) = conn.query_row(
-                    "SELECT role_id, delivered FROM timed_battle_obligation WHERE source_key = ?1",
+                let (obligation_role, delivered, costs): (i64, bool, Vec<u8>) = conn.query_row(
+                    "SELECT role_id, delivered, costs FROM timed_battle_obligation WHERE source_key = ?1",
                     [&source_key],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;
                 if obligation_role != award.role_id {
                     return Err(DbError::EconomyConflict(
@@ -967,6 +1295,34 @@ impl RoleStore {
                 }
                 if delivered {
                     return Ok(false);
+                }
+                let costs: Vec<(i32, i64)> = if costs.is_empty() {
+                    Vec::new()
+                } else {
+                    serde_json::from_slice(&costs)
+                        .map_err(|error| DbError::Commit(format!("invalid timed-battle costs: {error}")))?
+                };
+                for (entry, count) in costs {
+                    let currency_held: Option<i64> = conn
+                        .query_row(
+                            "SELECT amount FROM currency WHERE role_id = ?1 AND entry = ?2",
+                            rusqlite::params![award.role_id, entry],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    let held: i64 = if let Some(amount) = currency_held {
+                        amount
+                    } else {
+                        conn.query_row(
+                            "SELECT COALESCE(SUM(stack), 0) FROM item
+                             WHERE role_id = ?1 AND entry = ?2",
+                            rusqlite::params![award.role_id, entry],
+                            |row| row.get(0),
+                        )?
+                    };
+                    if count <= 0 || held < count {
+                        return Err(DbError::Rejected);
+                    }
                 }
                 let changed = conn.execute(
                     "UPDATE role SET level = ?2, exp = ?3, job_level = ?4, job_exp = ?5
@@ -1571,6 +1927,39 @@ impl RoleStore {
         mvp_update: Option<MvpInfoUpdate>,
         wild_afk_update: Option<WildAfkUpdate>,
     ) -> Result<EconomyAppend, DbError> {
+        self.save_kill_with_growth_progress(
+            id,
+            level,
+            exp,
+            job_level,
+            job_exp,
+            items,
+            currency,
+            receipt,
+            task_update,
+            mvp_update,
+            wild_afk_update,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_kill_with_growth_progress(
+        &self,
+        id: i64,
+        level: i32,
+        exp: i64,
+        job_level: i32,
+        job_exp: i64,
+        items: Vec<ItemRow>,
+        currency: Vec<(i32, i64)>,
+        receipt: EconomyCommit,
+        task_update: Option<(Option<Vec<u8>>, Vec<u8>)>,
+        mvp_update: Option<MvpInfoUpdate>,
+        wild_afk_update: Option<WildAfkUpdate>,
+        growth_update: Option<crate::CharacterGrowthCommit>,
+    ) -> Result<EconomyAppend, DbError> {
         self.db
             .write(move |conn| {
                 let appended = crate::append_economy_receipt_in(conn, &receipt)?;
@@ -1591,6 +1980,9 @@ impl RoleStore {
                 }
                 if let Some(update) = wild_afk_update {
                     write_wild_afk_in(conn, id, &update)?;
+                }
+                if let Some(update) = &growth_update {
+                    crate::character_growth::write_growth_in(conn, id, update)?;
                 }
                 conn.execute(
                     "UPDATE role SET level = ?1, exp = ?2, job_level = ?3, job_exp = ?4
@@ -3325,6 +3717,112 @@ mod tests {
                 .unwrap()
                 .is_empty());
         }
+        let currency_cost = OnePieceSettlement {
+            source_key: "timed_battle/survivor/9/1/1000/3".into(),
+            match_id: 9,
+            entry: 2,
+            role_id: roles[0].id,
+            expected_timed: Some(br#"{"OnePieceExtraUsed":1}"#.to_vec()),
+            next_timed: br#"{"OnePieceExtraUsed":1}"#.to_vec(),
+            expected_task: None,
+            next_task: None,
+            grants: Vec::new(),
+            costs: b"[[7,10]]".to_vec(),
+            result: vec![4, 5, 6],
+        };
+        store
+            .save_onepiece_settlements(vec![currency_cost.clone()])
+            .await
+            .unwrap();
+        assert!(store
+            .apply_timed_battle_obligation(
+                currency_cost.source_key.clone(),
+                TimedBattleAward {
+                    role_id: roles[0].id,
+                    level: 45,
+                    exp: 12,
+                    job_level: 2,
+                    job_exp: 3,
+                    items: Vec::new(),
+                    currency: vec![(7, 40)],
+                },
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            store.load_currency(roles[0].id).await.unwrap(),
+            vec![(7, 40)]
+        );
+        assert!(store
+            .pending_timed_battle_obligations(roles[0].id)
+            .await
+            .unwrap()
+            .is_empty());
+        let insufficient_currency_cost = OnePieceSettlement {
+            source_key: "timed_battle/survivor/9/1/1000/4".into(),
+            expected_timed: Some(br#"{"OnePieceExtraUsed":1}"#.to_vec()),
+            next_timed: br#"{"OnePieceExtraUsed":1}"#.to_vec(),
+            match_id: 9,
+            entry: 2,
+            role_id: roles[0].id,
+            expected_task: None,
+            next_task: None,
+            grants: Vec::new(),
+            costs: b"[[7,50]]".to_vec(),
+            result: vec![4, 5, 6],
+        };
+        store
+            .save_onepiece_settlements(vec![insufficient_currency_cost.clone()])
+            .await
+            .unwrap();
+        store
+            .apply_timed_battle_obligation(
+                insufficient_currency_cost.source_key.clone(),
+                TimedBattleAward {
+                    role_id: roles[0].id,
+                    level: 45,
+                    exp: 12,
+                    job_level: 2,
+                    job_exp: 3,
+                    items: Vec::new(),
+                    currency: vec![(7, 90)],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            store.load_timed_battle(roles[0].id).await.unwrap(),
+            Some(br#"{"OnePieceExtraUsed":1}"#.to_vec())
+        );
+        assert_eq!(
+            store
+                .db()
+                .read({
+                    let source_key = insufficient_currency_cost.source_key.clone();
+                    move |conn| {
+                        Ok(conn.query_row(
+                            "SELECT costs, delivered FROM timed_battle_obligation WHERE source_key = ?1",
+                            rusqlite::params![source_key],
+                            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, bool>(1)?)),
+                        )?)
+                    }
+                })
+                .await
+                .unwrap(),
+            (b"[[7,50]]".to_vec(), false)
+        );
+        assert_eq!(
+            store.load_currency(roles[0].id).await.unwrap(),
+            vec![(7, 40)]
+        );
+        assert_eq!(
+            store
+                .pending_timed_battle_obligations(roles[0].id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         let mut conflict = first;
         conflict.result = vec![9];
         assert!(reopened

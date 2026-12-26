@@ -1320,6 +1320,7 @@ dependencies = [
  "parking_lot",
  "pbkdf2",
  "rand",
+ "ro3-data",
  "ro3-db",
  "serde",
  "serde_json",

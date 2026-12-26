@@ -6085,6 +6085,8 @@ mod tests {
             currency: Vec::new(),
             item_use_times: Default::default(),
             shop: Default::default(),
+            appearance: Default::default(),
+            growth: Default::default(),
             task_book: None,
             item_cds: Default::default(),
             item_group_cds: Default::default(),

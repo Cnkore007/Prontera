@@ -36,6 +36,10 @@ pub struct AccountStore {
 }
 
 impl AccountStore {
+    pub fn db(&self) -> &Arc<Db> {
+        &self.db
+    }
+
     pub fn new(db: Arc<Db>, allow_registration: bool) -> Self {
         Self {
             db,

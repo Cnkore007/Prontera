@@ -4,7 +4,8 @@
 //! Publication is server-owned and deduplicated by the stage occurrence. Fixed
 //! and manual bids escrow through conditional currency updates. Awards use the
 //! same durable Outbox for fixed purchases and expirations. Automatic proxy
-//! bidding, World Auction transfer and durable mailbox delivery.
+//! bidding, World Auction transfer, scheduled system publication and durable
+//! mailbox delivery.
 
 use prost::Message as _;
 use rand::Rng;
@@ -71,6 +72,7 @@ fn public_param(data: &ro3_data::GameData, name: &str, default: i64) -> i64 {
                 name,
                 "GuildAuctionExhibit"
                     | "GuildAuctionTime"
+                    | "WorldAuctionExhibit"
                     | "WorldAuctionEnd"
                     | "GamePlayAuctionDividend"
             ) || *value > 0
@@ -3085,12 +3087,172 @@ impl LoopState {
         self.tick_activity_auction_publications().await
     }
 
+    pub(crate) async fn publish_world_auction_system(
+        &mut self,
+        source: &str,
+        entries: &[i32],
+        start_now: bool,
+    ) -> Result<usize, String> {
+        if source.trim().is_empty() || source.len() > 240 || entries.is_empty() {
+            return Err("world auction source is invalid".into());
+        }
+        let data = self.world_data.data().clone();
+        let mut goods = Vec::new();
+        let mut unique = entries.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        for entry in unique {
+            let Some(config) = data.row("AuctionConfig", i64::from(entry)) else {
+                continue;
+            };
+            if int(config, "_iAuction") != 1
+                || int(config, "_iAuctionPrice") <= 0
+                || int(config, "_iSellPrice") < int(config, "_iAuctionPrice")
+                || int(config, "_iBaseRaisePrice") <= 0
+                || data.row("ItemConfig", i64::from(entry)).is_none()
+                || data.row("ItemConfig", int(config, "_iCurrency")).is_none()
+            {
+                continue;
+            }
+            let ceiling = int(config, "_iWorldAuctionCeiling").max(0);
+            let open = self
+                .roles
+                .guild_challenge_auction_open(AuctionType::World as i32)
+                .await
+                .map_err(|error| error.to_string())?;
+            if open.iter().filter(|lot| lot.entry == entry).count() as i64 >= ceiling {
+                continue;
+            }
+            goods.push(entry);
+        }
+        if goods.is_empty() {
+            return Ok(0);
+        }
+        let now = crate::now_secs() as i64;
+        let (start, end) = if start_now {
+            (now, now.saturating_add(86_400))
+        } else {
+            self.world_auction_window(now)
+        };
+        let source_key = format!("world:{source}");
+        let exists = self
+            .roles
+            .db()
+            .read({
+                let source_key = source_key.clone();
+                move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM guild_challenge_auction_source WHERE source_key = ?1)",
+                        [source_key],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+                }
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        if exists {
+            return Ok(0);
+        }
+        let lots = build_auction_lots(
+            &data,
+            source_key.clone(),
+            world_tab(&data),
+            0,
+            &[],
+            &goods
+                .into_iter()
+                .map(|entry| AuctionGrant {
+                    entry,
+                    count: 1,
+                    bind: 0,
+                })
+                .collect::<Vec<_>>(),
+            false,
+            0,
+            start,
+            end,
+        )?
+        .into_iter()
+        .map(|mut lot| {
+            lot.auction_type = AuctionType::World as i32;
+            lot.state = if start > now { 1 } else { 2 };
+            Ok(lot)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+        let published = self
+            .roles
+            .publish_guild_challenge_auction(source_key, 0, lots.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        if published.is_empty() {
+            return Ok(0);
+        }
+        let notice = AuctionReddotNtf {
+            reddot_type: AuctionReddotType::NewUpload as i32,
+            auction_type: AuctionType::World as i64,
+            item_types: lots
+                .iter()
+                .map(|lot| i64::from(self.auction_item_type(lot)))
+                .collect(),
+            ..Default::default()
+        };
+        for session_id in self.sessions.keys().copied().collect::<Vec<_>>() {
+            if self
+                .sessions
+                .get(&session_id)
+                .and_then(|session| session.role.as_ref())
+                .is_some_and(|role| self.guild_challenge_auction_visible(role, &lots[0]))
+            {
+                self.send_game(session_id, REDDOT, &notice);
+            }
+        }
+        Ok(published.len())
+    }
+
+    async fn publish_due_world_auction_system(&mut self) {
+        let now = crate::now_secs() as i64;
+        if now < self.next_world_auction_publication_secs {
+            return;
+        }
+        let day = (now + self.config.utc_offset_seconds).div_euclid(86_400);
+        let data = self.world_data.data().clone();
+        let entries = data
+            .table("AuctionConfig")
+            .iter()
+            .filter(|(_, config)| {
+                int(config, "_iAuction") == 1
+                    && int(config, "_iAuctionPrice") > 0
+                    && int(config, "_iSellPrice") >= int(config, "_iAuctionPrice")
+                    && int(config, "_iBaseRaisePrice") > 0
+                    && int(config, "_iWorldAuctionCeiling") > 0
+                    && data.row("ItemConfig", int(config, "_iCurrency")).is_some()
+            })
+            .filter_map(|(entry, _)| entry.parse::<i32>().ok())
+            .collect::<Vec<_>>();
+        if entries.is_empty() {
+            return;
+        }
+        if let Err(error) = self
+            .publish_world_auction_system(&format!("system:{day}"), &entries, true)
+            .await
+        {
+            warn!(%error, "scheduled world auction publication failed");
+            return;
+        }
+        self.next_world_auction_publication_secs = day
+            .saturating_add(1)
+            .saturating_mul(86_400)
+            .saturating_add(5 * 3_600)
+            .saturating_sub(self.config.utc_offset_seconds);
+    }
+
     pub(crate) async fn tick_activity_auction_publications(&mut self) -> Result<(), String> {
         let now_ms = crate::now_ms();
         if now_ms < self.next_activity_auction_tick_ms {
             return Ok(());
         }
         self.next_activity_auction_tick_ms = now_ms.saturating_add(1_000);
+        self.publish_due_world_auction_system().await;
         let data = self.world_data.data().clone();
         for run in self
             .roles
@@ -3381,5 +3543,141 @@ impl LoopState {
             }
         }
         self.flush_guild_challenge_auction_mail().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{checkpoint_fixture, checkpoint_state, TestRoot};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn world_system_publication_is_idempotent_and_queryable() {
+        let (root, roles, _) = checkpoint_fixture();
+        std::fs::write(
+            root.join("data/config/AuctionConfig.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "501": {"_iID": 501, "_iAuction": 1, "_iType": 2, "_iAuctionPrice": 100,
+                    "_iSellPrice": 200, "_iBaseRaisePrice": 10, "_iCurrency": 7,
+                    "_iWorldAuctionCeiling": 2, "_iTypeAttr": 3}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/config/AuctionTabConfig.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "2": {"_iID": 2, "_iAuctionType": 2, "_iType": 0}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/config/ItemConfig.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "501": {"_iID": 501, "_iType": 4},
+                "7": {"_iID": 7, "_iType": 1}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let data = Arc::new(crate::WorldData::new(Arc::new(ro3_data::GameData::load(
+            root.join("data"),
+        ))));
+        let (mut state, _) = checkpoint_state(roles, data).await;
+        let _cleanup = TestRoot(root);
+        assert_eq!(
+            state
+                .publish_world_auction_system("test", &[501], true)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            state
+                .publish_world_auction_system("test", &[501], true)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            state
+                .publish_world_auction_system("other", &[501], true)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            state
+                .publish_world_auction_system("full", &[501], true)
+                .await
+                .unwrap(),
+            0
+        );
+        let lots = state
+            .roles
+            .guild_challenge_auction_open(AuctionType::World as i32)
+            .await
+            .unwrap();
+        assert_eq!(lots.len(), 2);
+        assert!(lots
+            .iter()
+            .all(|lot| lot.guild_id == 0 && lot.eligible.is_empty()));
+        assert!(lots.iter().all(|lot| lot.src_type == 2 && lot.price == 100));
+    }
+
+    #[tokio::test]
+    async fn scheduled_world_publication_runs_daily_and_survives_restart_without_duplicates() {
+        let (root, roles, _) = checkpoint_fixture();
+        let _cleanup = TestRoot(root.clone());
+        for (name, value) in [
+            (
+                "AuctionConfig.json",
+                serde_json::json!({"501": {"_iID": 501, "_iAuction": 1, "_iType": 2,
+                    "_iAuctionPrice": 100, "_iSellPrice": 200, "_iBaseRaisePrice": 10,
+                    "_iCurrency": 7, "_iWorldAuctionCeiling": 2, "_iTypeAttr": 3}}),
+            ),
+            (
+                "AuctionTabConfig.json",
+                serde_json::json!({"2": {"_iID": 2, "_iAuctionType": 2, "_iType": 0}}),
+            ),
+            (
+                "ItemConfig.json",
+                serde_json::json!({"501": {"_iID": 501, "_iType": 4}, "7": {"_iID": 7, "_iType": 1}}),
+            ),
+        ] {
+            std::fs::write(
+                root.join(format!("data/config/{name}")),
+                serde_json::to_vec(&value).unwrap(),
+            )
+            .unwrap();
+        }
+        let data = Arc::new(crate::WorldData::new(Arc::new(ro3_data::GameData::load(
+            root.join("data"),
+        ))));
+        let (mut state, _) = checkpoint_state(roles.clone(), data.clone()).await;
+        state.publish_due_world_auction_system().await;
+        state.publish_due_world_auction_system().await;
+        assert_eq!(
+            state
+                .roles
+                .guild_challenge_auction_open(AuctionType::World as i32)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let (mut restarted, _) = checkpoint_state(roles, data).await;
+        restarted.publish_due_world_auction_system().await;
+        assert_eq!(
+            restarted
+                .roles
+                .guild_challenge_auction_open(AuctionType::World as i32)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

@@ -3,7 +3,7 @@
 //! The upstream blob is JSON. Unknown fields are preserved so adding Rift does
 //! not erase Survivor/Dragon Island/Mock Battle state written by another slice.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -29,6 +29,17 @@ pub struct CasualBattleStats {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+pub struct ChickenCareerRecord {
+    #[serde(default)]
+    pub use_times: i32,
+    #[serde(default)]
+    pub first_place_count: i32,
+    #[serde(default)]
+    pub max_record_values: BTreeMap<i32, i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 pub struct State {
     #[serde(default)]
     pub one_piece_extra_day: i64,
@@ -50,6 +61,22 @@ pub struct State {
     pub casual_total: CasualBattleStats,
     #[serde(default)]
     pub casual_settled: std::collections::BTreeSet<i64>,
+    #[serde(default)]
+    pub chicken_rank: i32,
+    #[serde(default)]
+    pub chicken_score: i64,
+    #[serde(default)]
+    pub chicken_matches: i32,
+    #[serde(default)]
+    pub chicken_settled: BTreeSet<i64>,
+    #[serde(default)]
+    pub chicken_skill_library: BTreeMap<i32, i32>,
+    #[serde(default)]
+    pub chicken_career_library: BTreeMap<i32, i32>,
+    #[serde(default)]
+    pub chicken_career_records: BTreeMap<i32, ChickenCareerRecord>,
+    #[serde(default)]
+    pub chicken_exit_matches: i64,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -76,6 +103,10 @@ impl State {
         // Legacy daily gain maps are dropped on the next Rift pay upstream.
         self.other.remove("OnePieceGains");
         self.other.remove("OnePieceItemGains");
+        self.other.remove("ChickenRank");
+        self.other.remove("ChickenScore");
+        self.other.remove("ChickenMatches");
+        self.other.remove("ChickenSettled");
     }
 }
 
@@ -250,23 +281,89 @@ impl crate::LoopState {
         };
         let grants = serde_json::from_slice::<Vec<(i32, i64)>>(grants)
             .map_err(|error| format!("invalid timed-battle grants: {error}"))?;
+        let entry = self
+            .roles
+            .db()
+            .read({
+                let source_key = source_key.to_owned();
+                move |conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT entry FROM timed_battle_obligation WHERE source_key = ?1",
+                            [source_key],
+                            |row| row.get::<_, i32>(0),
+                        )
+                        .ok())
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+        let costs = self
+            .roles
+            .db()
+            .read({
+                let source_key = source_key.to_owned();
+                move |conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT costs FROM timed_battle_obligation WHERE source_key = ?1",
+                            [source_key],
+                            |row| row.get::<_, Vec<u8>>(0),
+                        )
+                        .ok())
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+            .filter(|bytes| !bytes.is_empty())
+            .map(|bytes| serde_json::from_slice::<Vec<(i32, i64)>>(&bytes))
+            .transpose()
+            .map_err(|error| format!("invalid timed-battle costs: {error}"))?
+            .unwrap_or_default();
         let mut base_exp = 0_i64;
         let mut drops = Vec::new();
-        for (entry, count) in grants {
-            if count < 0 || entry == 101 {
+        for (entry_id, count) in grants {
+            if entry_id < 0 && entry == Some(crate::casual_battle::ACTIVITY_ID) {
+                drops.extend(crate::rewards::roll_pools(
+                    self.world_data.data(),
+                    &[i64::from(-entry_id)],
+                    crate::rewards::KillContext {
+                        level: role.row.level,
+                        monster_level: role.row.level,
+                        career: role.row.career,
+                        scene_entry: role.scene,
+                    },
+                    &mut rand::thread_rng(),
+                ));
+                continue;
+            }
+            if count < 0 || entry_id == 101 {
                 return Err("unsupported timed-battle grant".into());
             }
-            if entry == 100 {
+            if entry_id == 100 {
                 base_exp = base_exp
                     .checked_add(count)
                     .ok_or("timed-battle EXP overflow")?;
             } else {
-                drops.push((i64::from(entry), count));
+                drops.push((i64::from(entry_id), count));
             }
+        }
+        if drops
+            .iter()
+            .any(|(entry, count)| *entry == 101 || *count <= 0)
+        {
+            return Err("unsupported timed-battle grant".into());
         }
         let data = self.world_data.data().clone();
         let mut items = role.items.clone();
         let mut currency = role.currency.clone();
+        for (entry, count) in costs {
+            if let Some((_, held)) = currency.iter_mut().find(|(id, _)| *id == entry) {
+                *held = held.saturating_sub(count);
+            }
+        }
         crate::grant_items(&data, &mut items, &mut currency, &drops);
         let progress =
             crate::award_box_progress(&data, &role, base_exp, self.config.server_open_time_secs)
@@ -309,7 +406,13 @@ impl crate::LoopState {
             self.send_timed_battle_sync(session_id, false);
             self.sync_rift_restriction(session_id);
         }
-        self.send_game_encoded(session_id, crate::msg_id::DUNGEON_RESULT, result);
+        if entry == Some(crate::survivor::ENTRY) {
+            self.send_game_encoded(session_id, crate::survivor::RESULT, result);
+        } else if entry == Some(crate::casual_battle::ACTIVITY_ID) {
+            self.send_game_encoded(session_id, crate::casual_battle::RESULT_NOTIFY, result);
+        } else {
+            self.send_game_encoded(session_id, crate::msg_id::DUNGEON_RESULT, result);
+        }
         Ok(())
     }
 
@@ -376,13 +479,21 @@ mod tests {
     fn unknown_timed_battle_fields_round_trip_without_erasure() {
         let state = State {
             one_piece_extra_used: 2,
-            other: Map::from_iter([("ChickenRank".to_owned(), Value::Number(7_i64.into()))]),
+            chicken_rank: 7,
+            other: Map::from_iter([(
+                "FutureTimedBattleField".to_owned(),
+                Value::Number(7_i64.into()),
+            )]),
             ..Default::default()
         };
         let bytes = state.encode().unwrap();
         let decoded = State::decode(&bytes).unwrap();
         assert_eq!(decoded, state);
-        assert_eq!(decoded.other["ChickenRank"], Value::Number(7_i64.into()));
+        assert_eq!(decoded.chicken_rank, 7);
+        assert_eq!(
+            decoded.other["FutureTimedBattleField"],
+            Value::Number(7_i64.into())
+        );
     }
 
     #[tokio::test]
