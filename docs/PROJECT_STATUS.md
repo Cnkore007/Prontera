@@ -182,5 +182,5 @@ ride/drive 与首章任务增量没有修改数据库 Schema 或 protobuf 字段
 
 ## 结构债
 
-- `crates/ro3-world/src/lib.rs` 仍约 4.4 万行，`crates/ro3-bot/src/main.rs` 约 1.1 万行，后续可按世界状态、协议路由和测试夹具逐步拆分。
-- 本轮为避免大规模行为回归，没有进行跨模块重构；当前清理仅删除确认无调用项的代码和测试专用生产编译代码。
+- P0 重构已完成：`crates/ro3-world/src/lib.rs` 已从 52,825 行拆解至 2,008 行（拆出 15 个高内聚子模块，含独立 `tests.rs` / `metrics.rs`），`LoopState` 内部字段收拢为 5 个子结构体（`WorldCoreStores`、`LifecycleState`、`WorldTimers`、`DungeonRuntimeState`、`SceneCombatState`），引入 `clock::Clock` 抽象（`SystemClock` / `ManualClock`）并消除时间抖动单测，服务端生产代码 `.unwrap()` 全面清零。
+- 剩余结构债：`crates/ro3-bot/src/main.rs` 仍约 1.1 万行，以及 `LoopState` 仍被兄弟模块直接访问的字段，待后续按需继续拆分与归组。

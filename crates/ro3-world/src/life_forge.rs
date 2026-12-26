@@ -1994,11 +1994,13 @@ impl crate::LoopState {
                     }
                 }
                 reply.forge_num = req.item_num;
-                reply.output_item_map = output_map(
-                    data,
-                    &self.sessions[&session_id].role.as_ref().unwrap().items,
-                    &groups,
-                );
+                if let Some(role) = self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|session| session.role.as_ref())
+                {
+                    reply.output_item_map = output_map(data, &role.items, &groups);
+                }
                 self.send_items_sync(session_id).await;
                 self.send_life_sync(session_id);
                 self.send_life_job_sync(session_id);
