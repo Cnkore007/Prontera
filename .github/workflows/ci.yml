@@ -31,9 +31,16 @@ jobs:
           components: rustfmt, clippy
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          shared-key: "prontera-lint"
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-prontera-lint-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-prontera-lint-
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -71,9 +78,16 @@ jobs:
           toolchain: "1.89"
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          shared-key: "prontera-msrv"
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-prontera-msrv-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-prontera-msrv-
 
       - name: Check MSRV build
         run: cargo check --workspace --locked
@@ -93,9 +107,16 @@ jobs:
           toolchain: "stable"
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          shared-key: "prontera-test"
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-prontera-test-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-prontera-test-
 
       - name: Test workspace
         env:
@@ -122,9 +143,16 @@ jobs:
           toolchain: "stable"
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          shared-key: "prontera-check-${{ matrix.os }}"
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-prontera-check-${{ matrix.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-prontera-check-${{ matrix.os }}-
 
       - name: Check workspace
         run: cargo check --workspace --locked

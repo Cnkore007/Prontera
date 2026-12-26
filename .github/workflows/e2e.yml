@@ -36,9 +36,16 @@ jobs:
           toolchain: "stable"
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          shared-key: "prontera-e2e"
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-prontera-e2e-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-prontera-e2e-
 
       - name: Build server and bot binaries
         run: cargo build --locked -p ro3-server -p ro3-bot

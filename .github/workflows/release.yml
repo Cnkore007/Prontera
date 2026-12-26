@@ -37,9 +37,16 @@ jobs:
           components: rustfmt, clippy
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          shared-key: "prontera-release-verify"
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-prontera-release-verify-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-prontera-release-verify-
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -82,9 +89,16 @@ jobs:
           toolchain: "stable"
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          shared-key: "prontera-release-${{ matrix.target_label }}"
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-prontera-release-${{ matrix.target_label }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-prontera-release-${{ matrix.target_label }}-
 
       - name: Build release binaries
         run: cargo build --release --locked --bin prontera-server --bin prontera-bot
