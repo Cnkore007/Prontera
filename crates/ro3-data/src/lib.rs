@@ -10,7 +10,7 @@
 //! `server/Maps/WorldData.cs`. A missing file is not an error: the server still starts,
 //! content just stays empty.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -317,6 +317,8 @@ pub struct MapWorld {
     pub task_npc_points: HashMap<i64, Vec<MapPoint>>,
     /// Editor point ids whose `monsterType` is the ordinary monster value (0).
     pub monster_points: HashSet<i64>,
+    /// Authored script spawn points (`m_kMonsterSpawnPoints`) used by reconstructed encounters.
+    pub scripted_monster_points: BTreeMap<i64, ScriptedMonsterPoint>,
     /// Editor point ids explicitly marked `isOnGround=false`.
     pub off_ground_points: Vec<i64>,
     pub spawn_groups: Vec<SpawnGroup>,
@@ -330,6 +332,16 @@ pub struct MapWorld {
     pub guide_paths: HashMap<i64, Vec<[f32; 3]>>,
     /// Valid scene-editor patrols as `[x, y, z]` points in authored order.
     pub patrol_paths: HashMap<i64, Vec<[f32; 3]>>,
+    /// Scene-editor air-wall cells keyed by wall id (upstream `SceneEditorAirWalls`).
+    pub air_walls: HashMap<i64, BTreeSet<(i32, i32)>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScriptedMonsterPoint {
+    pub id: i64,
+    pub point: MapPoint,
+    pub group_id: i64,
+    pub name: String,
 }
 
 impl MapWorld {
@@ -905,8 +917,20 @@ pub struct MonsterTemplate {
 
 impl MonsterTemplate {
     pub fn resolve(data: &GameData, npc_id: i32) -> Option<Self> {
+        Self::resolve_with_vehicle(data, npc_id, false)
+    }
+
+    /// Resolves a vehicle's combat statistics from its NPC row. Vehicles are
+    /// `NPCType` 2 / `NPCSubType` 103 and use the same attribute scaling as monsters.
+    pub fn resolve_vehicle(data: &GameData, npc_id: i32) -> Option<Self> {
+        Self::resolve_with_vehicle(data, npc_id, true)
+    }
+
+    fn resolve_with_vehicle(data: &GameData, npc_id: i32, vehicle: bool) -> Option<Self> {
         let npc = data.row("NPCConfig", npc_id as i64)?;
-        if int(npc, "_iNPCType") != 1 {
+        if int(npc, "_iNPCType") != 1
+            && !(vehicle && int(npc, "_iNPCType") == 2 && int(npc, "_iNPCSubType") == 103)
+        {
             return None;
         }
         let level = int(npc, "_iLevel") as i32;
@@ -1228,6 +1252,32 @@ impl WorldData {
                 }
             }
         }
+        if let Some(Value::Object(points)) = document.get("m_kMonsterSpawnPoints") {
+            for (key, point) in points {
+                let Ok(id) = key.parse::<i64>() else {
+                    continue;
+                };
+                if int(point, "monsterType") != 0 {
+                    continue;
+                }
+                let Some(position) = point_at(point, "direction") else {
+                    continue;
+                };
+                map.scripted_monster_points.insert(
+                    id,
+                    ScriptedMonsterPoint {
+                        id,
+                        point: position,
+                        group_id: int(point, "GroupId"),
+                        name: point
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                    },
+                );
+            }
+        }
         if let Some(Value::Object(points)) = document.get("m_kTaskPoints") {
             for (key, point) in points {
                 let Ok(id) = key.parse::<i64>() else {
@@ -1253,6 +1303,7 @@ impl WorldData {
         self.load_npcs(&document, scene, &mut map);
         map.spawn_groups = load_spawn_groups(&document);
         map.scene_groups = load_scene_groups(&document);
+        map.air_walls = load_air_walls(&document);
         map.gathering_points = self.load_gathering_points(&document, scene);
         info!(
             scene,
@@ -1645,6 +1696,30 @@ fn load_scene_groups(document: &Value) -> HashMap<i32, Vec<i64>> {
         }
     }
     result
+}
+
+/// Loads one-metre air-wall cells, matching upstream `SceneEditorAirWalls.Read`.
+fn load_air_walls(document: &Value) -> HashMap<i64, BTreeSet<(i32, i32)>> {
+    document
+        .get("m_kAirWalls")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, wall)| {
+            let cells = wall
+                .get("wallPoints")?
+                .as_array()?
+                .iter()
+                .filter_map(|point| {
+                    let x = point.get("x").and_then(Value::as_f64)?;
+                    let z = point.get("z").and_then(Value::as_f64)?;
+                    Some((x.floor() as i32, z.floor() as i32))
+                })
+                .collect::<BTreeSet<_>>();
+            let id = id.parse().ok()?;
+            (!cells.is_empty()).then_some((id, cells))
+        })
+        .collect()
 }
 
 fn load_spawn_groups(document: &Value) -> Vec<SpawnGroup> {

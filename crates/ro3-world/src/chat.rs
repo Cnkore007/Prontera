@@ -3,11 +3,16 @@
 //! Wire shapes follow upstream `ChatService`: Tencent.IM commands tunnel through
 //! 77010/77011 as `u32 command || i32 error || protobuf`. Map/party groups and
 //! command 3 text sends / command 4 pushes / command 1 leaves are supported.
-//! Commands 11/12 cover private-message history handover and deletion.
+//! Commands 11/12 cover private-message history handover and deletion. Raw
+//! messages 77017-77019 carry the patched client's voice capability, uploads
+//! and authorized fetches; clips use the upstream bounded in-memory lifetime.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use prost::Message;
+use ro3_proto::tencent_im::{
+    AudioChatMessage, NotifyNewAudioMessage, PlayAudioResponse, StopRecordAndSendAudioResponse,
+};
 use ro3_proto::tencent_im::{
     DeleteHistoryMessageRequest, DeleteHistoryMessageResponse, GetHistoryMessageRequest,
     GetHistoryMessageResponse, QuitChannelRequest as QuitRequest, QuitChannelResponse,
@@ -15,6 +20,30 @@ use ro3_proto::tencent_im::{
 };
 
 pub use ro3_proto::tencent_im::NotifyNewTextChatMessage;
+
+pub const VOICE_CAPABILITY: u32 = 77017;
+pub const VOICE_UPLOAD: u32 = 77018;
+pub const VOICE_FETCH: u32 = 77019;
+pub const START_RECORD_AUDIO: u32 = 5;
+pub const STOP_RECORD_AND_SEND_AUDIO: u32 = 6;
+pub const CANCEL_RECORD_AUDIO: u32 = 7;
+pub const PLAY_AUDIO: u32 = 8;
+pub const STOP_AUDIO: u32 = 9;
+pub const NOTIFY_NEW_AUDIO: u32 = 10;
+pub const DEFAULT_VOICE_SECONDS: u8 = 30;
+pub const VOICE_SAMPLE_RATE: u32 = 8000;
+pub const VOICE_HEADER_SIZE: usize = 16;
+pub const VOICE_MAX_BYTES: u32 = (VOICE_HEADER_SIZE
+    + (DEFAULT_VOICE_SECONDS as usize + 1) * VOICE_SAMPLE_RATE as usize / 2)
+    as u32;
+pub const VOICE_STORE_BYTES: usize = 8 * 1024 * 1024;
+pub const VOICE_ACCOUNT_CLIPS: usize = 8;
+pub const VOICE_CLIP_MS: u64 = 10 * 60_000;
+pub const VOICE_FETCH_INTERVAL_MS: u64 = 10_000;
+pub const FETCH_OK: u8 = 0;
+pub const FETCH_MISSING: u8 = 1;
+pub const FETCH_FORBIDDEN: u8 = 2;
+pub const FETCH_BUSY: u8 = 3;
 
 pub const SEND_TEXT: u32 = 3;
 pub const NOTIFY_NEW_TEXT: u32 = 4;
@@ -75,9 +104,32 @@ pub fn parse_tunnel(frame: &[u8]) -> Option<(u32, &[u8])> {
     let command = u32::from_le_bytes(frame[..4].try_into().ok()?);
     (matches!(
         command,
-        SEND_TEXT | NOTIFY_NEW_TEXT | QUIT_CHANNEL | GET_HISTORY | DELETE_HISTORY
+        SEND_TEXT
+            | NOTIFY_NEW_TEXT
+            | QUIT_CHANNEL
+            | START_RECORD_AUDIO
+            | STOP_RECORD_AND_SEND_AUDIO
+            | CANCEL_RECORD_AUDIO
+            | PLAY_AUDIO
+            | STOP_AUDIO
+            | NOTIFY_NEW_AUDIO
+            | GET_HISTORY
+            | DELETE_HISTORY
     ))
     .then_some((command, &frame[8..]))
+}
+
+pub fn legacy_voice_command(frame: &[u8]) -> Option<u32> {
+    let (command, _) = parse_tunnel(frame)?;
+    matches!(
+        command,
+        START_RECORD_AUDIO
+            | STOP_RECORD_AND_SEND_AUDIO
+            | CANCEL_RECORD_AUDIO
+            | PLAY_AUDIO
+            | STOP_AUDIO
+    )
+    .then_some(command)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +137,14 @@ pub struct Member {
     pub scene: i64,
     pub generation: u64,
     pub loading: bool,
+}
+
+pub struct VoiceRecipientContext<'a> {
+    pub role_id: i64,
+    pub scene: i64,
+    pub generation: u64,
+    pub loading: bool,
+    pub members: &'a HashMap<u64, Member>,
 }
 
 #[derive(Default)]
@@ -95,12 +155,29 @@ pub struct ChatState {
     next_send_ms: HashMap<u64, u64>,
     next_message_id: u64,
     online_roles: HashMap<i64, u64>,
+    voice: VoiceState,
+}
+
+#[derive(Default)]
+struct VoiceState {
+    clips: BTreeMap<String, VoiceClip>,
+    order: VecDeque<String>,
+    bytes: usize,
+    fetch_next_ms: HashMap<u64, u64>,
+}
+
+struct VoiceClip {
+    account: String,
+    listeners: HashSet<i64>,
+    bytes: Vec<u8>,
+    expires_ms: u64,
 }
 
 impl ChatState {
     pub fn new(now_ms: u64) -> Self {
         Self {
             next_message_id: now_ms,
+            voice: VoiceState::default(),
             ..Default::default()
         }
     }
@@ -172,6 +249,7 @@ impl ChatState {
             }
         }
         self.next_send_ms.remove(&session);
+        self.voice.fetch_next_ms.remove(&session);
     }
 
     pub fn leave_scene(&mut self, session: u64, scene: i64, generation: u64) {
@@ -346,6 +424,161 @@ impl ChatState {
         message
     }
 
+    pub fn voice_message(
+        &mut self,
+        sender: u64,
+        group: &str,
+        clip_id: String,
+        extra: String,
+        duration: u32,
+        now_ms: u64,
+    ) -> AudioChatMessage {
+        AudioChatMessage {
+            message_id: self.next_message_id.to_string(),
+            sender_id: sender.to_string(),
+            receive_id: group.into(),
+            send_time: now_ms / 1000,
+            audio_file: clip_id,
+            extra_param: extra,
+            audio_duration: duration,
+            ..Default::default()
+        }
+    }
+
+    pub fn recipients_for(
+        &self,
+        session_id: u64,
+        receive_id: &str,
+        chat_type: u32,
+        party_allowed: impl Fn(u64) -> bool,
+        context: VoiceRecipientContext<'_>,
+    ) -> Option<Vec<u64>> {
+        let VoiceRecipientContext {
+            role_id,
+            scene,
+            generation,
+            loading,
+            members,
+        } = context;
+        if chat_type == 1 {
+            let target = private_role(receive_id)?;
+            if target == role_id {
+                return Some(vec![session_id]);
+            }
+            let recipient = self.online_roles.get(&target).copied()?;
+            return Some(vec![session_id, recipient]);
+        }
+        if super::tavern::is_room_channel(receive_id).is_some() {
+            if loading || !self.joined(session_id, receive_id) {
+                return None;
+            }
+            let recipients = self.recipients_with(receive_id, |_| true);
+            return (!recipients.is_empty()).then_some(recipients);
+        }
+        if chat_type != 2 || loading || !self.joined(session_id, receive_id) {
+            return None;
+        }
+        if is_party_channel(receive_id) {
+            return Some(self.party_recipients(receive_id, party_allowed));
+        }
+        if map_scene(receive_id) != Some(scene) {
+            return None;
+        }
+        Some(self.recipients(receive_id, scene, generation, members))
+    }
+
+    pub fn voice_fetch_allowed(&mut self, session: u64, now_ms: u64) -> bool {
+        if self
+            .voice
+            .fetch_next_ms
+            .get(&session)
+            .is_some_and(|next| now_ms < *next)
+        {
+            return false;
+        }
+        self.voice
+            .fetch_next_ms
+            .insert(session, now_ms.saturating_add(VOICE_FETCH_INTERVAL_MS));
+        true
+    }
+
+    pub fn store_voice(
+        &mut self,
+        account: &str,
+        listeners: HashSet<i64>,
+        bytes: Vec<u8>,
+        now_ms: u64,
+    ) -> String {
+        self.expire_voice(now_ms);
+        let id = format!("v1_{:032x}", rand::random::<u128>());
+        let mut own: Vec<_> = self
+            .voice
+            .order
+            .iter()
+            .filter(|id| {
+                self.voice
+                    .clips
+                    .get(*id)
+                    .is_some_and(|clip| clip.account == account)
+            })
+            .cloned()
+            .collect();
+        for old in own.drain(..own.len().saturating_sub(VOICE_ACCOUNT_CLIPS - 1)) {
+            self.remove_voice(&old);
+        }
+        while !self.voice.order.is_empty()
+            && self.voice.bytes.saturating_add(bytes.len()) > VOICE_STORE_BYTES
+        {
+            let oldest = self.voice.order.pop_front().expect("voice order");
+            self.remove_voice(&oldest);
+        }
+        self.voice.bytes += bytes.len();
+        self.voice.clips.insert(
+            id.clone(),
+            VoiceClip {
+                account: account.into(),
+                listeners,
+                bytes,
+                expires_ms: now_ms.saturating_add(VOICE_CLIP_MS),
+            },
+        );
+        self.voice.order.push_back(id.clone());
+        id
+    }
+
+    pub fn voice_clip(&self, id: &str, role_id: i64, now_ms: u64) -> (u8, Option<&[u8]>) {
+        let Some(clip) = self.voice.clips.get(id) else {
+            return (FETCH_MISSING, None);
+        };
+        if clip.expires_ms <= now_ms {
+            return (FETCH_MISSING, None);
+        }
+        if !clip.listeners.contains(&role_id) {
+            return (FETCH_FORBIDDEN, None);
+        }
+        (FETCH_OK, Some(clip.bytes.as_slice()))
+    }
+
+    pub fn expire_voice(&mut self, now_ms: u64) {
+        let expired: Vec<_> = self
+            .voice
+            .clips
+            .iter()
+            .filter(|(_, clip)| clip.expires_ms <= now_ms)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            self.remove_voice(&id);
+        }
+    }
+
+    fn remove_voice(&mut self, id: &str) {
+        if let Some(clip) = self.voice.clips.remove(id) {
+            self.voice.bytes = self.voice.bytes.saturating_sub(clip.bytes.len());
+        }
+        self.voice.order.retain(|queued| queued != id);
+    }
+
     fn message(
         &mut self,
         sender: u64,
@@ -412,6 +645,123 @@ pub fn response(accepted: bool, message: Option<TextChatMessage>) -> SendTextCha
 
 pub fn push(message: TextChatMessage) -> NotifyNewTextChatMessage {
     NotifyNewTextChatMessage { msg: Some(message) }
+}
+
+pub fn push_audio(message: AudioChatMessage) -> NotifyNewAudioMessage {
+    NotifyNewAudioMessage { msg: Some(message) }
+}
+
+pub fn stop_audio_response(
+    accepted: bool,
+    message: Option<AudioChatMessage>,
+) -> StopRecordAndSendAudioResponse {
+    StopRecordAndSendAudioResponse {
+        chat_result: accepted,
+        msg: message,
+    }
+}
+
+pub fn capability_answer(role_id: i64) -> [u8; 15] {
+    let mut body = [0; 15];
+    body[0] = 1;
+    body[1] = 1;
+    body[2] = DEFAULT_VOICE_SECONDS;
+    body[3..7].copy_from_slice(&VOICE_MAX_BYTES.to_le_bytes());
+    body[7..15].copy_from_slice(&role_id.to_le_bytes());
+    body
+}
+
+pub fn capability_request(body: &[u8]) -> bool {
+    body.len() == 2 && body[0] == 1 && body[1] & 2 != 0
+}
+
+pub struct VoiceUpload {
+    pub receive_id: String,
+    pub chat_type: u32,
+    pub extra: String,
+    pub clip: Vec<u8>,
+    pub duration: u32,
+}
+
+fn read_string16(body: &[u8], at: &mut usize) -> Option<String> {
+    let length = usize::from(u16::from_le_bytes(body.get(*at..*at + 2)?.try_into().ok()?));
+    *at += 2;
+    let text = String::from_utf8(body.get(*at..*at + length)?.to_vec()).ok()?;
+    *at += length;
+    Some(text)
+}
+
+pub fn parse_voice_upload(body: &[u8]) -> Option<VoiceUpload> {
+    let mut at = 0;
+    let receive_id = read_string16(body, &mut at)?;
+    let chat_type = u32::from_le_bytes(body.get(at..at + 4)?.try_into().ok()?);
+    at += 4;
+    let extra = read_string16(body, &mut at)?;
+    let clip = body.get(at..)?.to_vec();
+    let duration = voice_duration(&clip)?;
+    if receive_id.is_empty()
+        || receive_id.len() > 128
+        || extra.chars().count() > MAX_EXTRA_CHARS
+        || clip.len() > VOICE_MAX_BYTES as usize
+    {
+        return None;
+    }
+    Some(VoiceUpload {
+        receive_id,
+        chat_type,
+        extra,
+        clip,
+        duration,
+    })
+}
+
+pub fn voice_duration(clip: &[u8]) -> Option<u32> {
+    if clip.len() < VOICE_HEADER_SIZE || &clip[..4] != b"RO3A" || clip[4] != 1 || clip[5] != 1 {
+        return None;
+    }
+    let rate = u32::from(u16::from_le_bytes(clip[6..8].try_into().ok()?));
+    let samples = u32::from_le_bytes(clip[8..12].try_into().ok()?);
+    if rate != VOICE_SAMPLE_RATE
+        || usize::try_from(samples).ok()?.checked_add(1)? / 2 != clip.len() - VOICE_HEADER_SIZE
+    {
+        return None;
+    }
+    let seconds = DEFAULT_VOICE_SECONDS as u32 + 1;
+    if samples < rate * 4 / 5 || samples > rate * seconds {
+        return None;
+    }
+    Some(samples.div_ceil(rate).max(1))
+}
+
+pub fn parse_voice_fetch(body: &[u8]) -> Option<&str> {
+    if body.len() != usize::from(*body.first()?).checked_add(1)? {
+        return None;
+    }
+    let id = std::str::from_utf8(body.get(1..)?).ok()?;
+    (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_graphic())).then_some(id)
+}
+
+pub fn fetch_answer(status: u8, id: &str, clip: Option<&[u8]>) -> Vec<u8> {
+    let id = id.as_bytes();
+    let length = id.len().min(u8::MAX as usize) as u8;
+    let payload = if status == FETCH_OK {
+        clip.unwrap_or_default()
+    } else {
+        &[]
+    };
+    let mut body = Vec::with_capacity(2 + usize::from(length) + payload.len());
+    body.push(status);
+    body.push(length);
+    body.extend_from_slice(&id[..usize::from(length)]);
+    body.extend_from_slice(payload);
+    body
+}
+
+pub fn legacy_play_response() -> PlayAudioResponse {
+    PlayAudioResponse {
+        chat_result: false,
+        ..Default::default()
+    }
 }
 
 pub fn quit_response(channel_id: String) -> QuitChannelResponse {
@@ -764,5 +1114,207 @@ mod tests {
         assert!(chat.refuse(1, &"x".repeat(MAX_CONTENT_CHARS + 1), "", 1));
         assert!(chat.refuse(1, "rate", "", 2));
         assert_eq!(chat.replay("4_1", 1, 10), vec![accepted]);
+    }
+
+    fn test_clip(samples: u32) -> Vec<u8> {
+        let mut clip = Vec::with_capacity(VOICE_HEADER_SIZE + (samples as usize).div_ceil(2));
+        clip.extend_from_slice(b"RO3A");
+        clip.extend_from_slice(&[1, 1]);
+        clip.extend_from_slice(&VOICE_SAMPLE_RATE.to_le_bytes()[..2]);
+        clip.extend_from_slice(&samples.to_le_bytes());
+        clip.extend_from_slice(&[0, 0, 0, 0]);
+        clip.resize(VOICE_HEADER_SIZE + (samples as usize).div_ceil(2), 0);
+        clip
+    }
+
+    fn test_upload(receive_id: &str, chat_type: u32, clip: &[u8]) -> VoiceUpload {
+        parse_voice_upload(&upload_frame(receive_id, chat_type, clip)).unwrap()
+    }
+
+    fn upload_frame(receive_id: &str, chat_type: u32, clip: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(receive_id.len() as u16).to_le_bytes());
+        body.extend_from_slice(receive_id.as_bytes());
+        body.extend_from_slice(&chat_type.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(clip);
+        body
+    }
+
+    #[test]
+    fn voice_upload_and_capability_frames_match_upstream() {
+        let answer = capability_answer(0x0102_0304_0506_0708);
+        assert_eq!(answer[..3], [1, 1, DEFAULT_VOICE_SECONDS]);
+        assert_eq!(
+            u32::from_le_bytes(answer[3..7].try_into().unwrap()),
+            VOICE_MAX_BYTES
+        );
+        assert_eq!(
+            u64::from_le_bytes(answer[7..].try_into().unwrap()),
+            0x0102_0304_0506_0708
+        );
+        assert!(capability_request(&[1, 2]));
+        assert!(!capability_request(&[1, 1]));
+        let clip = test_clip(8_000);
+        let upload = test_upload("20", 1, &clip);
+        assert_eq!(upload.receive_id, "20");
+        assert_eq!(upload.chat_type, 1);
+        assert_eq!(upload.clip, clip);
+        assert_eq!(upload.duration, 1);
+        assert!(parse_voice_upload(&upload_frame("", 1, &clip)).is_none());
+        assert!(parse_voice_upload(&upload_frame("20", 1, &clip[..clip.len() - 1])).is_none());
+        assert!(parse_voice_upload(&upload_frame("20", 1, &test_clip(4_000))).is_none());
+        assert!(parse_voice_upload(&upload_frame("20", 1, &test_clip(248_001))).is_none());
+        let id = "v1_0123456789abcdef";
+        let frame = fetch_answer(FETCH_OK, id, Some(&clip));
+        assert_eq!(frame[0], FETCH_OK);
+        assert!(!parse_voice_fetch(&[id.len() as u8]).is_some());
+        let mut request = vec![id.len() as u8];
+        request.extend_from_slice(id.as_bytes());
+        assert_eq!(parse_voice_fetch(&request), Some(id));
+        assert_eq!(fetch_answer(FETCH_BUSY, id, None).len(), 2 + id.len());
+    }
+
+    #[test]
+    fn voice_clips_are_listener_scoped_rate_limited_and_evicted() {
+        let mut chat = ChatState::new(0);
+        let clip = test_clip(8_000);
+        let first = chat.store_voice("one", HashSet::from([10, 20]), clip.clone(), 0);
+        assert_eq!(
+            chat.voice_clip(&first, 10, 1),
+            (FETCH_OK, Some(clip.as_slice()))
+        );
+        assert_eq!(chat.voice_clip(&first, 30, 1), (FETCH_FORBIDDEN, None));
+        assert!(chat.voice_fetch_allowed(1, 0));
+        assert!(!chat.voice_fetch_allowed(1, 9_999));
+        assert!(chat.voice_fetch_allowed(1, 10_000));
+        assert_eq!(
+            chat.voice_clip(&first, 10, VOICE_CLIP_MS),
+            (FETCH_MISSING, None)
+        );
+        chat.expire_voice(VOICE_CLIP_MS);
+        assert_eq!(chat.voice.bytes, 0);
+        let mut previous = first.clone();
+        for _ in 0..VOICE_ACCOUNT_CLIPS {
+            previous = chat.store_voice("one", HashSet::from([10]), clip.clone(), 0);
+        }
+        assert_eq!(chat.voice_clip(&first, 10, 0), (FETCH_MISSING, None));
+        assert_eq!(
+            chat.voice_clip(&previous, 10, 0),
+            (FETCH_OK, Some(clip.as_slice()))
+        );
+        chat.leave_session(1);
+        assert!(chat.voice_fetch_allowed(1, 10_001));
+    }
+
+    #[test]
+    fn voice_recipients_require_membership_and_current_scene() {
+        let mut chat = ChatState::new(0);
+        chat.bind_role(20, 2);
+        chat.join(1, "4_10111");
+        chat.join(2, "4_10111");
+        chat.join(3, "4_10111");
+        chat.join(1, "3_7");
+        let members = HashMap::from([
+            (1, member(10111, 1, false)),
+            (2, member(10111, 1, false)),
+            (3, member(10111, 2, false)),
+        ]);
+        assert_eq!(
+            chat.recipients_for(
+                1,
+                "4_10111",
+                2,
+                |_| true,
+                VoiceRecipientContext {
+                    role_id: 10,
+                    scene: 10111,
+                    generation: 1,
+                    loading: false,
+                    members: &members
+                }
+            ),
+            Some(vec![1, 2])
+        );
+        assert_eq!(
+            chat.recipients_for(
+                1,
+                "20",
+                1,
+                |_| true,
+                VoiceRecipientContext {
+                    role_id: 10,
+                    scene: 10111,
+                    generation: 1,
+                    loading: false,
+                    members: &members
+                }
+            ),
+            Some(vec![1, 2])
+        );
+        assert_eq!(
+            chat.recipients_for(
+                1,
+                "30",
+                1,
+                |_| true,
+                VoiceRecipientContext {
+                    role_id: 10,
+                    scene: 10111,
+                    generation: 1,
+                    loading: false,
+                    members: &members
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            chat.recipients_for(
+                1,
+                "3_7",
+                2,
+                |_| false,
+                VoiceRecipientContext {
+                    role_id: 10,
+                    scene: 10111,
+                    generation: 1,
+                    loading: false,
+                    members: &members
+                }
+            ),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            chat.recipients_for(
+                1,
+                "4_20222",
+                2,
+                |_| true,
+                VoiceRecipientContext {
+                    role_id: 10,
+                    scene: 10111,
+                    generation: 1,
+                    loading: false,
+                    members: &members
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            chat.recipients_for(
+                1,
+                "4_10111",
+                2,
+                |_| true,
+                VoiceRecipientContext {
+                    role_id: 10,
+                    scene: 10111,
+                    generation: 1,
+                    loading: true,
+                    members: &members
+                }
+            ),
+            None
+        );
     }
 }

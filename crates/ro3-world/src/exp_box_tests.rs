@@ -122,6 +122,8 @@ async fn make_fixture_with_limit(base_limit: i32) -> Fixture {
         sort: 1,
         expire_tm: 0,
         is_locked: false,
+        bind_type: 0,
+        bind_expire: 0,
         grid: 0,
         attrs: Default::default(),
         enchantments: Default::default(),
@@ -136,6 +138,7 @@ async fn make_fixture_with_limit(base_limit: i32) -> Fixture {
         &items,
         &[],
         &Default::default(),
+        &[],
         &[],
         &[],
         &[],
@@ -209,6 +212,8 @@ async fn make_fixture_with_limit(base_limit: i32) -> Fixture {
         currency: vec![(7, 50)],
         item_use_times: Default::default(),
         shop: Default::default(),
+        appearance: Default::default(),
+        growth: Default::default(),
         task_book: None,
     };
     let (frame_tx, frames) = mpsc::channel(128);

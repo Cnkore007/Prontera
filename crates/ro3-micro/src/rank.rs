@@ -157,7 +157,8 @@ impl RankService {
                 let mut rows: HashMap<i64, Vec<ItemRow>> =
                     role_ids.into_iter().map(|id| (id, Vec::new())).collect();
                 let mut statement = tx.prepare(
-                    "SELECT role_id, guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments
+                    "SELECT role_id, guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments,
+                            bind_type, bind_expire
                      FROM item ORDER BY role_id, guid",
                 )?;
                 let items = statement.query_map([], |row| {
@@ -171,6 +172,8 @@ impl RankService {
                             sort: row.get(5)?,
                             expire_tm: row.get(6)?,
                             is_locked: row.get(7)?,
+                            bind_type: row.get(11)?,
+                            bind_expire: row.get(12)?,
                             grid: row.get(8)?,
                             attrs: row
                                 .get::<_, Option<String>>(9)?
@@ -683,6 +686,8 @@ mod tests {
             sort: guid,
             expire_tm: 0,
             is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
             grid: 0,
             attrs,
             enchantments: HashMap::new(),

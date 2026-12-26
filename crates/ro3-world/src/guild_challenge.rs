@@ -1,8 +1,8 @@
 //! Guild Challenge / Ilmata availability, management and authoritative stage runtime.
 //!
-//! Upstream `GuildChallengeService.cs`. Personal reward delivery and auction
-//! publication remain a separate slice; this module owns the shared preparation
-//! room, manager start/surrender, authored monsters, wipe/deadline and clear state.
+//! Upstream `GuildChallengeService.cs`. This module owns availability,
+//! management, shared preparation and durable progress; encounter/reward,
+//! story/Kafra/lobby and auction modules share its clear boundary.
 
 use std::collections::{HashMap, HashSet};
 
@@ -181,6 +181,12 @@ pub struct Run {
     pub settled: bool,
     pub result: Option<Vec<u8>>,
     pub whale: Option<WhaleRun>,
+    pub story: i64,
+    pub story_watchers: HashSet<u64>,
+    pub story_deadline_ms: u64,
+    pub opening_sent: HashSet<u64>,
+    pub lobby: bool,
+    pub ending_done: bool,
 }
 
 #[derive(Debug, Default)]
@@ -314,7 +320,7 @@ pub(super) fn stage_scenes(config: &serde_json::Value) -> Vec<i64> {
         .unwrap_or_default()
 }
 
-fn stage_ids(config: &serde_json::Value) -> Vec<i32> {
+pub(super) fn stage_ids(config: &serde_json::Value) -> Vec<i32> {
     let mut stages = config
         .get("_kStageId")
         .and_then(serde_json::Value::as_array)

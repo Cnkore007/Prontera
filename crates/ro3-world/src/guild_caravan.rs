@@ -2360,8 +2360,9 @@ fn replace_caravan_bag_in(
     for item in items {
         conn.execute(
             "INSERT INTO item
-             (role_id,guid,entry,stack,pack,sort,expire_tm,is_locked,grid,attrs,enchantments)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+             (role_id,guid,entry,stack,pack,sort,expire_tm,is_locked,grid,attrs,enchantments,
+              bind_type,bind_expire)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![
                 role_id,
                 item.guid,
@@ -2373,7 +2374,9 @@ fn replace_caravan_bag_in(
                 item.is_locked,
                 item.grid,
                 serde_json::to_string(&item.attrs).expect("item attrs serialize"),
-                serde_json::to_string(&item.enchantments).expect("item enchantments serialize")
+                serde_json::to_string(&item.enchantments).expect("item enchantments serialize"),
+                item.bind_type,
+                item.bind_expire,
             ],
         )?;
     }
@@ -5816,6 +5819,8 @@ mod tests {
             currency: Vec::new(),
             item_use_times: Default::default(),
             shop: Default::default(),
+            appearance: Default::default(),
+            growth: Default::default(),
             task_book: None,
             item_cds: HashMap::new(),
             item_group_cds: HashMap::new(),
@@ -5883,6 +5888,8 @@ mod tests {
             sort: guid,
             expire_tm: 0,
             is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
             grid: 0,
             attrs: Default::default(),
             enchantments: Default::default(),

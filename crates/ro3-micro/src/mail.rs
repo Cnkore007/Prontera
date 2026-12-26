@@ -74,6 +74,14 @@ struct Letter {
     content_params: Vec<MailContentParam>,
     #[serde(default)]
     source_key: String,
+    #[serde(default)]
+    retain_until_claimed: bool,
+    #[serde(default)]
+    bind: Vec<i32>,
+    #[serde(default)]
+    item_snapshots: Vec<Option<ro3_db::ItemSnapshot>>,
+    #[serde(default)]
+    raw_content_params: Vec<u8>,
 }
 
 fn default_claimed() -> bool {
@@ -197,6 +205,10 @@ impl MailService {
                     template_id: 0,
                     content_params: Vec::new(),
                     source_key: String::new(),
+                    retain_until_claimed: false,
+                    bind: Vec::new(),
+                    item_snapshots: Vec::new(),
+                    raw_content_params: Vec::new(),
                 });
                 let payload = encode_mailbox(&mailbox)?;
                 Ok((payload, id))
@@ -253,6 +265,10 @@ impl MailService {
                     template_id: 0,
                     content_params: Vec::new(),
                     source_key: String::new(),
+                    retain_until_claimed: false,
+                    bind: Vec::new(),
+                    item_snapshots: Vec::new(),
+                    raw_content_params: Vec::new(),
                 });
                 let payload = encode_mailbox(&mailbox)?;
                 Ok((payload, id))
@@ -357,6 +373,10 @@ impl MailService {
                     template_id,
                     content_params,
                     source_key,
+                    retain_until_claimed: false,
+                    bind: Vec::new(),
+                    item_snapshots: Vec::new(),
+                    raw_content_params: Vec::new(),
                 });
                 let payload = encode_mailbox(&mailbox)?;
                 Ok((payload, (id, true)))
@@ -416,7 +436,7 @@ impl MailService {
         let expected = self.mailbox.load(role_id).await.map_err(|_| 24)?;
         let mut mailbox = decode_mailbox(expected.clone()).map_err(|_| 24)?;
         purge_expired(&mut mailbox, now);
-        let mut attachments = BTreeMap::<i32, i64>::new();
+        let mut attachments = Vec::new();
         for id in &ids {
             let letter = mailbox
                 .letters
@@ -427,11 +447,15 @@ impl MailService {
                 return Err(150);
             }
             for attachment in &letter.attachments {
-                let total = attachments.entry(attachment.entry).or_default();
-                *total = total
-                    .checked_add(attachment.count)
+                let _total = attachments
+                    .iter()
+                    .filter(|(entry, _)| *entry == attachment.entry)
+                    .try_fold(attachment.count, |total, (_, count)| {
+                        total.checked_add(*count)
+                    })
                     .filter(|total| *total <= i64::from(i32::MAX))
                     .ok_or(82)?;
+                attachments.push((attachment.entry, attachment.count));
             }
         }
         let data = self.game_data().ok_or(28)?;
@@ -439,6 +463,56 @@ impl MailService {
         let mut items = self.roles.load_items(role_id).await.map_err(|_| 24)?;
         let mut currency = self.roles.load_currency(role_id).await.map_err(|_| 24)?;
         let mut base_exp = 0_i64;
+        let mut snapshots = Vec::new();
+        for id in &ids {
+            let letter = mailbox
+                .letters
+                .iter()
+                .find(|letter| &letter.id == id)
+                .ok_or(150)?;
+            if (!letter.bind.is_empty() && letter.bind.len() != letter.attachments.len())
+                || (!letter.item_snapshots.is_empty()
+                    && letter.item_snapshots.len() != letter.attachments.len())
+            {
+                return Err(82);
+            }
+            for (index, attachment) in letter.attachments.iter().enumerate() {
+                if attachment.entry == 100
+                    || data
+                        .row("ItemConfig", i64::from(attachment.entry))
+                        .is_some_and(|row| ro3_data::int(row, "_iType") == 1)
+                {
+                    if letter
+                        .item_snapshots
+                        .get(index)
+                        .is_some_and(Option::is_some)
+                    {
+                        return Err(82);
+                    }
+                    continue;
+                }
+                let bind = letter.bind.get(index).copied().unwrap_or(0);
+                let snapshot = letter
+                    .item_snapshots
+                    .get(index)
+                    .cloned()
+                    .flatten()
+                    .map(|mut item| {
+                        if item.entry != attachment.entry
+                            || i64::from(item.stack) != attachment.count
+                        {
+                            return Err(82);
+                        }
+                        if bind == 1 {
+                            item.bind_type = 1;
+                            item.bind_expire = 0;
+                        }
+                        Ok(item)
+                    })
+                    .transpose()?;
+                snapshots.push((attachment.entry, attachment.count, bind == 1, snapshot));
+            }
+        }
         for (entry, count) in attachments {
             if entry == 100 {
                 base_exp = base_exp.checked_add(count).ok_or(82)?;
@@ -456,7 +530,16 @@ impl MailService {
                     .expect("currency inserted above");
                 *amount = amount.checked_add(count).ok_or(82)?;
             } else {
-                grant_mail_item(data, &mut items, entry, count)?;
+                let matching = snapshots
+                    .iter()
+                    .position(|(candidate, amount, _, _)| *candidate == entry && *amount == count)
+                    .ok_or(82)?;
+                let (_, _, bound, snapshot) = snapshots.remove(matching);
+                if let Some(item) = snapshot {
+                    grant_snapshot_item(data, &mut items, &item)?;
+                } else {
+                    grant_mail_item(data, &mut items, entry, count, i64::from(bound))?;
+                }
             }
         }
         let progress = data.apply_exp_on_day(
@@ -474,6 +557,7 @@ impl MailService {
         for letter in &mut mailbox.letters {
             if ids.contains(&letter.id) {
                 letter.claimed = true;
+                letter.item_snapshots.clear();
             }
         }
         let payload = encode_mailbox(&mailbox).map_err(|_| 24)?;
@@ -696,11 +780,60 @@ fn validate_attachments(
     Ok(())
 }
 
+fn grant_snapshot_item(
+    data: &ro3_data::GameData,
+    items: &mut Vec<ro3_db::ItemRow>,
+    snapshot: &ro3_db::ItemSnapshot,
+) -> Result<(), i32> {
+    let row = data
+        .row("ItemConfig", i64::from(snapshot.entry))
+        .ok_or(151)?;
+    let stack_limit = ro3_data::int(row, "_iStackLimit").max(1) as i32;
+    let item_type = ro3_data::int(row, "_iType") as i32;
+    let pack = data
+        .table("BackpackConfig")
+        .iter()
+        .filter(|(key, row)| {
+            key.parse::<i32>().is_ok()
+                && ro3_data::numbers(row, "_iTabContent").contains(&(item_type as f64))
+        })
+        .min_by_key(|(key, _)| key.parse::<i32>().unwrap_or(i32::MAX))
+        .and_then(|(key, _)| key.parse::<i32>().ok())
+        .unwrap_or(1);
+    let capacity = data
+        .row("BackpackConfig", i64::from(pack))
+        .map(|row| ro3_data::int(row, "_iTabCapacity"))
+        .unwrap_or(0);
+    if capacity <= 0
+        || items
+            .iter()
+            .filter(|item| item.grid == 0 && item.pack == pack)
+            .count() as i64
+            >= capacity
+    {
+        return Err(154);
+    }
+    if snapshot.stack > stack_limit {
+        return Err(82);
+    }
+    let guid = items.iter().map(|item| item.guid).max().unwrap_or(0) + 1;
+    let sort = items
+        .iter()
+        .filter(|item| item.pack == pack)
+        .map(|item| item.sort)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    items.push(snapshot.clone().into_item(guid, pack, sort));
+    Ok(())
+}
+
 fn grant_mail_item(
     data: &ro3_data::GameData,
     items: &mut Vec<ro3_db::ItemRow>,
     entry: i32,
     mut count: i64,
+    mut bound: i64,
 ) -> Result<(), i32> {
     let row = data.row("ItemConfig", i64::from(entry)).ok_or(151)?;
     let stack_limit = ro3_data::int(row, "_iStackLimit").max(1) as i32;
@@ -716,19 +849,26 @@ fn grant_mail_item(
         .and_then(|(key, _)| key.parse::<i32>().ok())
         .unwrap_or(1);
     while count > 0 {
-        if let Some(stack) = items.iter_mut().find(|item| {
-            item.grid == 0
-                && item.entry == entry
-                && item.stack < stack_limit
-                && item.attrs.is_empty()
-                && item.enchantments.is_empty()
-                && item.expire_tm == 0
-                && !item.is_locked
-        }) {
-            let moved = i64::from(stack_limit - stack.stack).min(count);
-            stack.stack += moved as i32;
-            count -= moved;
-            continue;
+        let bind = bound > 0;
+        if bind {
+            bound -= 1;
+        }
+        if !bind {
+            if let Some(stack) = items.iter_mut().find(|item| {
+                item.grid == 0
+                    && item.entry == entry
+                    && item.stack < stack_limit
+                    && item.attrs.is_empty()
+                    && item.enchantments.is_empty()
+                    && item.expire_tm == 0
+                    && item.bind_type == 0
+                    && !item.is_locked
+            }) {
+                let moved = i64::from(stack_limit - stack.stack).min(count);
+                stack.stack += moved as i32;
+                count -= moved;
+                continue;
+            }
         }
         let capacity = data
             .row("BackpackConfig", i64::from(pack))
@@ -767,9 +907,11 @@ fn grant_mail_item(
             sort,
             expire_tm: 0,
             is_locked: false,
-            grid: 0,
+            bind_type: i32::from(bind),
+            bind_expire: 0,
             attrs: Default::default(),
             enchantments: Default::default(),
+            grid: 0,
         });
         count -= moved;
     }
@@ -884,9 +1026,11 @@ fn encode_mailbox(mailbox: &Mailbox) -> Result<Vec<u8>, DbError> {
 }
 
 fn purge_expired(mailbox: &mut Mailbox, now: i64) {
-    mailbox
-        .letters
-        .retain(|letter| letter.remove_time == 0 || now < letter.remove_time);
+    mailbox.letters.retain(|letter| {
+        letter.remove_time == 0
+            || now < letter.remove_time
+            || letter.retain_until_claimed && !letter.claimed
+    });
 }
 
 fn validate_text(title: &str, content: &str) -> Result<(), String> {
@@ -909,6 +1053,21 @@ fn abstract_of(content: &str) -> String {
 }
 
 fn mail_row(letter: &Letter) -> Value {
+    let data = ro3_proto::romsg::MailItemList {
+        items: letter
+            .attachments
+            .iter()
+            .enumerate()
+            .filter_map(|(index, _attachment)| {
+                letter
+                    .item_snapshots
+                    .get(index)
+                    .cloned()
+                    .flatten()
+                    .map(|item| mail_item_base_info(&item))
+            })
+            .collect(),
+    };
     let language = ro3_proto::romsg::LanguageData {
         param: letter
             .content_params
@@ -935,11 +1094,19 @@ fn mail_row(letter: &Letter) -> Value {
     if letter.template_id > 0 {
         params.push((key("cfg_id"), Value::Integer(letter.template_id.into())));
     }
-    if !letter.content_params.is_empty() {
+    if !letter.raw_content_params.is_empty() {
+        params.push((
+            key("content_params"),
+            Value::Binary(letter.raw_content_params.clone()),
+        ));
+    } else if !letter.content_params.is_empty() {
         params.push((
             key("content_params"),
             Value::Binary(language.encode_to_vec()),
         ));
+    }
+    if !data.items.is_empty() {
+        params.push((key("items"), Value::Binary(data.encode_to_vec())));
     }
     let row = vec![
         (key("MailId"), Value::String(letter.id.clone().into())),
@@ -963,6 +1130,47 @@ fn mail_row(letter: &Letter) -> Value {
         (key("Params"), Value::Map(params)),
     ];
     Value::Map(row)
+}
+
+fn mail_item_base_info(item: &ro3_db::ItemSnapshot) -> ro3_proto::romsg::ItemBaseInfo {
+    ro3_proto::romsg::ItemBaseInfo {
+        item_entry: item.entry,
+        stack: item.stack,
+        expire_tm: item.expire_tm,
+        is_locked: item.is_locked,
+        item_infos: item
+            .attrs
+            .iter()
+            .map(|(&id, &value)| {
+                (
+                    id,
+                    ro3_proto::romsg::ItemAttrValue {
+                        val: Some(ro3_proto::romsg::item_attr_value::Val::LongVal(value)),
+                    },
+                )
+            })
+            .collect(),
+        item_bind_info: (item.bind_type != 0 || item.bind_expire != 0).then_some(
+            ro3_proto::romsg::ItemBindInfo {
+                item_bind_type: item.bind_type,
+                expire_time_stamp: item.bind_expire,
+            },
+        ),
+        enchantment: item
+            .enchantments
+            .iter()
+            .map(|(&id, installed)| {
+                (
+                    id,
+                    ro3_proto::romsg::EnchantAttr {
+                        attr: installed.attr.clone(),
+                        get_time: installed.get_time,
+                    },
+                )
+            })
+            .collect(),
+        ..Default::default()
+    }
 }
 
 fn ok(entries: Vec<(&str, Value)>) -> Value {
@@ -1054,6 +1262,7 @@ mod tests {
     use ro3_db::{DbConfig, NewRole, Spawn};
     use ro3_net::Outbound;
     use ro3_proto::phonest::MsPush;
+    use rusqlite::OptionalExtension;
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::sync::mpsc;
@@ -1699,6 +1908,121 @@ mod tests {
         let persisted = fixture.service.mailbox.load(role).await.unwrap().unwrap();
         let persisted: serde_json::Value = serde_json::from_slice(&persisted).unwrap();
         assert_eq!(persisted["Letters"][0]["Claimed"], false);
+    }
+
+    #[tokio::test]
+    async fn item_snapshot_mail_round_trips_instance_state_and_claims_once() {
+        let fixture = Fixture::new().await.with_attachment_data();
+        let role = fixture.role("buyer", "Buyer").await;
+        fixture.active.bind(1, "buyer".into(), role);
+        let role_id = role;
+        let snapshot = ro3_db::ItemSnapshot {
+            entry: 501,
+            stack: 2,
+            expire_tm: 2_000_000_000,
+            is_locked: true,
+            bind_type: 2,
+            bind_expire: 2_000_000_001,
+            attrs: [(80, 7), (30, 12)].into_iter().collect(),
+            enchantments: [(
+                9,
+                ro3_db::ItemEnchantment {
+                    attr: [(1, 4)].into_iter().collect(),
+                    get_time: 123,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let id = fixture
+            .roles
+            .db()
+            .write(move |conn| {
+                let previous = conn
+                    .query_row(
+                        "SELECT payload FROM mailbox WHERE role_id = ?1",
+                        [role_id],
+                        |row| row.get::<_, Option<Vec<u8>>>(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let mut mailbox = decode_mailbox(previous)?;
+                let now = 1_800_000_000_i64;
+                let next = mailbox.next_id.saturating_add(1).max(now as u64);
+                mailbox.next_id = next;
+                let id = next.to_string();
+                let source_key = "market:snapshot:test".to_string();
+                mailbox.source_keys.insert(source_key.clone(), id.clone());
+                mailbox.letters.push(Letter {
+                    id: id.clone(),
+                    category: SYSTEM_MAIL_CATEGORY,
+                    created_time: now,
+                    remove_time: 0,
+                    title: String::new(),
+                    content: String::new(),
+                    abstract_text: String::new(),
+                    sender: "RO3".into(),
+                    sender_id: "0".into(),
+                    important_type: 0,
+                    read: false,
+                    attachments: vec![MailAttachment {
+                        entry: 501,
+                        count: 2,
+                    }],
+                    claimed: false,
+                    template_id: 1064,
+                    content_params: Vec::new(),
+                    source_key,
+                    retain_until_claimed: true,
+                    bind: vec![0],
+                    item_snapshots: vec![Some(snapshot.clone())],
+                    raw_content_params: Vec::new(),
+                });
+                let payload = encode_mailbox(&mailbox)?;
+                conn.execute(
+                    "INSERT INTO mailbox(role_id, payload) VALUES(?1, ?2)
+                 ON CONFLICT(role_id) DO UPDATE SET payload = excluded.payload",
+                    rusqlite::params![role_id, payload],
+                )?;
+                Ok(id)
+            })
+            .await
+            .unwrap();
+        let listed = fixture
+            .call("buyer", "getUserMailList", params(role, vec![]))
+            .await;
+        let row = map_get(&listed, "MailList")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .first()
+            .unwrap();
+        let encoded = match map_get(map_get(row, "Params").unwrap(), "items").unwrap() {
+            Value::Binary(bytes) => bytes,
+            other => panic!("expected binary items, got {other:?}"),
+        };
+        let goods = ro3_proto::romsg::MailItemList::decode(encoded.as_slice()).unwrap();
+        assert_eq!(goods.items.len(), 1);
+        assert_eq!(
+            goods.items[0].item_infos[&80].val,
+            Some(ro3_proto::romsg::item_attr_value::Val::LongVal(7))
+        );
+        assert_eq!(goods.items[0].enchantment[&9].get_time, 123);
+        let claimed = fixture
+            .service
+            .claim(role, vec![id.clone()], 1_800_000_000)
+            .await
+            .unwrap();
+        assert_eq!(claimed.items.len(), 1);
+        assert_eq!(claimed.items[0].stack, 2);
+        assert_eq!(claimed.items[0].attrs[&80], 7);
+        assert_eq!(claimed.items[0].enchantments[&9].get_time, 123);
+        assert!(claimed.items[0].is_locked);
+        assert_eq!(fixture.roles.load_items(role).await.unwrap(), claimed.items);
+        assert_eq!(
+            fixture.service.claim(role, vec![id], 1_800_000_000).await,
+            Err(150)
+        );
     }
 
     #[tokio::test]

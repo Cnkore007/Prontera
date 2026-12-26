@@ -35,6 +35,11 @@ pub struct MicroServiceState {
 }
 
 #[derive(Default)]
+pub struct PartyService {
+    pub rooms: parking_lot::Mutex<std::collections::HashMap<i64, Vec<u8>>>,
+}
+
+#[derive(Default)]
 pub struct MicroSessionData {
     pub handshake_token: i64,
     pub account: Option<String>,
@@ -98,6 +103,7 @@ pub struct MicroRouter {
     services: HashMap<&'static str, Arc<dyn MicroService>>,
     rank: Option<Arc<rank::RankService>>,
     social: Option<Arc<crate::social::SocialState>>,
+    pub party: Arc<PartyService>,
 }
 
 impl MicroRouter {
@@ -115,6 +121,7 @@ impl MicroRouter {
             services,
             rank: None,
             social: None,
+            party: Arc::new(PartyService::default()),
         }
     }
 
@@ -196,6 +203,15 @@ impl MicroRouter {
                 Err(message) => fail(message),
             };
         }
+        if service == "PartyService" {
+            if conn.session.lock().account.is_none() {
+                return fail("not verified");
+            }
+            return match self.party_summary(params) {
+                Ok(value) => value,
+                Err(message) => fail(message),
+            };
+        }
         let Some(handler) = self.services.get(service) else {
             return fail(format!("unknown service {service}"));
         };
@@ -210,6 +226,53 @@ impl MicroRouter {
             Ok(value) => value,
             Err(message) => fail(message),
         }
+    }
+}
+
+impl MicroRouter {
+    fn party_summary(&self, params: &Value) -> Result<Value, String> {
+        use prost::Message;
+        use rmpv::Value as Mp;
+
+        let request = ro3_proto::ezmsg::PartyQuerySummaryRequest::decode(
+            map_get(params, "partyQuerySummaryRequest")
+                .and_then(Mp::as_slice)
+                .unwrap_or(&[]),
+        )
+        .map_err(|_| "invalid PartyQuerySummaryRequest")?;
+        if request.party_type != 4 && request.party_type != 0 {
+            return Err("unsupported party type".into());
+        }
+        let start = request.start.max(0) as usize;
+        let size = request.size.clamp(0, 100) as usize;
+        let rooms = self.party.rooms.lock();
+        let mut ordered: Vec<_> = rooms.iter().collect();
+        ordered.sort_by(|a, b| b.0.cmp(a.0));
+        let summaries = ordered
+            .into_iter()
+            .skip(start)
+            .take(size)
+            .map(|(_, payload)| {
+                let summary = ro3_proto::romsg::BarRoomSummary::decode(payload.as_slice())
+                    .map_err(|_| "invalid room summary")?;
+                Ok(ro3_proto::ezmsg::PartySummary {
+                    game_summary_data: summary.encode_to_vec(),
+                    ..Default::default()
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let response = ro3_proto::ezmsg::PartyQuerySummaryResponse {
+            error: ro3_proto::ezmsg::PartyError::PartyOk as i32,
+            summary_list: summaries,
+        };
+        Ok(with_ret(
+            vec![(
+                key("partyQuerySummaryResponse"),
+                Mp::Binary(response.encode_to_vec()),
+            )],
+            true,
+            "",
+        ))
     }
 }
 

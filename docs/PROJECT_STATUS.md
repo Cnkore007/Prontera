@@ -1,6 +1,8 @@
 # 项目进度核对
 
-更新时间：2026-12-23。发布版本为 `v0.0.3`，核对对象为 `main`；v0.0.2 反馈中的公会扣费、队伍标记与 MVP 简报回归已修复。
+更新时间：2026-12-26。发布版本为 `v0.0.3`，核对对象为 `main`；v0.0.2 反馈中的公会扣费、队伍标记与 MVP 简报回归已修复。
+
+当前功能分支基于 `v0.0.3`，已补齐脚本化 ride/drive、companions、续关、raid trial 全目录、Tower/Valhalla/Realm/Training 与 Ilmata/ChaosCourt 脚本。
 
 本文件是当前进度快照；各切片的实现细节和审计历史保留在 `PARITY_UPDATE_*.md`、`CONTENT_GAP.md` 与 `SCRIPTED_GAPS.md` 中。
 
@@ -9,10 +11,23 @@
 ## 结论
 
 - v0.0.3 发布整理与 Issue #9 修复已合并到 `main`；本轮没有重置或覆盖既有功能改动。
-- 当前数据库 Schema 为 **v58**，工作区包含 12 个 crate，输出 `prontera-server` 与 `prontera-bot`。
-- 基础服务端链路、生活职业、Rift 权威运行时、Mock Battle 可用性壳、Guild Challenge/Whale/Melody 子集和 Boss 轮转均有自动化测试覆盖。
+- 当前数据库 Schema 为 **v70**，工作区包含 12 个 crate，输出 `prontera-server` 与 `prontera-bot`。
+- 基础服务端链路、生活职业、Rift 权威运行时、Mock Battle 战场、Survivor 核心流程、Guild Challenge/Whale/Melody 子集和 Boss 轮转均有自动化测试覆盖。
 - 脚本化 guides 路线已接入，`1000401 Maya's nest` 进入目录并通过实际准入测试。
 - 脚本化 cannon 已接入，`1000501 Airship` 进入目录；登炮、离炮、开火、飞船巡航、远程 AOI 与 10003 击杀进度均有自动化覆盖。
+- 脚本化 ride/drive 已接入，`1000301 Bobo and the Deniro` 进入目录；alone 路线、座位/3C/carry、驾驶区域采样、下车延迟与 `continuesTo=1000401` 均有自动化覆盖。
+- 脚本化 companions 已接入，`1022001 Payon Forest` 的友方 NPC 具备独立 AI、玩家优先索敌、击杀信用、Boss 范围命中与死亡不复活；真实客户端表现仍未验证。
+- Melody 30% Opening Movement 已接入：52 秒阶段、三轮红蓝音符、同色触碰移除、异色击退、剩余音符 30% 最大生命爆炸，以及场景/镜头/BGM 恢复、重连补发和 Boss 隐藏后重建。
+- Melody P2–P3 战斗内容已接入：普通轮转声刃、70% 水墙与 48.3% 漩涡、15% `6008100` 末段 Harp、Shadow/Almagia 生成与离场；弹体在 Almagia 离场后继续飞行，脚本单位不参与通关清怪或击杀奖励。inferred 几何与真实客户端表现仍未验证。
+- ChaosCourt 已接入三阶段权威脚本：70%/40% 血量地板、跨阈值跳阶段、Almagia/雕像、EffectData 预警时长与几何、按场种子随机选择、红蓝音符、Kun、灯光、音乐盒水柱、冲击波和脚本单位清理；上游 inferred 规则与真实客户端表现仍未验证。
+- Ilmata 剧情与拍卖已接入：3005/3006/3007 按成员发送并以剧情完成/60 秒超时门禁结果；Whale 大厅迁入作者落点，Kafra 确认后由客户端 30400 逐人进入下一阶段。v61 支持活动 125 拍卖发布、手动/固定价/代理竞价、预购与暂停恢复、批量操作、世界拍卖转移、dungeon 放弃/流拍分配、分红、个人历史和一次性绑定邮件发货。玩家上架是上游明确不注册的客户端契约，不是待补缺口；真实客户端与 inferred 规则仍未验证。
+- 普通副本与公会联赛拍卖生产链已接入：个人奖励与资格同事务、run ready/finalize 恢复、人数档与胜负档、持久参赛者/比赛日程、当前成员复核、未达标模板 1124 邮件及 schema v62 自愈。联赛当前为简化击杀积分，完整战斗赛制仍未移植。
+- raid trial 全目录已接入：16 个脚本、50 个 trial、12 种规则，包含占位、击杀、携带、牵引、连线、移动扫掠、旋转激光、引信、波次、冲锋与组合回放；重复调度、Boss 阶段、buff、AOI 与实例清理均有回归。
+- Tower/Valhalla/Realm/Training 已接入：楼层与宠物编队战斗、属性压制、首通奖励、Valhalla 挑战/祈祷、Realm 准备/共享复活/荣誉、Training 倒数/DPS/奖励；Schema v63 保存权威宠物名册，v64 保存 Training 结果并接入任务 210006。真实客户端表现仍未验证。
+- Tower/Valhalla 任务目标已接入：101007/101010 参与与胜利计数、101014/104008 最高楼层、334001 指定 Valhalla 层；任务进度与副本奖励同事务提交，并在登录和接取任务时补算历史通关状态。
+- 经济与角色社交切片已接入：礼物码、玩家市场、摊位、普通拍卖生产端、语音消息、酒馆与冒险团形成服务端闭环；Schema v65–v70 保存市场、外观/职业专精、通用宠物/图腾/Emblem/Paragon 和社交状态，冒险团仪式/召集/奖励与重开恢复有专项回归。
+- Mock Battle 战场子集已接入：40v40 整队平衡、准备/主战场/死亡决战、PvP/PvE 与助攻/Boss 血量计分、刷怪/物资、虚拟队伍、Madogear 座位/驾驶/技能/伤害/摧毁、30117/30132、原子结算与登录重放；官方客户端表现未验证。
+- Survivor 核心服务端闭环已接入：100 人/5 队、整队匹配、职业/选点、毒圈、物资与升级、死亡/掉落/免费复活/ID 卡/队友复活/放弃、排名/积分/段位、货币奖励、5003 同步、原子义务与登录重放；商店、Magic Dice/Adventure、完整 follow、观战和周任务仍待补。
 - 首章 `101000 → 102016` 的 24 个任务已形成服务端闭环并测试到首次转职；真实导出首章审计零错误，但仍有 3 个客户端追踪点和 2 个任务材料来源缺口，未宣称真实客户端完整跑通。
 - 已修复 v0.0.2 反馈中的公会创建不扣展示材料、队伍标记未接线和野外 MVP 简报缺失/无复活倒计时；相关协议与重连路径已补自动化覆盖。
 - “已实现”仅表示当前服务端与加密协议路径形成闭环，不等于完整上游 parity 或真实客户端显示兼容。
@@ -34,10 +49,14 @@
 | 新手首章 | 24 个任务服务端链已跑通到一转 | 真实导出缺 3 个追踪点与 2 个任务材料来源 |
 | 生活职业、锻造、采集、称号、活力药剂、魔法食物 | 已实现 | Type 35 因缺少 recipe 20054 保持排除，与上游一致 |
 | OnePiece / Rift | 权威公共地图与私有房间已实现 | 三客户端加密 Boss/奖励 E2E 仍待补 |
-| Mock Battle / Leisure Forty | 非可玩可用性壳 | 战场生成、PvP/PvE 计分、虚拟队伍、Madogear 与奖励未实现 |
-| Ilmata / Guild Challenge | 管理、单场景战斗、Whale 迁移与 Melody 90% Harp 已实现 | Melody 30% Opening Movement、声刃、水墙/漩涡、15% 末段、Shadow/Almagia、ChaosCourt、剧情/大厅与拍卖分红未完成 |
+| Mock Battle / Leisure Forty | 40v40 战场、PvP/PvE 计分、虚拟队伍、Madogear、原子奖励与恢复已实现当前子集 | 官方客户端回放、载具/技能/经济边界和上游 inferred 规则待校准 |
+| Survivor / Chicken | 核心匹配、职业/选点、毒圈、物资、复活、排名、积分与奖励已实现当前子集 | 商店、Magic Dice/Adventure、完整 follow、观战、周任务与官方客户端验证仍缺失 |
+| Ilmata / Guild Challenge | 管理、单/多场景战斗、Whale 迁移/鲸背、Melody 90%/30%/P2–P3、ChaosCourt、剧情/Kafra/大厅、活动/普通副本/联赛拍卖闭环已实现 | 联赛完整赛制、Event/GM 发布边界、通用邮件精确装备快照仍待补；玩家上架为上游明确禁止的客户端契约；真实客户端兼容未验证 |
+| 经济与角色社交 | 礼物码、市场、摊位、普通拍卖、语音、酒馆、冒险团及通用角色成长已实现当前子集 | 宠物跟随/战斗、图腾技能效果、Emblem 完整养成、坐骑属性与部分职业专精目标仍待补；真实客户端未验证 |
 | Boss 技能 | 普通轮转、show 时间轴、增益、召唤、地面物、预警、环带与位移子集已实现 | 仍使用 `HitEffect` 回退，完整 EffectData 表现未移植 |
-| 脚本化副本 | 12 个重建场景中 11 个进入目录；guides、cannon、飞船巡航与远程 AOI 已实现 | 1022001 在 companion 准入阶段关闭；1000301 仍等待 ride/drive 与续关 |
+| 技能净化 | Cleanse/Cleanse2、Antidote 与 Detoxify 已接入锁定、范围与治疗命中路径 | 覆盖指定类别及 +50/+79 副本、可驱散限制与 Detoxify 持续毒免疫；真实客户端表现未验证 |
+| 脚本化副本 | 12 个重建场景全部进入目录；guides、cannon、飞船巡航、远程 AOI、ride/drive、companions、续关与 16/50 raid trial 已实现 | 真实客户端 companion 战斗、raid 预警/移动/命中与 ride 手感未验证 |
+| 特殊副本 | Tower 楼层/宠物/首通、Valhalla 挑战/祈祷、Realm 准备/复活/荣誉、Training 倒数/DPS/奖励与 Tower/Valhalla 任务目标已实现 | 官方客户端完整流程未验证；Tower 其他玩法宠物与全客户端表现不在本切片内 |
 | 本地化与客户端数据 | 脚手架、校验和只读审计已完成 | 仓库不包含官方素材、导出数据、密钥或运行数据库 |
 
 更细的待办见 [CONTENT_GAP.md](CONTENT_GAP.md) 与 [SCRIPTED_GAPS.md](SCRIPTED_GAPS.md)。
@@ -46,17 +65,80 @@
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --workspace --locked` | 1103 passed，0 failed |
-| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过，零警告 |
+| `cargo test --workspace --locked -- --test-threads=1` | 1183 passed，0 failed |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过，零警告 |
 | `cargo fmt --all -- --check` | 通过 |
-| `cargo audit` | 通过；保留 5 条既有警告（1 条 unmaintained、4 条 yanked） |
+| `cargo audit` | 通过；5 条既有警告（chrono 未维护与 4 个 yanked 依赖） |
 | `for file in scripts/*.sh; do bash -n "$file"; done` | 通过 |
 | Markdown 本地链接与 `git diff --check` | 通过 |
 | `bash scripts/e2e.sh` | 通过，25 条 kill receipts；包含重启与崩溃恢复 |
 | `bash scripts/e2e-party.sh` | 通过，覆盖队伍标记同步与重连恢复 |
 | `bash scripts/e2e-guild.sh` | 通过，覆盖公会创建与扣费 |
+| `bash scripts/e2e-dungeons.sh` | 通过；私人副本、多人 Boss、共享实例与返回路径 |
+| `RUST_MIN_STACK=16777216 cargo test --workspace --locked -- --test-threads=1` | 1183 passed，0 failed；两条拍卖生产链与重连回归通过 |
 
 测试主要使用合成配置与加密协议机器人；真实客户端的完整显示和玩法兼容性仍需单独验证。
+
+## 本轮验证
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过，零警告 |
+| `cargo test --workspace --locked -- --test-threads=1` | 1177 passed，0 failed |
+| `cargo audit` | 通过；保留 5 条既有警告（1 条 unmaintained、4 条 yanked） |
+| `for file in scripts/*.sh; do bash -n "$file"; done` | 通过 |
+| `cargo build --locked --bin prontera-server --bin prontera-bot` | 通过 |
+| `bash scripts/e2e.sh` | 通过，25 条 kill receipts；包含重启与崩溃恢复 |
+| `bash scripts/e2e-dungeons.sh` | 通过；私人副本、多人 Boss、共享实例与返回路径 |
+| `bash scripts/e2e-party.sh` | 通过；队伍标记、聊天、Buff 与重连恢复 |
+| `bash scripts/e2e-guild.sh` | 通过；公会生命周期、邮件与之家 |
+| `git diff --check` | 通过 |
+
+## 本轮 raid 与特殊副本验证（2026-12-26）
+
+- 该切片完成时：`cargo fmt --all -- --check`、严格 Clippy、服务端/机器人构建、1,229 个串行 workspace 测试、四条加密 E2E、全部 Shell 语法检查与 `git diff --check` 均通过；主 E2E 核验 25 条 kill receipts。
+- Raid 专项覆盖 28 个用例：全目录解析、12 种规则、波次逐次生成/清理、激光预警启动与单次扫掠、引信提前/延后判定、冲锋冻结目标/导航截止、携带 buff 消费、Boss 范围破坏、组合回放与中断清理。
+- 特殊副本专项覆盖 15 个集成用例与 6 个纯函数用例：Tower 宠物编队/顺位补位/40% 支援/护盾吸收/清理、Valhalla 超时、Realm 队长与共享复活、Training 权威倒数、结果持久化/任务计数、重置、离场/并发结算与假人更新准入，以及 DPS/祈祷/动态难度和 Tower/Valhalla 结算与历史补算。
+- Schema v63 的宠物名册测试覆盖降级到 v62、重开、stale revision 与损坏数据；Schema v64 增加 Training 权威结果 BLOB；未修改 protobuf 字段。
+- 本轮仍只验证服务端与合成/加密协议路径；官方客户端表现和上游 **(inferred)** 规则不属于已验证结论。
+
+## 经济与角色社交收尾验证（2026-12-26）
+
+- 奖励实例化复用上游 `CharacterService.Awards`/`EquipmentAffixes` 的配置、背包页、堆叠与按实例生成规则；图腾/Emblem 不堆叠，装备缺配置失败关闭，背包满转邮件并保留快照。
+- 修复成长、酒馆和冒险团发奖使用旧货币快照覆盖新余额的问题；关系 revision CAS、奖励、邮件和经济 receipt 在同一事务提交。
+- 修复首次登录宠物/方案规范化重复递增 revision 的告警；角色上线只按加载到的 revision 提交一次规范化。
+- `cargo fmt --all -- --check`、严格 Clippy、`cargo build -p ro3-server -p ro3-bot --offline`、1,269 个串行 workspace 测试、四条加密 E2E、Shell 语法检查与 `git diff --check` 通过；主 E2E 核验 25 条 kill receipts。
+- 当前仍缺 Mock Battle 上游完整对齐、Survivor 商店/遭遇/观战/周任务、公会与领土后续，以及宠物跟随/战斗、图腾技能效果、Emblem 完整养成、坐骑属性、部分职业专精目标和普通拍卖专项客户端验证；未宣称经济与角色社交全部完成。
+
+Melody 战斗与剧情切片没有修改数据库 Schema 或 protobuf 字段；拍卖闭环将 Schema 升级为 v61。新增测试使用合成配置，仍未进行官方客户端实测。
+
+普通副本与联赛拍卖增量将 Schema 升级为 v62，未修改 protobuf 字段。
+
+## Mock Battle 与 Survivor 进度整理（2026-12-26）
+
+- Mock Battle 从可用性壳扩展为当前服务端战场子集：40v40 整队平衡、准备/主战场/死亡决战、PvP/PvE、助攻、Boss 血量、刷怪/物资、虚拟队伍、MMR/最近 20 场/统计、30117/30132 和原子恢复。Madogear 使用动态座位与配置入口，不再硬编码 seat 0，覆盖上车/换座/朝向/驾驶/技能/Buff/伤害/摧毁/清理。
+- Survivor 核心流程已接入：entry 2、场景 2240101、100 人/5 队配置、整队队列/人数通知/ready、选职业/选点、毒圈、物资箱、拾取/丢弃/装栏/使用/升级、死亡掉落、免费复活、ID 卡、队友复活、放弃、排名、82633、积分/段位和货币 7 奖励。
+- 结算使用 typed `TimedBattleState` 的 Chicken 字段，与 Mock Battle 共用原子义务路径；`DbChickenInfo` 通过 5003 同步。空 costs、货币成本、负积分、重复结算和重开恢复均有回归；未升级 Schema。
+- 明确保留：Survivor 商店、Magic Dice/Adventure、完整 follow、观战、周任务；Mock Battle 上游完整规则与真实客户端表现。不要把本切片写成两个玩法全部完成。
+
+最终验证：`cargo fmt --all -- --check`、严格 Clippy、`cargo build --locked --offline --bin prontera-server --bin prontera-bot` 与 `RUST_MIN_STACK=16777216 cargo test --workspace --locked --offline -- --test-threads=1` 通过，共 1,410 个测试（ro3-world 938、ro3-db 148、ro3-micro 59、ro3-data 91、ro3-bot 12、ro3-http 5、ro3-metrics 8、ro3-net 10、ro3-crypto 4、ro3-private-files 4、ro3-server 7）；`git diff --check` 通过。数据库保持 Schema v70。
+
+## Melody 剧情与拍卖闭环（2026-12-25）
+
+2026-12-26 上游复核（`0e45b365` / `v1.0.42`）发现活动 125 拍卖缺少普通副本与公会联赛生产者；Event 只有上游 trusted boundary、GM aid 而没有玩法生产者，通用邮件精确装备快照也未实现。活动 125 拍卖功能门禁、AUTO 上限幂等、查询/历史/COUNT/Get/PreStack、dungeon 邮件、全员放弃、World 转移和邮件退款已补齐；本轮继续接入普通副本与联赛拍卖生产链。这些结果不等于真实客户端验证，也不等于上游经济信封/会话所有权语义已对齐。
+
+本轮最终验证：`cargo fmt --all -- --check`、严格 Clippy、`cargo check --workspace --all-targets --locked`、服务端/机器人构建、1,187 个 workspace 测试和 `git diff --check` 全部通过。主、队伍、公会、副本四条加密 E2E 全部通过，主 E2E 核验 25 条 kill receipts。验证结果只覆盖当前改动，不覆盖上段列出的剩余生产链。
+
+普通副本与联赛拍卖补充验证：资格/个人奖励回滚、重复结算、空 finalize、实例 ID 与联赛 Outbox/1124 邮件重开、v62 自愈和两条世界发布路径均有专项回归。断线成员仍以当前在线实例成员为结算集合；完整联赛占点/夺旗/助攻/士气、Event/GM 发布边界和通用邮件精确装备快照仍未完成。
+
+本轮最终验证：格式检查、严格 Clippy、服务端/机器人构建、1,183 个串行 workspace 测试与 `git diff --check` 通过；主、队伍、公会、副本四条加密 E2E 通过，主 E2E 核验 25 条 kill receipts。默认并行测试会触发既有重连测试的线程栈上限，因此全量测试使用 16 MiB 测试线程栈并串行执行。
+
+- 最终验证：1,183 个 workspace 测试通过，严格 Clippy 零警告，格式检查、工作区检查与构建通过；主、队伍、公会、副本四条加密 E2E 全部通过，主 E2E 核验 25 条 kill receipts。拍卖专项覆盖 World 外部买家与参与者分红、dungeon 全员放弃随机分配、固定价自购断拍差价、代理退款、预购取消与绑定邮件重复领取保护。
+- 剧情、大厅和活动拍卖在既有冻结结算边界上接入；普通副本/联赛拍卖增量将 Schema 升级为 v62，未修改 protobuf 字段。
+- 新增开场/通关剧情门禁、超时放行、Whale 大厅去重、Kafra 后客户端逐人进入下一阶段、按冻结 attempt 身份发布且重复结算幂等、竞价 CAS、固定价/到期一次性发货、在线物品同步与重开迁移回归。
+- 自动代理竞价、预购/暂停恢复、批量操作、世界拍卖转移、dungeon 放弃与流拍随机分配、持久邮件和完整个人历史已补齐；旧冻结日志缺少奖励变体身份时不会反复尝试无效恢复。
+- 本切片自动化验证结果见下方“本轮验证”更新；合成配置与协议测试不等于官方客户端兼容认证。
 
 ## 本轮追平
 
@@ -67,6 +149,14 @@
 - 按上游 `RaidTrialsService.Cannon` 接入 CommonCannon：32702 UpperCannon、32703 QuitStatus、31102 技能授权、远程目标与冷却校验及普通战斗伤害。
 - 飞船保留远程 AOI 可见性，击杀通过 dungeon var 10003 更新 `[已击杀, 总数]`；步骤推进、死亡、离场、断线和实例清理会释放炮座与巡航状态。
 - `1000501` 已解锁；guides/cannon 新增 9 个自动化测试，覆盖数据解析、严格规则、远程 AOI、Maya/Airship 实际准入、炮座协议与飞船进度。
+- `1000301` 已解锁；新增路线几何、alone 清 buff/重显、Vehicle 座位/3C/carry、换座/朝向、驾驶区域采样、下车延迟、续关和清理测试。
+- `1022001` 已解锁；新增 companion 准入、AI/冷却/回位、AOI/不可选中、玩家优先索敌、击杀信用、怪物反击、死亡不复活与清理测试。
+- Nasha raid trial 已接入；新增目录/技能排除、Boss 生成入口、type-4 圈点、倒计时、AOI 重同步、成功/失败判定、中断与缺数据失败关闭测试。
+- raid trial 静态规则已扩展到 Maya、Osiris、Pharaoh、Orc Hero 与 Baphomet；新增动态坐标 actor placement、per-trial 重复调度、shelter 阴影几何、spread 标记去重与 mark buff 清理测试。
+- Melody 30% 新增阶段启动/重试/重启、三轮音符、红蓝形态、同色移除、异色击退、剩余爆炸、重连补发与 Boss 隐藏/重建回归测试。
+- Melody P2–P3 新增声刃五种几何、type-10 弹体移动/扫掠命中/每轮一次、水墙提前 Lope 与离场续飞、漩涡五脉冲与腾空回避、末段 Harp 行、Almagia 离场时间重试去重、Shadow 去重与通关/奖励隔离、阈值只触发一次和缺数据失败关闭回归测试。
+- ChaosCourt 新增场景单位、70%/40% 地板、跳阶段、最终阶段演出、预警数据、音符颜色伤害/触碰破坏/剩余爆炸、脚本单位伤害隔离与清理回归测试。
+- 技能净化按上游 `SkillCleanse` 规则接入：锁定、范围和治疗命中均移除匹配的负面 Buff，保留不可驱散控制与无关类别；Detoxify 清除不可驱散的毒类副本，并在 Buff 存续期间拒绝外部毒伤害。
 - 首章任务补齐根任务退役前置、type 18 自动接受、装备品质目标、提交材料原子扣除与严格后代职业转职判定；场景 `m_kTaskPoints` 并入地图点集和任务 NPC 距离校验。
 - 对导出中缺失几何的主线客户端剧情对话使用严格身份回退；审计区分客户端/服务器动作，UI 追踪动作与追踪点缺失仅保留告警，不再误判服务端不支持。
 
@@ -77,17 +167,18 @@
 - 移除模块级和函数级失效的 `dead_code` 抑制；清理后严格 Clippy 保持零警告。
 - 修正 README、路线图和 parity 文档中的 Schema 版本、失效链接、过期任务描述与断裂项目符号。
 
-本轮 guides/cannon 与首章任务增量没有修改数据库 Schema 或协议字段。
+ride/drive 与首章任务增量没有修改数据库 Schema 或 protobuf 字段；后续 Melody P2–P3 也未修改，剧情/活动拍卖切片将 Schema 升级为 v61，普通副本/联赛拍卖切片升级为 v62，Tower 宠物名册切片升级为 v63，Training 权威结果切片升级为 v64；当前经济/外观/成长/社交切片升级到 v70。
 
-按上游 113 个领域 Service 根等权统计，Prontera 当前为 18 个主路径覆盖、48 个部分覆盖、47 个缺失，粗粒度功能覆盖率约 37.2%。该指标只表示功能清单广度，不代表代码质量或客户端兼容率。
+2026-12-22 按上游 113 个领域 Service 根等权统计的历史快照为 20 个主路径覆盖、53 个部分覆盖、40 个缺失，粗粒度覆盖率约 41.2%。本轮新增 Mock Battle、Survivor、经济与角色社交实现后尚未重算该指标；它只表示历史功能清单广度，不代表当前完成率、代码质量或客户端兼容率。
 
 ## 后续优先
 
 1. 补齐首章真实客户端追踪点与任务材料来源，完成真机 walkthrough。
 2. 补 Rift 三客户端加密 Boss/奖励 E2E，验证多人 readiness、私有房间、结算与重启补发。
-3. 完成 Mock Battle 战场生成与计分，或继续明确维持非可玩壳。
-4. 按 `SCRIPTED_GAPS.md` 的 companions → ride/drive 顺序继续推进脚本副本。
-5. 对齐 Guild Challenge 最新增量：Melody 30% Opening Movement、声刃、水墙/漩涡与 ChaosCourt，再补剧情/大厅和拍卖分红。
+3. 对 Mock Battle 当前战场子集做官方客户端回放，并继续校准载具、技能、计分与经济边界。
+4. 对 Guild Challenge 拍卖闭环进行真实客户端验证；玩家上架保持关闭，与上游未注册客户端上架路由的契约一致。
+5. 对已完成的 raid trial 全目录与 Tower/Valhalla/Realm/Training 做官方客户端回放，优先验证预警、移动、命中与结算表现。
+6. 补齐 Survivor 商店、Magic Dice/Adventure、完整 follow、观战与周任务；继续补宠物跟随/战斗、图腾技能效果、Emblem 完整养成、坐骑属性与职业专精目标，再处理公会与领土。
 
 ## 结构债
 

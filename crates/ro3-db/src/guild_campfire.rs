@@ -202,6 +202,8 @@ mod tests {
             sort: i64::from(entry),
             expire_tm: 0,
             is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
             grid: 0,
             attrs: Default::default(),
             enchantments: Default::default(),

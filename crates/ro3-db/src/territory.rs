@@ -1483,6 +1483,8 @@ mod tests {
                 sort: 1,
                 expire_tm: 0,
                 is_locked: false,
+                bind_type: 0,
+                bind_expire: 0,
                 grid: 0,
                 attrs: Default::default(),
                 enchantments: Default::default(),

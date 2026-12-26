@@ -42,7 +42,7 @@ pub const TRIGGER_TASK_EVENT: u32 = 31214;
 pub const TASK_TRACK_TELEPORT: u32 = 30016;
 pub const FINISH_PYD_TASK: u32 = 31213;
 
-const TASK_RUNNING: i32 = 2;
+pub(crate) const TASK_RUNNING: i32 = 2;
 const TASK_FINISH: i32 = 3;
 const TASK_STATUS_DELIVERY: i32 = 4;
 const TARGET_DIALOG: i64 = 104001;
@@ -68,7 +68,14 @@ const TARGET_RESTRICT_USE: i64 = 106906;
 const TARGET_ONEPIECE_COUNT: i64 = 103049;
 const TARGET_VAULT_JOIN: i64 = 106907;
 const TARGET_GVE_JOIN: i64 = 103014;
+const TARGET_DUMMY_CHALLENGE: i64 = 210006;
+const TARGET_TOWER_JOIN: i64 = 101007;
+const TARGET_TOWER_WIN: i64 = 101010;
+const TARGET_TOWER_FLOOR: i64 = 101014;
+const TARGET_TOWER_FLOOR_REACHED: i64 = 104008;
+const TARGET_VALHALLA_LAYER: i64 = 334001;
 const TARGET_CONNECT_AFK: i64 = 106014;
+const TARGET_TAVERN_STAY: i64 = 106010;
 const ACTION_CONSUME_ITEM: i64 = 20;
 const ACTION_ENTER_CUT_SCENE: i64 = 621;
 const ERROR_TASK_MISSING: i32 = 100;
@@ -230,8 +237,9 @@ fn required(target: &[i64]) -> i64 {
         Some(TARGET_JOB_CHANGE | TARGET_TASK_DONE | TARGET_JOB_RANK) => 1,
         Some(TARGET_AFK_TIME) => target.get(1).copied().unwrap_or(0),
         Some(TARGET_RESTRICT_USE) => target.get(2).copied().unwrap_or(0),
-        Some(TARGET_CONNECT_AFK) => target.get(1).copied().unwrap_or(0),
+        Some(TARGET_CONNECT_AFK | TARGET_TAVERN_STAY) => target.get(1).copied().unwrap_or(0),
         Some(TARGET_PYD_DOWNLOAD) => 1,
+        Some(TARGET_VALHALLA_LAYER) => 1,
         Some(TARGET_COLLECT | TARGET_SUBMIT | TARGET_CLIENT_INTERACT) => {
             target.get(2).copied().unwrap_or(0)
         }
@@ -241,6 +249,13 @@ fn required(target: &[i64]) -> i64 {
 
 fn supported_target(target: &[i64]) -> bool {
     match target.first().copied() {
+        Some(
+            TARGET_TOWER_JOIN
+            | TARGET_TOWER_WIN
+            | TARGET_TOWER_FLOOR
+            | TARGET_TOWER_FLOOR_REACHED
+            | TARGET_VALHALLA_LAYER,
+        ) => target.len() == 2 && target[1] > 0,
         Some(TARGET_EQUIPMENT_QUALITY) => target.len() == 3 && target[1] >= 0 && target[2] > 0,
         Some(
             TARGET_DIALOG
@@ -263,12 +278,57 @@ fn supported_target(target: &[i64]) -> bool {
             | TARGET_AFK_TIME
             | TARGET_RESTRICT_USE
             | TARGET_CONNECT_AFK
+            | TARGET_TAVERN_STAY
             | TARGET_ONEPIECE_COUNT
             | TARGET_VAULT_JOIN
-            | TARGET_GVE_JOIN,
+            | TARGET_GVE_JOIN
+            | TARGET_DUMMY_CHALLENGE,
         ) => true,
         _ => false,
     }
+}
+
+pub(crate) fn advance_tavern_stay(
+    book: &mut DbTaskInfo,
+    defs: &HashMap<i64, TaskDef>,
+    seconds: i64,
+) -> Vec<TaskInfo> {
+    let mut changed = Vec::new();
+    if seconds <= 0 {
+        return changed;
+    }
+    for info in book.infos.values_mut() {
+        if info.status != TASK_RUNNING {
+            continue;
+        }
+        let Some(def) = defs.get(&info.task_id) else {
+            continue;
+        };
+        let mut advanced = false;
+        for (index, target) in def.targets.iter().enumerate() {
+            if index >= info.complete_num.len() || target.first() != Some(&TARGET_TAVERN_STAY) {
+                continue;
+            }
+            let needed = required(target);
+            if needed <= 0 || info.complete_num[index] >= needed {
+                continue;
+            }
+            info.complete_num[index] = info.complete_num[index].saturating_add(seconds).min(needed);
+            advanced = true;
+        }
+        if advanced {
+            if !def.targets.is_empty()
+                && def.targets.iter().all(|target| supported_target(target))
+                && def.targets.iter().enumerate().all(|(index, target)| {
+                    info.complete_num.get(index).copied().unwrap_or(0) >= required(target)
+                })
+            {
+                info.status = TASK_FINISH;
+            }
+            changed.push(info.clone());
+        }
+    }
+    changed
 }
 
 fn kill_target_matches(target: &[i64], npc_id: i32, scene: i64) -> bool {
@@ -348,6 +408,110 @@ pub(crate) fn advance_guild_challenge_participation(
             }
             info.complete_num[index] = (info.complete_num[index] + 1).min(needed);
             advanced = true;
+        }
+        if advanced {
+            if !def.targets.is_empty()
+                && def.targets.iter().all(|target| supported_target(target))
+                && def.targets.iter().enumerate().all(|(index, target)| {
+                    info.complete_num.get(index).copied().unwrap_or(0) >= required(target)
+                })
+            {
+                info.status = TASK_FINISH;
+            }
+            changed.push(info.clone());
+        }
+    }
+    changed
+}
+
+pub(crate) fn advance_training_challenge(
+    book: &mut DbTaskInfo,
+    defs: &HashMap<i64, TaskDef>,
+) -> Vec<TaskInfo> {
+    let mut changed = Vec::new();
+    for info in book.infos.values_mut() {
+        if info.status != TASK_RUNNING {
+            continue;
+        }
+        let Some(def) = defs.get(&info.task_id) else {
+            continue;
+        };
+        let mut advanced = false;
+        for (index, target) in def.targets.iter().enumerate() {
+            if index >= info.complete_num.len()
+                || target.len() != 2
+                || target[0] != TARGET_DUMMY_CHALLENGE
+            {
+                continue;
+            }
+            let needed = required(target);
+            if needed <= 0 || info.complete_num[index] >= needed {
+                continue;
+            }
+            info.complete_num[index] = (info.complete_num[index] + 1).min(needed);
+            advanced = true;
+        }
+        if advanced {
+            if !def.targets.is_empty()
+                && def.targets.iter().all(|target| supported_target(target))
+                && def.targets.iter().enumerate().all(|(index, target)| {
+                    info.complete_num.get(index).copied().unwrap_or(0) >= required(target)
+                })
+            {
+                info.status = TASK_FINISH;
+            }
+            changed.push(info.clone());
+        }
+    }
+    changed
+}
+
+fn cleared_tower_floor(data: &ro3_data::GameData, state: &crate::dungeons::DungeonState) -> i64 {
+    data.row("PetFloorConfig", state.tower.layer_config_id)
+        .map_or(0, |row| ro3_data::int(row, "_iFloor"))
+}
+
+/// Applies committed Tower/Valhalla state and, for Tower, one settled attempt.
+/// `tower_settlement` is `Some(true)` for a win and `Some(false)` for a loss.
+pub(crate) fn advance_special_dungeon_tasks(
+    data: &ro3_data::GameData,
+    defs: &HashMap<i64, TaskDef>,
+    book: &mut DbTaskInfo,
+    state: &crate::dungeons::DungeonState,
+    tower_settlement: Option<bool>,
+) -> Vec<TaskInfo> {
+    let tower_floor = cleared_tower_floor(data, state);
+    let mut changed = Vec::new();
+    for info in book.infos.values_mut() {
+        if info.status != TASK_RUNNING {
+            continue;
+        }
+        let Some(def) = defs.get(&info.task_id) else {
+            continue;
+        };
+        let mut advanced = false;
+        for (index, target) in def.targets.iter().enumerate() {
+            if index >= info.complete_num.len() || !supported_target(target) {
+                continue;
+            }
+            let needed = required(target);
+            let current = info.complete_num[index];
+            let value = match target[0] {
+                TARGET_TOWER_JOIN if tower_settlement.is_some() => current.saturating_add(1),
+                TARGET_TOWER_WIN if tower_settlement == Some(true) => current.saturating_add(1),
+                TARGET_TOWER_FLOOR | TARGET_TOWER_FLOOR_REACHED => tower_floor,
+                TARGET_VALHALLA_LAYER
+                    if data.row("HeroicSpiritLayerConfig", target[1]).is_some() =>
+                {
+                    i64::from(state.valhalla.finished_challenges.contains(&target[1]))
+                }
+                _ => current,
+            }
+            .min(needed);
+            if value > current {
+                info.complete_num[index] = value;
+                advanced = true;
+            }
         }
         if advanced {
             if !def.targets.is_empty()
@@ -1070,12 +1234,14 @@ fn replace_bag(
     conn.execute("DELETE FROM item WHERE role_id = ?1", [role])?;
     for item in items {
         conn.execute(
-            "INSERT INTO item(role_id,guid,entry,stack,pack,sort,expire_tm,is_locked,grid,attrs,enchantments)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            "INSERT INTO item(role_id,guid,entry,stack,pack,sort,expire_tm,is_locked,grid,attrs,enchantments,
+                              bind_type,bind_expire)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             rusqlite::params![role, item.guid, item.entry, item.stack, item.pack, item.sort,
                 item.expire_tm, item.is_locked, item.grid,
                 serde_json::to_string(&item.attrs).unwrap(),
-                serde_json::to_string(&item.enchantments).unwrap()],
+                serde_json::to_string(&item.enchantments).unwrap(),
+                item.bind_type, item.bind_expire],
         )?;
     }
     conn.execute("DELETE FROM currency WHERE role_id = ?1", [role])?;
@@ -1316,6 +1482,74 @@ pub fn is_task_message(msg_id: u32) -> bool {
 }
 
 impl LoopState {
+    /// Reconciles quests accepted after a special dungeon was already cleared.
+    pub(crate) async fn refresh_special_dungeon_tasks(&mut self, session_id: u64) {
+        if !self.world_data.data().has_table("TaskConfig") {
+            return;
+        }
+        if !self.task_index.defs.values().any(|def| {
+            def.targets.iter().any(|target| {
+                matches!(
+                    target.first().copied(),
+                    Some(
+                        TARGET_TOWER_JOIN
+                            | TARGET_TOWER_WIN
+                            | TARGET_TOWER_FLOOR
+                            | TARGET_TOWER_FLOOR_REACHED
+                            | TARGET_VALHALLA_LAYER
+                    )
+                )
+            })
+        }) {
+            return;
+        }
+        let Some(role_id) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+            .map(|role| role.row.id)
+        else {
+            return;
+        };
+        let (raw, task) = tokio::join!(
+            self.roles.load_dungeon_state(role_id),
+            load_task_book(self, role_id)
+        );
+        let Ok(Some(raw)) = raw else {
+            return;
+        };
+        let state = match crate::dungeons::DungeonState::decode(&raw) {
+            Ok(state) => state,
+            Err(error) => {
+                warn!(role = role_id, %error, "special dungeon task refresh found corrupt state");
+                return;
+            }
+        };
+        let Ok((mut book, expected)) = task else {
+            return;
+        };
+        let changed = advance_special_dungeon_tasks(
+            self.world_data.data(),
+            &self.task_index.defs,
+            &mut book,
+            &state,
+            None,
+        );
+        if changed.is_empty() {
+            return;
+        }
+        let bytes = book.encode_to_vec();
+        if let Err(error) = save_task_book(self.roles.db(), role_id, expected, bytes.clone()).await
+        {
+            warn!(role = role_id, %error, "special dungeon task refresh save failed");
+            return;
+        }
+        self.store_task(session_id, book, Some(bytes));
+        self.send_task_increment(session_id, changed, Vec::new());
+        self.send_function_sync(session_id);
+        self.request_task_settle(session_id);
+    }
+
     pub(crate) async fn handle_task_message(
         &mut self,
         session_id: u64,
@@ -1921,7 +2155,7 @@ impl LoopState {
         );
     }
 
-    async fn commit_task_state(
+    pub(crate) async fn commit_task_state(
         &mut self,
         session_id: u64,
         book: DbTaskInfo,
@@ -2400,6 +2634,7 @@ impl LoopState {
         }
         let info = book.infos[&req.id].clone();
         self.store_task(session_id, book, Some(bytes));
+        self.refresh_special_dungeon_tasks(session_id).await;
         self.request_task_settle(session_id);
         self.send_game(
             session_id,
@@ -2700,6 +2935,20 @@ impl LoopState {
                 self.task_delivery_error(session_id, automatic, ERROR_UNKNOWN, one.id);
                 continue;
             }
+            if def.task_type == 23 {
+                let bond_points = ordinary
+                    .iter()
+                    .filter(|(entry, _)| *entry == i64::from(crate::adventure_group::BOND_POINTS))
+                    .map(|(_, count)| *count)
+                    .sum();
+                crate::adventure_group::task_delivered(
+                    self,
+                    role_id,
+                    def.task_type,
+                    &[(crate::adventure_group::BOND_POINTS, bond_points)],
+                )
+                .await;
+            }
             if let Some(live) = self
                 .sessions
                 .get_mut(&session_id)
@@ -2843,6 +3092,7 @@ mod tests {
             )]),
             task_npc_points: HashMap::new(),
             monster_points: Default::default(),
+            scripted_monster_points: Default::default(),
             off_ground_points: Vec::new(),
             spawn_groups: Vec::new(),
             scene_groups: Default::default(),
@@ -2851,6 +3101,7 @@ mod tests {
             guide_routes: Vec::new(),
             guide_paths: HashMap::new(),
             patrol_paths: HashMap::new(),
+            air_walls: HashMap::new(),
         }
     }
 
@@ -3193,6 +3444,97 @@ mod tests {
         assert_eq!(advance_use_targets(&mut book, &defs, 501, 2).len(), 1);
         assert_eq!(book.infos[&7].complete_num, vec![3]);
         assert_eq!(book.infos[&7].status, TASK_FINISH);
+    }
+
+    #[test]
+    fn tower_targets_use_cleared_floor_and_settled_attempts() {
+        let data = data(json!({
+            "TaskConfig": {
+                "1":{"_iTaskID":1,"_kProgressTarget":[[101007,1]]},
+                "2":{"_iTaskID":2,"_kProgressTarget":[[101010,2]]},
+                "3":{"_iTaskID":3,"_kProgressTarget":[[101014,3]]},
+                "4":{"_iTaskID":4,"_kProgressTarget":[[104008,3]]}
+            },
+            "PetFloorConfig": {"7":{"_iID":7,"_iFloor":3}}
+        }));
+        let defs = TaskIndex::new(&data).defs;
+        let mut state = crate::dungeons::DungeonState::default();
+        state.tower.layer_config_id = 7;
+        let mut book = DbTaskInfo::default();
+        for id in 1..=4 {
+            book.infos.insert(
+                id,
+                TaskInfo {
+                    task_id: id,
+                    status: TASK_RUNNING,
+                    complete_num: vec![0],
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            advance_special_dungeon_tasks(&data, &defs, &mut book, &state, None).len(),
+            2
+        );
+        assert_eq!(book.infos[&1].complete_num, vec![0]);
+        assert_eq!(book.infos[&2].complete_num, vec![0]);
+        assert_eq!(book.infos[&3].status, TASK_FINISH);
+        assert_eq!(book.infos[&4].status, TASK_FINISH);
+        assert_eq!(
+            advance_special_dungeon_tasks(&data, &defs, &mut book, &state, Some(false)).len(),
+            1
+        );
+        assert_eq!(book.infos[&1].status, TASK_FINISH);
+        assert_eq!(book.infos[&2].complete_num, vec![0]);
+        assert_eq!(
+            advance_special_dungeon_tasks(&data, &defs, &mut book, &state, Some(true)).len(),
+            1
+        );
+        assert_eq!(book.infos[&2].complete_num, vec![1]);
+        assert_eq!(
+            advance_special_dungeon_tasks(&data, &defs, &mut book, &state, Some(true)).len(),
+            1
+        );
+        assert_eq!(book.infos[&2].status, TASK_FINISH);
+        assert!(
+            advance_special_dungeon_tasks(&data, &defs, &mut book, &state, Some(true)).is_empty()
+        );
+    }
+
+    #[test]
+    fn valhalla_targets_require_the_configured_cleared_layer() {
+        let data = data(json!({
+            "TaskConfig": {
+                "7":{"_iTaskID":7,"_kProgressTarget":[[334001,100002]]},
+                "8":{"_iTaskID":8,"_kProgressTarget":[[334001,999]]}
+            },
+            "HeroicSpiritLayerConfig": {
+                "100001":{"_iID":100001},
+                "100002":{"_iID":100002}
+            }
+        }));
+        let defs = TaskIndex::new(&data).defs;
+        let mut state = crate::dungeons::DungeonState::default();
+        state.valhalla.finished_challenges.insert(100001);
+        let mut book = DbTaskInfo::default();
+        for id in [7, 8] {
+            book.infos.insert(
+                id,
+                TaskInfo {
+                    task_id: id,
+                    status: TASK_RUNNING,
+                    complete_num: vec![0],
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(advance_special_dungeon_tasks(&data, &defs, &mut book, &state, None).is_empty());
+        state.valhalla.finished_challenges.insert(100002);
+        let changed = advance_special_dungeon_tasks(&data, &defs, &mut book, &state, None);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(book.infos[&7].status, TASK_FINISH);
+        assert_eq!(book.infos[&8].complete_num, vec![0]);
+        assert_eq!(book.infos[&8].status, TASK_RUNNING);
     }
 
     #[test]

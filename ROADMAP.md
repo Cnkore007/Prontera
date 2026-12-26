@@ -26,6 +26,16 @@
 - 接入仓库安全与维护工作流：CI、Dependabot、依赖审计和 Secret Scanning。
 - workspace 测试达到 1103 个；格式、Clippy、依赖审计、主 E2E、队伍 E2E 与公会 E2E 均通过。
 
+## v0.0.4（已完成）
+
+- 脚本化副本目录达到 **12/12**（补齐 `1022001` 同伴 AI、`1000301` 骑乘/驾驶与续关），并接入技能净化（`Cleanse` / `Cleanse2`、`Antidote`、`Detoxify`）。
+- 完整接入 Raid trial 全目录（16 脚本 / 50 trial / 12 规则）、Ilmata/Guild Challenge（Melody P2–P3 & 30% Opening Movement、ChaosCourt 三阶段、剧情与持久拍卖）。
+- 接入 Tower（楼层/宠物编队战斗）、Valhalla、Realm、Training、**Mock Battle 40v40 战场**与 **Survivor 百人逃杀**服务端核心闭环。
+- 接入礼物码、玩家市场、摆摊、普通副本/联赛拍卖生产链、外观与职业专精、通用宠物/图腾/Emblem/Paragon、酒馆、冒险团与语音消息，数据库 Schema 升级至 **v70**。
+- 许可证选项由 MIT 更新为 MITNC-1.0（双许可：`GPL-3.0-or-later OR MITNC-1.0`）。
+- 落地五路并行跨端 CI（含 `macos-15` / `windows-latest`）、打 Tag 自动发布 **Linux `x86_64` / macOS `aarch64` / Windows `x86_64`** 三端发行包与每周云端 E2E 回归，并修复 Windows 下 `ro3-private-files` 编译问题。
+- 全面刷新并美化 `README.md`、`CHANGELOG.md` 与 `ROADMAP.md`。
+
 ## 后续里程碑
 
 ### 稳定性与可观测性
@@ -42,6 +52,5 @@
 
 ### 工程化与发布
 
-- 增加多平台构建与 Release 自动化流程（Linux `x86_64` / macOS `arm64` / Windows `x86_64`）。
 - 完善配置校验与启动自检错误信息。
 - 完善运维文档、备份恢复流程与数据库迁移回归测试。

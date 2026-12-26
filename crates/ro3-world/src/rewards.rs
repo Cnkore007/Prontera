@@ -57,6 +57,21 @@ pub fn exp_pool(data: &GameData, npc_id: i64, context: KillContext, rng: &mut im
     roll(data, npc_id, context, rng).exp
 }
 
+/// Rolls an award module's explicit DropPools, without monster EXP correction or
+/// party sharing (`RewardService.RollPoolBound`).
+pub fn roll_pools(
+    data: &GameData,
+    pools: &[i64],
+    context: KillContext,
+    rng: &mut impl Rng,
+) -> Vec<(i64, i64)> {
+    let mut items = Vec::new();
+    for pool in pools {
+        roll_pool(data, *pool, context, 10_000, rng, &mut items);
+    }
+    items
+}
+
 /// Everything a kill rolls: the Base EXP pool and the item drops.
 pub fn roll(data: &GameData, npc_id: i64, context: KillContext, rng: &mut impl Rng) -> DropRoll {
     roll_with_rates(data, npc_id, context, 10_000, 10_000, rng)

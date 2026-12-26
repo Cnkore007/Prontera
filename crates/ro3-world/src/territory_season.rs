@@ -2756,7 +2756,8 @@ type GloryBag = (Vec<ro3_db::ItemRow>, Vec<(i32, i64)>);
 
 fn load_glory_bag(conn: &rusqlite::Connection, role_id: i64) -> Result<GloryBag, ro3_db::DbError> {
     let mut statement = conn.prepare(
-        "SELECT guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments
+        "SELECT guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments,
+                bind_type, bind_expire
          FROM item WHERE role_id = ?1 ORDER BY pack, sort, guid",
     )?;
     let items = statement
@@ -2769,6 +2770,8 @@ fn load_glory_bag(conn: &rusqlite::Connection, role_id: i64) -> Result<GloryBag,
                 sort: row.get(4)?,
                 expire_tm: row.get(5)?,
                 is_locked: row.get(6)?,
+                bind_type: row.get(10)?,
+                bind_expire: row.get(11)?,
                 grid: row.get(7)?,
                 attrs: row
                     .get::<_, Option<String>>(8)?
@@ -2800,8 +2803,9 @@ fn replace_glory_bag(
     for item in items {
         conn.execute(
             "INSERT INTO item
-             (role_id, guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             (role_id, guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments,
+              bind_type, bind_expire)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             rusqlite::params![
                 role_id,
                 item.guid,
@@ -2814,6 +2818,8 @@ fn replace_glory_bag(
                 item.grid,
                 serde_json::to_string(&item.attrs).unwrap(),
                 serde_json::to_string(&item.enchantments).unwrap(),
+                item.bind_type,
+                item.bind_expire,
             ],
         )?;
     }

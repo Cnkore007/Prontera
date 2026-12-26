@@ -1283,8 +1283,9 @@ fn commit_escort_reward_in(
     for item in &reward.items {
         conn.execute(
             "INSERT INTO item
-             (role_id, guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             (role_id, guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments,
+              bind_type, bind_expire)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             rusqlite::params![
                 role_id,
                 item.guid,
@@ -1301,6 +1302,8 @@ fn commit_escort_reward_in(
                 serde_json::to_string(&item.enchantments).map_err(|error| {
                     ro3_db::DbError::Commit(format!("escort item enchantments: {error}"))
                 })?,
+                item.bind_type,
+                item.bind_expire,
             ],
         )?;
     }
@@ -6082,6 +6085,8 @@ mod tests {
             currency: Vec::new(),
             item_use_times: Default::default(),
             shop: Default::default(),
+            appearance: Default::default(),
+            growth: Default::default(),
             task_book: None,
             item_cds: Default::default(),
             item_group_cds: Default::default(),

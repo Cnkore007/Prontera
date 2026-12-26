@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::body::to_bytes;
+use axum::extract::Request;
 use axum::extract::{ConnectInfo, Form, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -25,7 +27,9 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use ro3_db::{AccountStore, LoginOutcome};
+use ro3_db::{
+    AccountStore, CreateGiftCodes, CreateGiftCodesResult, GiftCodeStore, LoginOutcome, RoleStore,
+};
 
 #[derive(Debug, Clone)]
 pub struct HttpConfig {
@@ -77,6 +81,11 @@ pub struct HttpState {
     pub limiter: Arc<RateLimiter>,
     pub metrics: Arc<dyn Fn() -> serde_json::Value + Send + Sync>,
     pub system_mail: Option<Arc<dyn SystemMailSender>>,
+    pub gift_codes: Arc<GiftCodeStore>,
+    pub roles: Arc<RoleStore>,
+    pub game_data: Arc<ro3_data::GameData>,
+    pub gift_account_limiter: Arc<AccountRateLimiter>,
+    pub gift_ip_limiter: Arc<RateLimiter>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -112,13 +121,32 @@ impl HttpState {
         let limiter = Arc::new(RateLimiter::new(config.login_attempts_per_minute));
         Self {
             config,
-            accounts,
+            accounts: accounts.clone(),
             gate_public_pem,
             online,
             limiter,
             metrics,
             system_mail: None,
+            gift_codes: Arc::new(GiftCodeStore::new(accounts.db().clone())),
+            roles: Arc::new(RoleStore::new(accounts.db().clone(), 6)),
+            game_data: Arc::new(ro3_data::GameData::load(std::env::temp_dir())),
+            gift_account_limiter: Arc::new(AccountRateLimiter::new(10)),
+            gift_ip_limiter: Arc::new(RateLimiter::new(10)),
         }
+    }
+
+    pub fn with_gift_codes(
+        mut self,
+        gift_codes: Arc<GiftCodeStore>,
+        roles: Arc<RoleStore>,
+        game_data: Arc<ro3_data::GameData>,
+        gift_account_limiter: Arc<AccountRateLimiter>,
+    ) -> Self {
+        self.gift_codes = gift_codes;
+        self.roles = roles;
+        self.game_data = game_data;
+        self.gift_account_limiter = gift_account_limiter;
+        self
     }
 
     pub fn with_system_mail_sender(mut self, sender: Arc<dyn SystemMailSender>) -> Self {
@@ -136,7 +164,305 @@ pub fn router(state: HttpState) -> Router {
         .route("/prontera/metrics", get(metrics))
         .route("/prontera/online", get(online_players))
         .route("/prontera/mail/system", post(system_mail))
+        .route("/gift-card/use/v2", post(gift_card_use))
+        .route("/prontera/gift-codes", post(create_gift_codes))
+        .route("/prontera/gift-codes/disable", post(disable_gift_code))
         .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct GiftCardRequest {
+    account_id: Option<String>,
+    account_token: Option<String>,
+    role_id: Option<String>,
+    gift_card_code: Option<String>,
+}
+
+#[derive(Serialize)]
+struct GiftCardAnswer {
+    code: i32,
+    message: String,
+}
+
+fn gift_answer(code: i32) -> GiftCardAnswer {
+    GiftCardAnswer {
+        code,
+        message: match code {
+            1959 => "Redeemed. The rewards were sent to your mailbox.",
+            1961 => "Invalid request.",
+            1962 => "Your login is no longer valid. Please log in again.",
+            1963 => "This character does not belong to your account.",
+            1964 => "Invalid code.",
+            1965 => "This code is no longer active.",
+            1966 => "This code is not active yet.",
+            1967 => "This code has expired.",
+            1968 => "This code has been fully redeemed.",
+            1969 => "You have already redeemed this code.",
+            1970 => "This code cannot be redeemed right now.",
+            1971 => "Too many attempts. Please try again in a minute.",
+            _ => "The code could not be redeemed. Please try again later.",
+        }
+        .to_owned(),
+    }
+}
+
+fn gift_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+async fn read_gift_request(request: Request) -> Option<GiftCardRequest> {
+    let bytes = to_bytes(request.into_body(), 8192).await.ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    Some(GiftCardRequest {
+        account_id: value.get("account_id").and_then(gift_text),
+        account_token: value.get("account_token").and_then(gift_text),
+        role_id: value.get("role_id").and_then(gift_text),
+        gift_card_code: value.get("gift_card_code").and_then(gift_text),
+    })
+}
+
+async fn gift_card_use(
+    State(state): State<HttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Json<GiftCardAnswer> {
+    if !state.gift_ip_limiter.allow(client_address(peer)) {
+        return Json(gift_answer(1971));
+    }
+    let Some(request) = read_gift_request(request).await else {
+        return Json(gift_answer(1961));
+    };
+    let Some(account_id) = request.account_id.as_deref() else {
+        return Json(gift_answer(1962));
+    };
+    let Some(account_token) = request.account_token.as_deref() else {
+        return Json(gift_answer(1962));
+    };
+    let account = match state.accounts.resolve_token("engine", account_token).await {
+        Ok(Some(account)) if account == account_id => account,
+        _ => return Json(gift_answer(1962)),
+    };
+    if !state.gift_account_limiter.allow(&account) {
+        return Json(gift_answer(1971));
+    }
+    let role_id = request
+        .role_id
+        .as_deref()
+        .and_then(|value| value.parse::<i64>().ok());
+    let Some(role_id) = role_id.filter(|value| *value > 0) else {
+        return Json(gift_answer(1963));
+    };
+    let owned = match state.roles.get(role_id).await {
+        Ok(Some(role)) => role.account == account,
+        _ => false,
+    };
+    if !owned {
+        return Json(gift_answer(1963));
+    }
+    let Some(code) = request
+        .gift_card_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|code| !code.is_empty() && code.len() <= 64)
+    else {
+        return Json(gift_answer(1964));
+    };
+    let Some(saved) = state.gift_codes.read(code, &account).await.ok().flatten() else {
+        return Json(gift_answer(1964));
+    };
+    let now = unix_now();
+    if let Some(refusal) = saved.refusal(now) {
+        return Json(gift_answer(refusal));
+    }
+    let Some(attachments) = parse_gift_items(state.game_data.as_ref(), &saved.items) else {
+        return Json(gift_answer(1970));
+    };
+    let result = state
+        .gift_codes
+        .redeem(
+            code,
+            &account,
+            role_id,
+            now,
+            move |conn, redeemed, source_key| {
+                ro3_db::gift_codes::write_gift_mail(
+                    conn,
+                    role_id,
+                    now,
+                    &redeemed.code,
+                    source_key,
+                    attachments,
+                )
+                .map_err(|error| error.to_string())
+            },
+        )
+        .await;
+    match result {
+        Ok(Ok(_)) => {
+            tracing::info!(%account, role_id, code, "gift code redeemed");
+            Json(gift_answer(1959))
+        }
+        Ok(Err(code)) => Json(gift_answer(code)),
+        Err(error) => {
+            tracing::error!(%error, "gift code redemption failed");
+            Json(gift_answer(1972))
+        }
+    }
+}
+
+fn parse_gift_items(
+    data: &ro3_data::GameData,
+    raw: &str,
+) -> Option<Vec<ro3_db::mailbox::MailAttachment>> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let rows = value.as_array()?;
+    if rows.is_empty() {
+        return None;
+    }
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let pair = row.as_array()?;
+        if pair.len() != 2 {
+            return None;
+        }
+        let entry = i32::try_from(pair[0].as_i64()?).ok()?;
+        let count = pair[1].as_i64()?;
+        if entry <= 0
+            || count <= 0
+            || count > i64::from(i32::MAX)
+            || data.row("ItemConfig", i64::from(entry)).is_none()
+        {
+            return None;
+        }
+        items.push(ro3_db::mailbox::MailAttachment { entry, count });
+    }
+    Some(items)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Deserialize)]
+struct DisableGiftCode {
+    code: String,
+    disabled: bool,
+}
+
+async fn create_gift_codes(
+    State(state): State<HttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    request: Result<Json<CreateGiftCodes>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if !operator_allowed(&state, peer, &headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Json(request) = match request {
+        Ok(request) => request,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let actor = headers
+        .get("x-prontera-operator")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("operator");
+    match state.gift_codes.create(actor, request, unix_now()).await {
+        Ok(CreateGiftCodesResult::Created(codes)) => {
+            Json(json!({ "code": 0, "codes": codes })).into_response()
+        }
+        Ok(CreateGiftCodesResult::Invalid) => Json(json!({ "code": 1961 })).into_response(),
+        Ok(CreateGiftCodesResult::Duplicate) => Json(json!({ "code": 1964 })).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "gift code creation failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn disable_gift_code(
+    State(state): State<HttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    request: Result<Json<DisableGiftCode>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if !operator_allowed(&state, peer, &headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Json(request) = match request {
+        Ok(request) => request,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let actor = headers
+        .get("x-prontera-operator")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("operator");
+    match state
+        .gift_codes
+        .set_disabled(actor, &request.code, request.disabled, unix_now())
+        .await
+    {
+        Ok(Some(disabled)) => Json(json!({ "code": 0, "disabled": disabled })).into_response(),
+        Ok(None) => Json(json!({ "code": 1964 })).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "gift code update failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+pub struct AccountRateLimiter {
+    per_minute: u32,
+    windows: Mutex<HashMap<String, (Instant, u32)>>,
+}
+
+impl AccountRateLimiter {
+    pub fn new(per_minute: u32) -> Self {
+        Self {
+            per_minute: per_minute.max(1),
+            windows: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn allow(&self, account: &str) -> bool {
+        self.allow_at(account, Instant::now())
+    }
+
+    fn allow_at(&self, account: &str, now: Instant) -> bool {
+        let mut windows = self.windows.lock();
+        if windows.len() >= MAX_WINDOWS && !windows.contains_key(account) {
+            windows.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
+            if windows.len() >= MAX_WINDOWS {
+                let oldest = windows
+                    .iter()
+                    .min_by(|(left, left_window), (right, right_window)| {
+                        left_window
+                            .0
+                            .cmp(&right_window.0)
+                            .then_with(|| left.cmp(right))
+                    })
+                    .map(|(account, _)| account.clone());
+                if let Some(oldest) = oldest {
+                    windows.remove(&oldest);
+                }
+            }
+        }
+        let entry = windows.entry(account.to_owned()).or_insert((now, 0));
+        if now.duration_since(entry.0) >= Duration::from_secs(60) {
+            *entry = (now, 0);
+        }
+        if entry.1 >= self.per_minute {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
 }
 
 #[derive(Deserialize)]
@@ -419,6 +745,176 @@ pub fn test_peer() -> SocketAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct GiftFixture {
+        _root: std::path::PathBuf,
+        state: HttpState,
+        token: String,
+        role_id: i64,
+    }
+
+    impl GiftFixture {
+        async fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "ro3-http-gift-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(root.join("config")).unwrap();
+            std::fs::write(
+                root.join("config/ItemConfig.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "501": {"_iID": 501, "_iType": 2, "_iStackLimit": 10}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let db =
+                Arc::new(ro3_db::Db::open(ro3_db::DbConfig::new(root.join("db.sqlite"))).unwrap());
+            let accounts = Arc::new(AccountStore::new(db.clone(), true));
+            assert!(matches!(
+                accounts
+                    .login_or_register("alice", "secret", "test", "127.0.0.1")
+                    .await
+                    .unwrap(),
+                LoginOutcome::Ok(_)
+            ));
+            let token = accounts.issue_token("engine", "alice", 16).await.unwrap();
+            let roles = Arc::new(RoleStore::new(db.clone(), 6));
+            let role = roles
+                .create(ro3_db::roles::NewRole {
+                    account: "alice",
+                    area: 1,
+                    name: "HttpGift",
+                    sex: 1,
+                    career: 1000,
+                    hair: 1,
+                    spawn: ro3_db::roles::Spawn::default(),
+                })
+                .await
+                .unwrap();
+            let config = Arc::new(HttpConfig {
+                operator_token: Some("operator-secret".into()),
+                ..Default::default()
+            });
+            let state = HttpState::new(
+                config,
+                accounts,
+                "test-key".into(),
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(|| json!({})),
+            )
+            .with_gift_codes(
+                Arc::new(GiftCodeStore::new(db)),
+                roles,
+                Arc::new(ro3_data::GameData::load(&root)),
+                Arc::new(AccountRateLimiter::new(100)),
+            );
+            Self {
+                _root: root,
+                state,
+                token,
+                role_id: role.id,
+            }
+        }
+
+        fn body(&self, code: &str, account: &str, token: &str, role_id: i64) -> Request {
+            Request::builder()
+                .uri("/gift-card/use/v2")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "account_id": account,
+                        "account_token": token,
+                        "role_id": role_id,
+                        "gift_card_code": code
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap()
+        }
+
+        async fn redeem(
+            &self,
+            code: &str,
+            account: &str,
+            token: &str,
+            role_id: i64,
+        ) -> serde_json::Value {
+            let response = gift_card_use(
+                State(self.state.clone()),
+                ConnectInfo(test_peer()),
+                self.body(code, account, token, role_id),
+            )
+            .await;
+            serde_json::to_value(response.0).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn gift_http_contract_authenticates_and_delivers_once() {
+        let fixture = GiftFixture::new().await;
+        assert!(matches!(
+            fixture
+                .state
+                .gift_codes
+                .create(
+                    "operator",
+                    CreateGiftCodes {
+                        codes: vec!["HTTP".into()],
+                        items: "[[501,2]]".into(),
+                        max_uses: 0,
+                        per_account: 1,
+                        starts_utc: None,
+                        expires_utc: None,
+                        note: None,
+                    },
+                    unix_now(),
+                )
+                .await
+                .unwrap(),
+            CreateGiftCodesResult::Created(_)
+        ));
+        assert_eq!(
+            fixture
+                .redeem("HTTP", "alice", "wrong", fixture.role_id)
+                .await["code"],
+            1962
+        );
+        assert_eq!(
+            fixture
+                .redeem("HTTP", "alice", &fixture.token, fixture.role_id)
+                .await["code"],
+            1959
+        );
+        assert_eq!(
+            fixture
+                .redeem("HTTP", "alice", &fixture.token, fixture.role_id)
+                .await["code"],
+            1969
+        );
+        let raw = fixture
+            .state
+            .roles
+            .db()
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT payload FROM mailbox WHERE role_id = ?1",
+                    [fixture.role_id],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        let mail: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(mail["Letters"].as_array().unwrap().len(), 1);
+        assert_eq!(mail["Letters"][0]["Title"], "Gift code reward");
+        assert_eq!(mail["Letters"][0]["Attachments"][0]["Count"], 2);
+        let _ = std::fs::remove_dir_all(fixture._root);
+    }
 
     #[test]
     fn host_resolution_prefers_public_literals() {

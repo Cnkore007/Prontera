@@ -175,6 +175,24 @@ pub fn core_routes() -> Result<MessageRoutes, String> {
     routes.map(super::guild_challenge::INFO, "guild-challenge/info", Role)?;
     routes.map(super::guild_challenge::OPEN, "guild-challenge/open", Role)?;
     routes.map(super::guild_challenge::CALL, "guild-challenge/call", Role)?;
+    for id in [
+        super::guild_challenge_auction::QUERY,
+        super::guild_challenge_auction::BID,
+        super::guild_challenge_auction::SELF,
+        super::guild_challenge_auction::QUERY_BONUS,
+        super::guild_challenge_auction::GET_BONUS,
+        super::guild_challenge_auction::GET,
+        super::guild_challenge_auction::COUNT,
+        super::guild_challenge_auction::HISTORY,
+        super::guild_challenge_auction::CANCEL,
+        super::guild_challenge_auction::QUIT,
+        super::guild_challenge_auction::BATCH_BID,
+        super::guild_challenge_auction::BATCH_CANCEL,
+        super::guild_challenge_auction::RESUME,
+        super::guild_challenge_auction::PRESTACK,
+    ] {
+        routes.map(id, "guild-challenge/auction", Economic)?;
+    }
     routes.map(super::life_forge::SWITCH, "life/switch", Role)?;
     routes.map(super::life_forge::START_FORGE, "life/forge", Role)?;
     routes.map(super::life_forge::STUDY_RECIPE, "life/recipe", Role)?;
@@ -237,6 +255,28 @@ pub fn core_routes() -> Result<MessageRoutes, String> {
         "dungeon/first-pass",
         Economic,
     )?;
+    for message in [
+        super::dungeon_specials::TOWER_INFO,
+        super::dungeon_specials::TOWER_SET_PETS,
+        super::dungeon_specials::TOWER_START,
+        super::dungeon_specials::TOWER_FIRST_PASS,
+        super::dungeon_specials::TOWER_CLAIM_FIRST_PASS,
+        super::dungeon_specials::VALHALLA_CHALLENGE,
+        super::dungeon_specials::VALHALLA_PRAY,
+        super::dungeon_specials::TRAINING_MODE,
+        super::dungeon_specials::TRAINING_EXIT,
+        super::dungeon_specials::TRAINING_UPDATE,
+        super::dungeon_specials::TRAINING_RECONNECT,
+        super::dungeon_specials::TRAINING_CHALLENGE_RECONNECT,
+        super::dungeon_specials::TRAINING_RESET,
+        super::dungeon_specials::TRAINING_AIM_AWARD,
+        super::dungeon_specials::REALM_HALL_OF_FAME,
+        super::dungeon_specials::REALM_MARK_BLESSINGS,
+        super::dungeon_specials::REALM_CLAIM_HONOR,
+        super::dungeon_specials::REALM_START_BATTLE,
+    ] {
+        routes.map(message, "dungeon/specials", Role)?;
+    }
     routes.map(msg_id::BUY_COMMODITY, "shop/buy", Role)?;
     routes.map(msg_id::BATCH_BUY_COMMODITY, "shop/batch", Role)?;
     routes.map(super::shop::ITEM_EXCHANGE, "shop/exchange", Role)?;
@@ -285,7 +325,128 @@ pub fn core_routes() -> Result<MessageRoutes, String> {
     routes.map(msg_id::COMMON_ACTIVITY, "activities/new", Economic)?;
     routes.map(msg_id::STAGE_REWARD_GAIN, "activities/daily", Economic)?;
     routes.map(super::casual_battle::SIGNUP, "activities/casual", Role)?;
+    routes.map(msg_id::DUNGEON_MATCH_START, "activities/survivor", Role)?;
+    routes.map(msg_id::DUNGEON_MATCH_CANCEL, "activities/survivor", Role)?;
+    routes.map(msg_id::DUNGEON_MATCH_READY, "activities/survivor", Role)?;
+    for message in [
+        super::survivor::SELECT_CAREER,
+        super::survivor::SELECT_POSITION,
+        super::survivor::PICKUP,
+        super::survivor::PICKUP_ALL,
+        super::survivor::INSERT,
+        super::survivor::USE,
+        super::survivor::DISCARD,
+        super::survivor::FORCE_DEAD,
+        super::survivor::RELIFE,
+        super::survivor::START_REVIVE,
+        super::survivor::ITEM_UPGRADE,
+        super::survivor::ITEM_UPGRADE_ALL,
+    ] {
+        routes.map(message, "activities/survivor", Role)?;
+    }
+    for message in [
+        super::casual_battle::TEAM_SET_FLAG,
+        super::casual_battle::TEAM_RALLY,
+        super::casual_battle::TEAM_RALLY_REPLY,
+        super::casual_battle::TEAM_FOLLOW,
+        super::casual_battle::TEAM_SWAP_POSITION,
+        super::casual_battle::TEAM_TRANSFER,
+    ] {
+        routes.map(message, "activities/casual", Role)?;
+    }
+    for message in [
+        super::market::QUERY_PRODUCT,
+        super::market::QUERY_INVENTORY,
+        super::market::FIND_PRICE,
+        super::market::BUY_HISTORY,
+        super::market::SALE_HISTORY,
+        super::market::OWN_BOOTH,
+        super::market::CREDIT,
+        super::market::RECENT_PRICE,
+        super::market::SEARCH,
+        super::market::BUY_TOP,
+        super::market::PUT_ON,
+        super::market::UNLOCK_SLOT,
+        super::market::PUT_OFF,
+        super::market::FOLLOW,
+        super::market::REFRESH,
+        super::market::QUERY_SKUS,
+        super::market::BUY_NORMAL,
+        super::market::REPRICE,
+        super::market::QUERY_ALL_INVENTORY,
+        super::market::PENALTIES,
+        super::market::MULTI_QUERY,
+        super::market::PREORDER,
+        super::market::QUERY_PREORDERS,
+        super::market::REFUND_PREORDER,
+        super::market::STALL_START,
+        super::market::STALL_PUT,
+        super::market::STALL_REMOVE,
+        super::market::STALL_UPDATE,
+        super::market::STALL_BUY,
+        super::market::STALL_END,
+        super::market::STALL_INFO,
+        super::market::STALL_VIEW,
+        super::market::STALL_RENAME,
+        super::market::STALL_LEAVE,
+        super::market::STALL_PRICES,
+        super::market::STALL_TOP,
+        super::market::STALL_SHARE,
+    ] {
+        routes.map(message, "market/player", Economic)?;
+    }
     routes.map(msg_id::GROWTH_CLASS_REWARD, "activities/growth", Economic)?;
+    for message in [
+        super::appearance::USE,
+        super::appearance::USE_ATTR,
+        super::appearance::SAVE_PLAN,
+        super::appearance::APPLY_PLAN,
+        super::appearance::SET_LIKE,
+        super::appearance::REDEEM,
+        super::appearance::MOUNT_SET,
+        super::appearance::MOUNT_RIDE,
+    ] {
+        routes.map(message, "character/appearance", Economic)?;
+    }
+    for message in [
+        super::character_growth::PET_LEVEL,
+        super::character_growth::PET_PROGRESS,
+        super::character_growth::PET_STAR,
+        super::character_growth::PET_COMBINE,
+        super::character_growth::PET_REBIRTH,
+        super::character_growth::PET_LINEUP,
+        super::character_growth::PET_SWITCH_PLAN,
+        super::character_growth::PET_RENAME_PLAN,
+        super::character_growth::PET_ACTIVATE,
+        super::character_growth::PET_GENERATE_EGG,
+        super::character_growth::PET_COLLECT_EGG,
+        super::character_growth::PET_ACCELERATE_EGG,
+    ] {
+        routes.map(message, "character/pets", Economic)?;
+    }
+    for message in [
+        super::character_growth::TOTEM_SETUP,
+        super::character_growth::TOTEM_UPGRADE,
+        super::character_growth::TOTEM_SWITCH_PLAN,
+        super::character_growth::TOTEM_RENAME_PLAN,
+        super::character_growth::TOTEM_SWAP,
+        super::character_growth::EMBLEM_SETUP,
+        super::character_growth::EMBLEM_SETDOWN,
+        super::character_growth::EMBLEM_UPGRADE,
+        super::character_growth::EMBLEM_SWITCH_PLAN,
+        super::character_growth::EMBLEM_RENAME_PLAN,
+    ] {
+        routes.map(message, "character/schemes", Economic)?;
+    }
+    for message in [
+        super::character_growth::PARAGON_ALLOCATE,
+        super::character_growth::PARAGON_INSTALL,
+        super::character_growth::PARAGON_REMOVE,
+        super::character_growth::PARAGON_RESET_ALL,
+        super::character_growth::PARAGON_RESET_SINGLE,
+    ] {
+        routes.map(message, "character/paragon", Economic)?;
+    }
     routes.map(msg_id::SORT_BAG, "character/bag", Role)?;
     routes.map(msg_id::USE_ITEM, "character/bag", Role)?;
     routes.map(msg_id::COMBINE_ITEM, "character/equipment", Role)?;
@@ -309,6 +470,59 @@ pub fn core_routes() -> Result<MessageRoutes, String> {
     routes.map(msg_id::IM_USER_SIG, "social/chat", Role)?;
     routes.map(msg_id::JOIN_CHAT_CHANNEL, "social/chat", Role)?;
     routes.map(msg_id::CHAT_TUNNEL_UP, "social/chat", Role)?;
+    routes.map(msg_id::VOICE_CAPABILITY, "social/chat", Role)?;
+    routes.map(msg_id::VOICE_UPLOAD, "social/chat", Role)?;
+    routes.map(msg_id::VOICE_FETCH, "social/chat", Role)?;
+    for message in [
+        super::tavern::CREATE,
+        super::tavern::ENTER,
+        super::tavern::EXIT,
+        super::tavern::GET,
+        super::tavern::INVITE,
+        super::tavern::INVITE_RESPONSE,
+        super::tavern::APPLY_MIC,
+        super::tavern::HANDLE_APPLY,
+        super::tavern::DOWN_MIC,
+        super::tavern::MIC_ORDER,
+        super::tavern::MIC_TYPE,
+        super::tavern::SET_INFO,
+        super::tavern::GIFT,
+        super::tavern::TRANSFER,
+        super::tavern::FORBID,
+        super::tavern::UNFORBID,
+        super::tavern::KICK,
+        super::tavern::UNKICK,
+        super::tavern::SHUT_UP,
+        super::tavern::UNSHUT_UP,
+        super::tavern::MUTE,
+    ] {
+        routes.map(message, "social/tavern", Role)?;
+    }
+    for message in [
+        super::adventure_group::CREATE,
+        super::adventure_group::DELETE,
+        super::adventure_group::HELPER_LIST,
+        super::adventure_group::NORMAL_LIST,
+        super::adventure_group::HELPER_APPLICANTS,
+        super::adventure_group::HELPER_OPE,
+        super::adventure_group::NORMAL_OPE,
+        super::adventure_group::EDIT,
+        super::adventure_group::MEMBER_DATA,
+        super::adventure_group::FULL_DATA,
+        super::adventure_group::DETAIL,
+        super::adventure_group::CHECK_BROTHERS,
+        super::adventure_group::START_BROTHERS,
+        super::adventure_group::ENTER_RITUAL,
+        super::adventure_group::SELECT_SAPLING,
+        super::adventure_group::WATER,
+        super::adventure_group::DECLARE,
+        super::adventure_group::CONVENE,
+        super::adventure_group::CONFIRM_CONVENE,
+        super::adventure_group::COMMEMORATE,
+        super::adventure_group::SAPLING_DATA,
+    ] {
+        routes.map(message, "social/adventure-group", Role)?;
+    }
     routes.map(msg_id::TEAM_CREATE, "team/create", Role)?;
     routes.map(msg_id::TEAM_LEAVE, "team/leave", Role)?;
     routes.map(msg_id::TEAM_INVITE, "team/invite", Role)?;

@@ -103,6 +103,35 @@ pub struct BossHitRing {
     pub outer: f32,
 }
 
+/// The server-side geometry and countdown of one `WarningRange` effect.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BossSkillWarningShape {
+    pub duration_ms: u64,
+    pub radius: f32,
+    pub inner: f32,
+    pub outer: f32,
+    pub length: f32,
+    pub width: f32,
+}
+
+/// Reads one `Lua_Config_EffectData.m_kPoint.m_kWarningRange` row.
+pub fn warning_shape(data: &GameData, effect: i64) -> Option<BossSkillWarningShape> {
+    let warning = data
+        .table("skills/Lua_Config_EffectData")
+        .get(&effect.to_string())?
+        .get("m_kPoint")?
+        .get("m_kWarningRange")?;
+    let field = |name| warning.get(name).and_then(number).unwrap_or(0.0).max(0.0);
+    Some(BossSkillWarningShape {
+        duration_ms: (field("m_fDuration") * 1_000.0).round() as u64,
+        radius: field("m_fRadius") as f32,
+        inner: field("m_fInnerRadius") as f32,
+        outer: field("m_fOuterRadius") as f32,
+        length: field("m_fLength") as f32,
+        width: field("m_fWidth") as f32,
+    })
+}
+
 /// Maps a show point in seconds onto the chant/action timeline in milliseconds.
 pub fn impact_offset_ms(show: &Value, point: f64, chant_ms: i64, action_ms: i64) -> i64 {
     let times = show

@@ -529,7 +529,7 @@ impl crate::LoopState {
         cast_id
     }
 
-    fn whale_back_hit(
+    pub(super) fn whale_back_hit(
         &mut self,
         uid: i64,
         skill: i32,
@@ -553,7 +553,7 @@ impl crate::LoopState {
         }
     }
 
-    fn engage_whale_back_unit(&mut self, run_id: i64, uid: i64, on_back: bool) {
+    pub(super) fn engage_whale_back_unit(&mut self, run_id: i64, uid: i64, on_back: bool) {
         let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() else {
             return;
         };

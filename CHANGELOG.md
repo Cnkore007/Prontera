@@ -4,9 +4,63 @@
 
 ## [Unreleased]
 
+## [0.0.4] - 2026-12-26
+
+### Added
+
+- Skill cleanse support for Cleanse/Cleanse2, Antidote, and Detoxify, including +50/+79 debuff copies, non-dispellable poison removal, delayed poison immunity, protocol notifications, and regression coverage for locked, area, and healing casts.
+- Static raid trials for Maya, Osiris, Pharaoh, Orc Hero, and Baphomet, including frozen player circles, shelter shadows, marked-player spread verdicts, per-trial repeat scheduling, mark-buff cleanup, and maximum-HP failure damage.
+- Nasha's raid `Dance test` (`stand` rule), including multi-dungeon Boss activation, timed trigger circles, countdown tips, Boss hold/show, Perfect State rewards, maximum-HP failure damage, AOI resync, and cleanup.
+- Scripted dungeon companions for `1022001`, including independent target/search/attack AI, participant kill credit, monster retaliation, Boss area hits, AOI isolation, cleanup, and permanent death.
+- Scripted dungeon ride/drive and scene continuation for `1000301`, including route interpolation, alone carrier re-show, vehicle seat/3C/carry synchronization, driver region sampling, exit delay, and `continuesTo`.
+- Melody's remaining combat beats: Bagpipe Sound Blade ring/spin/triangle/square volleys, Almagia Water Wall sweeps and five-pulse Water Vortex, 15% second-row Harp, and authored Shadow/Almagia lifecycle with damage, clear and reward isolation.
+- Melody's 30% Opening Movement stage, including three note rounds, red/blue transformations, matching-note removal, opposing-note knockback, remaining-note explosions, camera/BGM/scenery restoration, reconnect resync, and the two-step Boss hide/rebuild sequence.
+- Nightmare ChaosCourt's authoritative three-phase script, including HP floors and phase skipping, Almagia and statue placement, data-driven warning timing and geometry, seeded random targets, note colours, Kun actions, stage lights, music-box pillars, shockwaves, cleanup, and script-unit damage/reward isolation.
+- Ilmata opening/win stories with per-member delivery and result gating, won-stage Kafra interactions and untracked Whale lobbies, followed by client-driven 30400 continuation into each member's next-stage room.
+- Durable Guild Challenge auctions: activity-125 publication, manual/fixed/proxy bidding, public pre-buys, pause/resume, batch operations, World Auction transfer, dungeon passing/random-unsold settlement, participant dividends, personal history, idempotent mailbox delivery, restart recovery and schema v61 migration.
+- Ordinary-dungeon and Guild League auction producers: personal-reward eligibility journaling, run ready/finalize recovery, participant-count tiers, win/loss reward groups, nonqualifying mail 1124, durable match schedules, and schema v62 recovery tables.
+- All 16 reconstructed raid scripts and 50 trials, including occupy/kill/collect/carry/guard/charge/lure/compose rules, linked players, moving sweeps, fuse deadlines, waves and compose replay.
+- Spirit Tower floors, owned-pet formation and combat, first-pass rewards, Valhalla challenges and prayer, Realm preparation/shared revives/honors, and Training countdown/DPS rewards.
+- Economy and social growth slices: gift codes, player market and stalls, ordinary auction producer, voice messages, tavern, adventure group ceremonies/rally/rewards, appearance and class specialization, plus generic pets/totems/Emblem/Paragon persistence.
+- Mock Battle 40v40 battlefield slice (team balancing, prep/main/sudden-death phases, PvP/PvE scoring, Madogear vehicles, settlement and login replay).
+- Survivor 100-player battle royale core server loop (matchmaking, job/drop selection, poison ring, loot/upgrades, death/revive/ID cards, rankings/scores/currency rewards and login replay).
+- Cloud CI & multi-platform release automation: parallel cached `ci.yml` (Lint & Audit, MSRV 1.89, test, `macos-15`, `windows-latest`), tag-driven 3-platform `release.yml` (`linux-x86_64`, `macos-aarch64`, `windows-x86_64` with `.sha256` and `SHA256SUMS.txt`), and scheduled/manual `e2e.yml`.
+
 ### Changed
 
 - Replace the MIT option with [MIT + NO CLAUDE (MITNC-1.0)](LICENSE-MITNC), a source-available license that excludes Anthropic, PBC and related parties. Existing GPL licensing and prior releases remain unchanged.
+- Upgrade the database schema from v58 to v70 with Guild Challenge auction tables, item binding columns, ordinary-dungeon/Guild League auction recovery tables, owned-pet roster and Training blobs, market/appearance/specialization/pet/totem/Emblem/Paragon and social state tables.
+- Advanced the workspace version from `0.0.3` to `0.0.4`.
+- Refreshed `README.md` with release/build/platform badges, quick navigation, Alert callouts, prebuilt 3-platform quick start, deduplicated feature overview, and cloud automation documentation.
+
+### Fixed
+
+- Fixed Windows compilation in `ro3-private-files` by using `SetSecurityInfo` (instead of non-existent `SetSecurityInfoW`), adding Windows `verify_owner`, and guarding `INVALID_HANDLE_VALUE`.
+- Updated GitHub Actions macOS runners from deprecated `macos-14` to `macos-15`, and switched Rust caching to GitHub-owned `actions/cache` to comply with repository allowlist policy.
+- Fixed-price auction purchases no longer grant the item both immediately and again on login; fixed purchases and expiring bids share the durable item Outbox and online 5009 synchronization.
+- Fixed-price self-buyout charges only the difference between the buyout price and the leader's existing reservation.
+- Mail attachment claims now create a missing mailbox atomically and accept legacy unbound attachment vectors; equipment ranking reads the new binding columns at the correct offsets.
+- Expiry settlement now compares the previous lot revision against the terminal CAS update, and refunded bidders receive their updated currency online.
+- Kafra confirmation no longer advances the shared stage for one player; the client's next 30400 creates the next-stage room and preserves each member's original return point.
+- Database reopening revalidates both existing content-state tables and the v61 auction schema; auction expiry scans are throttled to avoid per-tick database contention.
+- Background auction and league scans are throttled so reconnect admission cannot be blocked by idle world ticks.
+- Raid fuses now initialize at trial start, early blasts judge before removing their bells, late blasts judge at the window end, and charges freeze their aim at the authored deadline.
+- Raid charge timing waits for its frozen aim, uses the navigation-clamped reach and authoritative Boss position/facing, and publishes the final movement; carry consumes its buff on the Boss hit, breaker hits remove only landed-area objects, and late pull/link events drain again.
+- Tower pet action time now honors `_iActionTimeInfluence`; support healing keeps authoritative HP properties and viewer updates synchronized.
+- Training reset now respawns the dummy and publishes an idle snapshot; committed challenge results persist the authoritative Training blob and advance quest target 210006 once.
+- Training dummy updates now require an open, loaded practice attempt in a training scene and always answer refusal paths; challenge completion rejects departed or concurrent finishes, keeps failed commits retryable, and stops repeating results after settlement.
+- Tower settlement now advances quest targets 101007/101010 and cleared-floor targets 101014/104008, while Valhalla clears advance 334001. Quest progress commits atomically with dungeon rewards, refreshes on login/late task acceptance, and duplicate Training results cannot advance 210006 twice.
+
+### Validation
+
+- Validated in GitHub Actions across `ubuntu-latest` (`Lint & Audit`, `MSRV 1.89 Check`, `test`), `macos-15`, and `windows-latest`; release archives are built and verified in cloud by `release.yml`.
+- All automated tests use synthetic configuration and do not certify native-client compatibility or upstream inferred rules.
+
+### Known boundaries
+
+- Survivor shop, Magic Dice/Adventure, full follow, spectating, and weekly quests remain to be implemented.
+- Mock Battle, Survivor, Ilmata/ChaosCourt, and raid trials have not yet been verified against an official client.
+- The repository does not include official client assets, exported tables, keys, or runtime databases.
 
 ## [0.0.3] - 2026-12-23
 

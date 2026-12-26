@@ -73,6 +73,7 @@ async fn fixture() -> Fixture {
         &[],
         &[],
         &[],
+        &[],
     );
     let hp = property_value(&properties, attr::HP).max(1);
     let sp = property_value(&properties, attr::SP).max(0);
@@ -143,6 +144,8 @@ async fn fixture() -> Fixture {
         currency: Vec::new(),
         item_use_times: Default::default(),
         shop: Default::default(),
+        appearance: Default::default(),
+        growth: Default::default(),
         task_book: None,
     };
     let (tx, frames) = mpsc::channel(128);
@@ -299,6 +302,8 @@ async fn card_level_up_commits_bag_and_currency_before_reply() {
             sort: 1,
             expire_tm: 0,
             is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
             grid: 0,
             attrs: Default::default(),
             enchantments: Default::default(),
@@ -311,6 +316,8 @@ async fn card_level_up_commits_bag_and_currency_before_reply() {
             sort: 2,
             expire_tm: 0,
             is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
             grid: 0,
             attrs: Default::default(),
             enchantments: Default::default(),
@@ -406,6 +413,8 @@ async fn socketed_card_star_up_replies_before_item_and_plan_sync() {
             sort: 1,
             expire_tm: 0,
             is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
             grid: -31,
             attrs: Default::default(),
             enchantments: Default::default(),
@@ -418,6 +427,8 @@ async fn socketed_card_star_up_replies_before_item_and_plan_sync() {
             sort: 2,
             expire_tm: 0,
             is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
             grid: 0,
             attrs: Default::default(),
             enchantments: Default::default(),
@@ -430,6 +441,8 @@ async fn socketed_card_star_up_replies_before_item_and_plan_sync() {
             sort: 1,
             expire_tm: 0,
             is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
             grid: 3,
             attrs: Default::default(),
             enchantments: Default::default(),

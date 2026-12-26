@@ -1916,7 +1916,8 @@ fn load_role_items(
     role_id: i64,
 ) -> Result<Vec<crate::roles::ItemRow>, DbError> {
     let mut statement = conn.prepare(
-        "SELECT guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments
+        "SELECT guid, entry, stack, pack, sort, expire_tm, is_locked, grid, attrs, enchantments,
+                bind_type, bind_expire
          FROM item WHERE role_id = ?1 ORDER BY pack, sort, guid",
     )?;
     let items = statement
@@ -1930,6 +1931,8 @@ fn load_role_items(
                 expire_tm: row.get(5)?,
                 is_locked: row.get(6)?,
                 grid: row.get(7)?,
+                bind_type: row.get(10)?,
+                bind_expire: row.get(11)?,
                 attrs: row
                     .get::<_, Option<String>>(8)?
                     .and_then(|text| serde_json::from_str(&text).ok())
@@ -2039,6 +2042,8 @@ fn refund_item(
         sort,
         expire_tm: 0,
         is_locked: false,
+        bind_type: 0,
+        bind_expire: 0,
         grid: 0,
         attrs: Default::default(),
         enchantments: Default::default(),
@@ -2179,6 +2184,8 @@ mod tests {
             sort,
             expire_tm: 0,
             is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
             grid: 0,
             attrs: Default::default(),
             enchantments: Default::default(),
@@ -2258,6 +2265,8 @@ mod tests {
             sort: guid,
             expire_tm: 0,
             is_locked: false,
+            bind_type: 0,
+            bind_expire: 0,
             grid: 0,
             attrs: Default::default(),
             enchantments: Default::default(),
