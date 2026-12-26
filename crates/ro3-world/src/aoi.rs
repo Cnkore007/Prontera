@@ -853,23 +853,10 @@ mod tests {
 
         let empty = HashSet::new();
         let forced = HashSet::new();
-        let bruteforce = select_from_with_limit_and_forced(
-            &empty,
-            &all[1..],
-            center,
-            false,
-            MAX_VIEW,
-            &forced,
-        );
-        let grid_selection = grid.select_for_viewer(
-            &empty,
-            center,
-            false,
-            MAX_VIEW,
-            &forced,
-            &[],
-            Some(1),
-        );
+        let bruteforce =
+            select_from_with_limit_and_forced(&empty, &all[1..], center, false, MAX_VIEW, &forced);
+        let grid_selection =
+            grid.select_for_viewer(&empty, center, false, MAX_VIEW, &forced, &[], Some(1));
         assert_eq!(grid_selection.visible, bruteforce.visible);
         assert_eq!(grid_selection.entered, bruteforce.entered);
         assert_eq!(grid_selection.left, bruteforce.left);
