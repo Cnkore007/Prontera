@@ -1,0 +1,80 @@
+name: E2E
+
+on:
+  schedule:
+    # Weekly Sunday 19:00 UTC (Monday 03:00 Asia/Shanghai)
+    - cron: "0 19 * * 0"
+  workflow_dispatch:
+    inputs:
+      script:
+        description: "Script name under scripts/ (e.g. e2e.sh), or 'all' to run the full suite"
+        required: false
+        default: "all"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    name: E2E Regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: "stable"
+
+      - name: Rust cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-prontera-e2e-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-prontera-e2e-
+
+      - name: Build server and bot binaries
+        run: cargo build --locked -p ro3-server -p ro3-bot
+
+      - name: Run E2E scripts
+        shell: bash
+        env:
+          TARGET_SCRIPT: ${{ inputs.script }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TARGET_SCRIPT" || "$TARGET_SCRIPT" == "all" ]]; then
+            echo "==> Running scripts/test-e2e-log.sh"
+            bash scripts/test-e2e-log.sh
+            for script in scripts/e2e*.sh; do
+              if [[ "$script" == "scripts/e2e-log.sh" ]]; then
+                continue
+              fi
+              echo "==> Running $script"
+              bash "$script"
+            done
+          else
+            if [[ ! "$TARGET_SCRIPT" =~ ^e2e[a-z0-9-]*\.sh$ || "$TARGET_SCRIPT" == "e2e-log.sh" ]]; then
+              echo "Invalid E2E script name: $TARGET_SCRIPT" >&2
+              exit 1
+            fi
+            if [[ ! -f "scripts/$TARGET_SCRIPT" ]]; then
+              echo "Script not found: scripts/$TARGET_SCRIPT" >&2
+              exit 1
+            fi
+            echo "==> Running scripts/$TARGET_SCRIPT"
+            bash "scripts/$TARGET_SCRIPT"
+          fi

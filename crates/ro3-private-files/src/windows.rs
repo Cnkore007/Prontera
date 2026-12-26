@@ -3,9 +3,11 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, GENERIC_ALL, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, GENERIC_ALL, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Security::Authorization::{
-    GetSecurityInfo, SetEntriesInAclW, SetSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
+    GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo, EXPLICIT_ACCESS_W, GRANT_ACCESS,
     NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
     TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
@@ -22,6 +24,42 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+pub(super) fn verify_owner(path: &Path) -> io::Result<()> {
+    let wide = wide_path(path);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(last_error("CreateFile"));
+    }
+    let result = (|| {
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+            return Err(last_error("GetFileInformationByHandle"));
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to verify a reparse point",
+            ));
+        }
+        let (user_buffer, user_sid) = current_user_sid()?;
+        let checked = verify_handle_owner(handle, user_sid);
+        drop(user_buffer);
+        checked
+    })();
+    unsafe { CloseHandle(handle) };
+    result
+}
+
 pub(super) fn restrict(path: &Path, directory: bool) -> io::Result<()> {
     let wide = wide_path(path);
     // Open the reparse point itself, never its target, and do all checks and ACL changes through
@@ -37,12 +75,42 @@ pub(super) fn restrict(path: &Path, directory: bool) -> io::Result<()> {
             null_mut(),
         )
     };
-    if handle.is_null() {
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return Err(last_error("CreateFile"));
     }
     let result = restrict_handle(handle, directory);
     unsafe { CloseHandle(handle) };
     result
+}
+
+fn verify_handle_owner(handle: HANDLE, user_sid: PSID) -> io::Result<()> {
+    let mut owner: PSID = null_mut();
+    let mut security_descriptor: PSID = null_mut();
+    let code = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut security_descriptor,
+        )
+    };
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
+    let owned = !owner.is_null() && unsafe { EqualSid(owner, user_sid) } != 0;
+    unsafe { LocalFree(security_descriptor.cast()) };
+    if owned {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "object is not owned by the current user",
+        ))
+    }
 }
 
 fn restrict_handle(handle: HANDLE, directory: bool) -> io::Result<()> {
@@ -59,36 +127,7 @@ fn restrict_handle(handle: HANDLE, directory: bool) -> io::Result<()> {
         ));
     }
     let (user_buffer, user_sid) = current_user_sid()?;
-    let owner_check = (|| {
-        let mut owner: PSID = null_mut();
-        let mut security_descriptor: PSID = null_mut();
-        let code = unsafe {
-            GetSecurityInfo(
-                handle,
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION,
-                &mut owner,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                &mut security_descriptor,
-            )
-        };
-        if code != 0 {
-            return Err(io::Error::from_raw_os_error(code as i32));
-        }
-        let owned = !owner.is_null() && unsafe { EqualSid(owner, user_sid) } != 0;
-        unsafe { LocalFree(security_descriptor.cast()) };
-        if owned {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "object is not owned by the current user",
-            ))
-        }
-    })();
-    owner_check?;
+    verify_handle_owner(handle, user_sid)?;
 
     let mut system_buffer = well_known_sid(WinLocalSystemSid)?;
     let mut administrators_buffer = well_known_sid(WinBuiltinAdministratorsSid)?;
@@ -106,7 +145,7 @@ fn restrict_handle(handle: HANDLE, directory: bool) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(code as i32));
     }
     let result = unsafe {
-        SetSecurityInfoW(
+        SetSecurityInfo(
             handle,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
