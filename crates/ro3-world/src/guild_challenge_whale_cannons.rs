@@ -164,7 +164,8 @@ impl crate::LoopState {
                 return;
             };
             whale.phase = phase;
-            (run.clone(), whale.boss_hp)
+            let boss_hp = whale.boss_hp;
+            (run.clone(), boss_hp)
         };
         self.exit_guild_challenge_cannons_for_run(run_id);
         // Keep the grappling marker alive after the first boarding so every

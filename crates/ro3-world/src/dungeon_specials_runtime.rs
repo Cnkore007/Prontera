@@ -900,10 +900,7 @@ impl LoopState {
                 if rand::random::<f64>() >= chance / 10_000.0 {
                     continue;
                 }
-                let Some(buff_row) = self
-                    .world_data
-                    .data()
-                    .row("BuffConfig", i64::from(buff_id))
+                let Some(buff_row) = self.world_data.data().row("BuffConfig", i64::from(buff_id))
                 else {
                     continue;
                 };
@@ -3329,11 +3326,7 @@ impl LoopState {
         if valid {
             let mut grants = Vec::new();
             for id in &req.aim_award_ids {
-                let Some(row) = self
-                    .world_data
-                    .data()
-                    .row("TrainingAimAwardConfig", *id)
-                else {
+                let Some(row) = self.world_data.data().row("TrainingAimAwardConfig", *id) else {
                     self.send_game(
                         session_id,
                         dungeon_specials::TRAINING_AIM_AWARD,

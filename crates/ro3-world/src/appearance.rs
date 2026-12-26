@@ -1228,7 +1228,12 @@ async fn apply_plan(state: &mut LoopState, session_id: u64, body: &[u8]) {
     let now = crate::now_ms() as i64;
     let plan = (0..5)
         .contains(&request.index)
-        .then(|| role.appearance.wardrobe.appearance_plans.get(&request.index))
+        .then(|| {
+            role.appearance
+                .wardrobe
+                .appearance_plans
+                .get(&request.index)
+        })
         .flatten();
     let mut error = match plan {
         None => ERROR_PARAMETER,

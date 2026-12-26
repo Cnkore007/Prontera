@@ -2911,7 +2911,11 @@ impl LoopState {
             let step_levelled = progress.level > role.row.level;
             crate::grant_items(self.world_data.data(), &mut items, &mut currency, &ordinary);
             let Some(info) = book.infos.get_mut(&one.id) else {
-                warn!(role = role_id, task = one.id, "task missing during delivery");
+                warn!(
+                    role = role_id,
+                    task = one.id,
+                    "task missing during delivery"
+                );
                 self.task_delivery_error(session_id, automatic, ERROR_TASK_MISSING, one.id);
                 continue;
             };

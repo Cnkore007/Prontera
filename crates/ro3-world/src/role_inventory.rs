@@ -533,10 +533,11 @@ impl LoopState {
                 .instance_scripts
                 .get(&role.instance_id)
                 .and_then(|script| {
-                    let mut result =
-                        script
-                            .actors
-                            .handle_interaction(&req, self.world_data.data(), self.clock.now_ms())?;
+                    let mut result = script.actors.handle_interaction(
+                        &req,
+                        self.world_data.data(),
+                        self.clock.now_ms(),
+                    )?;
                     if result.active.is_some() {
                         if role.scene_loading {
                             result.response.result = npc::ERROR_SWITCHING_SCENES;

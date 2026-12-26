@@ -4,7 +4,8 @@ mod skill_cleanse_tests;
 
 pub(crate) use suite::{
     card_item, card_role, chat_outputs, checkpoint_fixture, checkpoint_fixture_root,
-    checkpoint_state, dungeon_progress_state, test_channel, test_game_frame, TestRoot,
+    checkpoint_state, dungeon_progress_state, party_buff_swing, test_channel, test_game_frame,
+    TestRoot,
 };
 
 mod suite {
@@ -415,7 +416,7 @@ mod suite {
         (state, data)
     }
 
-    fn party_buff_swing(role: i64, skill: i32, area: bool) -> PendingSwing {
+    pub(crate) fn party_buff_swing(role: i64, skill: i32, area: bool) -> PendingSwing {
         PendingSwing {
             role,
             target: 2,
@@ -491,7 +492,10 @@ mod suite {
         assert_eq!(state.sessions[&1].role.as_ref().unwrap().hp, 140);
         assert_eq!(state.sessions[&2].role.as_ref().unwrap().hp, 140);
         assert_eq!(state.sessions[&3].role.as_ref().unwrap().hp, 100);
-        assert_eq!(state.scene_rt.hymns[0].next_tick_ms, hymn.next_tick_ms + 1_000);
+        assert_eq!(
+            state.scene_rt.hymns[0].next_tick_ms,
+            hymn.next_tick_ms + 1_000
+        );
         assert_eq!(
             state.sessions[&2].role.as_ref().unwrap().buffs,
             buffs_before
@@ -3151,7 +3155,12 @@ mod suite {
 
     fn install_scripted_ride_step(state: &mut LoopState, step_index: usize) -> u64 {
         const INSTANCE: i64 = 9100;
-        let scene = state.dungeon_rt.scripted_catalog.get(1000301).unwrap().clone();
+        let scene = state
+            .dungeon_rt
+            .scripted_catalog
+            .get(1000301)
+            .unwrap()
+            .clone();
         state.instance_scripts.insert(
             INSTANCE,
             InstanceScript {
@@ -3642,7 +3651,12 @@ mod suite {
         state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
             root.join("data"),
         ))));
-        let mut scene = state.dungeon_rt.scripted_catalog.get(1000401).unwrap().clone();
+        let mut scene = state
+            .dungeon_rt
+            .scripted_catalog
+            .get(1000401)
+            .unwrap()
+            .clone();
         assert!(state.validate_scripted_scene(&scene));
         assert_eq!(state.scripted_guide_ways(&scene, 1, false), Some(vec![25]));
         assert_eq!(state.scripted_guide_ways(&scene, 4, false), Some(vec![33]));
@@ -3759,7 +3773,12 @@ mod suite {
         state.world_data = Arc::new(WorldData::new(Arc::new(ro3_data::GameData::load(
             root.join("data"),
         ))));
-        let scene = state.dungeon_rt.scripted_catalog.get(1000501).unwrap().clone();
+        let scene = state
+            .dungeon_rt
+            .scripted_catalog
+            .get(1000501)
+            .unwrap()
+            .clone();
         assert!(state.validate_scripted_scene(&scene));
         assert_eq!(state.world_data.map(1000501).patrol_paths.len(), 3);
 
@@ -4319,7 +4338,11 @@ mod suite {
         assert_eq!(state.instance_scripts[&INSTANCE].step, 1);
         assert!(state.completed_instances.contains(&INSTANCE));
         assert!(!state.pending_dungeon_completions.contains(&INSTANCE));
-        assert!(!state.dungeon_rt.scripted_mechanics.seeks.contains_key(&INSTANCE));
+        assert!(!state
+            .dungeon_rt
+            .scripted_mechanics
+            .seeks
+            .contains_key(&INSTANCE));
         assert!(state.instance_scripts[&INSTANCE].actors.active().is_empty());
         assert!(state.instance_scripts[&INSTANCE]
             .actors
@@ -4339,7 +4362,11 @@ mod suite {
             0,
         );
         state.tick().await;
-        assert!(!state.dungeon_rt.scripted_mechanics.seeks.contains_key(&INSTANCE));
+        assert!(!state
+            .dungeon_rt
+            .scripted_mechanics
+            .seeks
+            .contains_key(&INSTANCE));
         assert!(chat_outputs(&mut rx)
             .iter()
             .all(|(id, _)| *id != scripted::SYSTEM_BOARD_CAST_MSG));
@@ -4421,7 +4448,12 @@ mod suite {
         state.start_script_step(INSTANCE);
         let generation = state.instance_scripts[&INSTANCE].step_generation;
         {
-            let runtime = state.dungeon_rt.scripted_mechanics.seeks.get_mut(&INSTANCE).unwrap();
+            let runtime = state
+                .dungeon_rt
+                .scripted_mechanics
+                .seeks
+                .get_mut(&INSTANCE)
+                .unwrap();
             runtime.round = 2;
             runtime.searched.insert(67);
             runtime.due_at_ms = 12_345;
@@ -4562,7 +4594,10 @@ mod suite {
                 && ro3_proto::romsg::SystemBoardCastMsgNtf::decode(body.as_slice())
                     .is_ok_and(|notify| notify.chat_id == 5310014)
         }));
-        assert_eq!(state.dungeon_rt.scripted_mechanics.seeks[&INSTANCE].round, 1);
+        assert_eq!(
+            state.dungeon_rt.scripted_mechanics.seeks[&INSTANCE].round,
+            1
+        );
         assert!(state.dungeon_rt.scripted_mechanics.seeks[&INSTANCE]
             .searched
             .is_empty());
@@ -6606,7 +6641,10 @@ mod suite {
         assert!(recovered
             .iter()
             .any(|(id, _)| *id == msg_id::DUNGEON_RESULT));
-        assert!(state.dungeon_rt.pending_ejections.contains_key(&multi_instance));
+        assert!(state
+            .dungeon_rt
+            .pending_ejections
+            .contains_key(&multi_instance));
         state
             .sessions
             .get_mut(&1)
@@ -6634,7 +6672,10 @@ mod suite {
         state.tick().await;
         let role = state.sessions[&1].role.as_ref().unwrap();
         assert_eq!((role.instance_id, role.scene), (0, 10111));
-        assert!(!state.dungeon_rt.pending_ejections.contains_key(&multi_instance));
+        assert!(!state
+            .dungeon_rt
+            .pending_ejections
+            .contains_key(&multi_instance));
     }
 
     #[tokio::test]

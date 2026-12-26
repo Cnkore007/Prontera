@@ -1069,7 +1069,9 @@ impl LoopState {
             .collect();
         for hymn in due {
             let Some(session_id) = self.role_owner.get(&hymn.role).copied() else {
-                self.scene_rt.hymns.retain(|active| active.role != hymn.role);
+                self.scene_rt
+                    .hymns
+                    .retain(|active| active.role != hymn.role);
                 continue;
             };
             let Some(caster) = self
@@ -1077,7 +1079,9 @@ impl LoopState {
                 .get(&session_id)
                 .and_then(|session| session.role.as_ref())
             else {
-                self.scene_rt.hymns.retain(|active| active.role != hymn.role);
+                self.scene_rt
+                    .hymns
+                    .retain(|active| active.role != hymn.role);
                 continue;
             };
             if caster.dead
@@ -1085,7 +1089,9 @@ impl LoopState {
                 || caster.scene_generation != hymn.scene_generation
                 || now > hymn.ends_ms
             {
-                self.scene_rt.hymns.retain(|active| active.role != hymn.role);
+                self.scene_rt
+                    .hymns
+                    .retain(|active| active.role != hymn.role);
                 continue;
             }
             let scene = caster.scene;
@@ -1122,7 +1128,9 @@ impl LoopState {
                 .row("SkillConfig", i64::from(hymn.skill))
                 .cloned()
             else {
-                self.scene_rt.hymns.retain(|active| active.role != hymn.role);
+                self.scene_rt
+                    .hymns
+                    .retain(|active| active.role != hymn.role);
                 continue;
             };
             let mut heal_row = row;
@@ -1167,7 +1175,9 @@ impl LoopState {
                     active.next_tick_ms = now + 1_000;
                 }
             } else {
-                self.scene_rt.hymns.retain(|active| active.role != hymn.role);
+                self.scene_rt
+                    .hymns
+                    .retain(|active| active.role != hymn.role);
             }
         }
     }
@@ -1661,14 +1671,17 @@ impl LoopState {
                 else {
                     continue;
                 };
-                self.scene_rt.halos.entry(buff.guid).or_insert_with(|| HaloState {
-                    carrier_session: *session_id,
-                    carrier_id: role.row.id,
-                    guid: buff.guid,
-                    rule,
-                    next_ms: now,
-                    affected: HashSet::new(),
-                });
+                self.scene_rt
+                    .halos
+                    .entry(buff.guid)
+                    .or_insert_with(|| HaloState {
+                        carrier_session: *session_id,
+                        carrier_id: role.row.id,
+                        guid: buff.guid,
+                        rule,
+                        next_ms: now,
+                        affected: HashSet::new(),
+                    });
             }
         }
         let lost: Vec<i64> = self

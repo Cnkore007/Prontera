@@ -211,18 +211,18 @@ pub(crate) use combat_helpers::{
     modified_sp_cost, monster_combat, monster_combat_hit_damage, monster_entity, monster_hp_change,
     monster_stat_sheet, monster_state_change, monster_stop, movement_at, movement_change,
     msgpack_value, next_bag_sort, npc_entity, out_of_leash, periodic_damage_amount, periodic_due,
-    periodic_heal_amount, periodic_rule, player_periodic_source, player_properties, player_skill_ms,
-    property_change, property_value, resists_displacement, rpc_message, save_setting_payload,
-    select_friendly_recipients, select_halo_targets, self_entity, set_or_add_property, set_property,
-    settings_sync, shield_amount, shield_attribute_amount, shield_physical_only, skill_cost,
-    stacks_every_tick, strike_damage, tick_monster_with_companion, unit_control,
-    unit_resists_control, wire_buff, BuffChange, BuffPlacement, HitRolls, HitSkill, MonsterAction,
-    SwingAction,
+    periodic_heal_amount, periodic_rule, player_periodic_source, player_properties,
+    player_skill_ms, property_change, property_value, resists_displacement, row_clears_on_scene,
+    rpc_message, save_setting_payload, select_friendly_recipients, select_halo_targets,
+    self_entity, set_or_add_property, set_property, settings_sync, shield_amount,
+    shield_attribute_amount, shield_physical_only, skill_cost, stacks_every_tick, strike_damage,
+    tick_monster_with_companion, unit_control, unit_resists_control, wire_buff, BuffChange,
+    BuffPlacement, HitRolls, HitSkill, MonsterAction, SwingAction,
 };
 #[cfg(test)]
 pub(crate) use combat_helpers::{
     cooked_food_attribute_with_rng, fight, looks_around, monster_hit_damage, nearest_target, roam,
-    row_clears_on_scene, shield_buff, stacked_shield, tag_factor, tick_monster, walk_to,
+    shield_buff, stacked_shield, tag_factor, tick_monster, walk_to,
 };
 pub(crate) use inventory_helpers::{
     appraise_equipment, auto_decompose_award, award_box_progress, base_attr_increment, base_info,
@@ -230,10 +230,10 @@ pub(crate) use inventory_helpers::{
     encode_power_record, equip_grids, equip_increment, equipment_and_card_attributes,
     equipment_progression_attributes, function_condition, function_increment, function_open,
     function_task_book, grant_items, initialize_equip_plans, item_box_grants, item_cd_group,
-    item_cooldowns, item_effects, item_use_check, items_increment_with_use_times, load_equip_levels,
-    load_stat_plans, lock_decompose_protection, pay_exchange_costs, pick_dungeon_groups,
-    plan_values, power_total, prune_equipment_plans, record_worn, refine_plan, resonance_row,
-    role_base_info_increment, roll_equipment_attributes, set_plan_values, sort_pack,
+    item_cooldowns, item_effects, item_use_check, items_increment_with_use_times,
+    load_equip_levels, load_stat_plans, lock_decompose_protection, pay_exchange_costs,
+    pick_dungeon_groups, plan_values, power_total, prune_equipment_plans, record_worn, refine_plan,
+    resonance_row, role_base_info_increment, roll_equipment_attributes, set_plan_values, sort_pack,
     strengthen_plan, validate_auto_decompose_setting,
 };
 #[cfg(test)]

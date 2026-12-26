@@ -1913,7 +1913,12 @@ impl LoopState {
                 }
             }
         }
-        if self.dungeon_rt.valhalla_bosses.values().any(|boss| *boss == uid) {
+        if self
+            .dungeon_rt
+            .valhalla_bosses
+            .values()
+            .any(|boss| *boss == uid)
+        {
             let instance_id = self
                 .dungeon_rt
                 .valhalla_bosses
@@ -2053,7 +2058,11 @@ impl LoopState {
             set.remove(&uid);
         }
         if group_id >= 0 {
-            if let Some(used) = self.scene_rt.spawn_used.get_mut(&(scene, instance_id, group_id)) {
+            if let Some(used) = self
+                .scene_rt
+                .spawn_used
+                .get_mut(&(scene, instance_id, group_id))
+            {
                 used.remove(&home_point_id);
             }
             let respawn_at_ms = now + u64::from(respawn_seconds.max(1)) * 1000;

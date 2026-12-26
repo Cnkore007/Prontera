@@ -772,12 +772,8 @@ impl crate::LoopState {
         let Some(boss_unit) = self.monsters.get(&melody.boss) else {
             return false;
         };
-        let effective_chant = crate::boss_skills::effective_chant_ms(
-            self.world_data.data(),
-            boss_unit,
-            &skill,
-            now,
-        );
+        let effective_chant =
+            crate::boss_skills::effective_chant_ms(self.world_data.data(), boss_unit, &skill, now);
         let chant_shift = effective_chant - skill.chant_ms.max(0);
         let busy_ms = skill.busy_ms().saturating_add(chant_shift).max(0);
         let face = crate::boss_skills::cast_face(origin, target_pos);

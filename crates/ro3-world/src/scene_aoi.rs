@@ -569,8 +569,12 @@ impl LoopState {
                 -1,
                 0,
             );
-            self.dungeon_rt.instance_waves.insert(instance_id, usize::MAX);
-            self.dungeon_rt.valhalla_bosses.insert(instance_id, boss.uid);
+            self.dungeon_rt
+                .instance_waves
+                .insert(instance_id, usize::MAX);
+            self.dungeon_rt
+                .valhalla_bosses
+                .insert(instance_id, boss.uid);
         } else if self.instance_init.contains_key(&instance_id) {
             if let Some(attempt) = self.realm_attempts.get(&instance_id) {
                 if attempt.preparing {
@@ -821,7 +825,9 @@ impl LoopState {
         if let Some(attempt) = self.realm_attempts.get_mut(&instance_id) {
             attempt.boss_uid = unit.uid;
         }
-        self.dungeon_rt.instance_waves.insert(instance_id, usize::MAX);
+        self.dungeon_rt
+            .instance_waves
+            .insert(instance_id, usize::MAX);
         info!(
             scene,
             instance_id,

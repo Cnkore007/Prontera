@@ -1658,7 +1658,11 @@ impl LoopState {
         let Some(selected) = pick_dungeon_groups(&sizes, quantity) else {
             return;
         };
-        let groups = self.dungeon_rt.dungeon_match_queue.remove(&entry).unwrap_or_default();
+        let groups = self
+            .dungeon_rt
+            .dungeon_match_queue
+            .remove(&entry)
+            .unwrap_or_default();
         let mut picked = Vec::new();
         let mut remaining = Vec::new();
         for (index, group) in groups.into_iter().enumerate() {
@@ -2261,11 +2265,17 @@ impl LoopState {
             valid_init && ordinary && !multi_boss
         };
         let scripted_scene = if multi_init.is_none() {
-            self.dungeon_rt.scripted_catalog.get(req.scene_entry).cloned()
+            self.dungeon_rt
+                .scripted_catalog
+                .get(req.scene_entry)
+                .cloned()
         } else {
             None
         };
-        if self.dungeon_rt.scripted_catalog.is_rejected(req.scene_entry)
+        if self
+            .dungeon_rt
+            .scripted_catalog
+            .is_rejected(req.scene_entry)
             || scripted_scene
                 .as_ref()
                 .is_some_and(|scene| !self.validate_scripted_scene(scene))

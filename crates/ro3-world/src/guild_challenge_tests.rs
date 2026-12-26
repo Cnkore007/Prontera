@@ -5503,6 +5503,7 @@ async fn whale_boss_knockback_moves_victims_and_respects_displacement_immunity()
             .insert(session_id);
         fixture.state.sync_aoi(session_id, false);
     }
+    let now = fixture.state.now_ms();
     fixture
         .state
         .sessions
@@ -5515,7 +5516,7 @@ async fn whale_boss_knockback_moves_victims_and_respects_displacement_immunity()
         .push(ActiveBuff {
             guid: 2,
             config_id: 6100301,
-            expire_ms: fixture.state.now_ms() + 60_000,
+            expire_ms: now + 60_000,
             duration_ms: 60_000,
             pile: 1,
             source_id: member,

@@ -1963,7 +1963,10 @@ impl LoopState {
             let recipients = self.chat.party_recipients(&req.receive_id, |session| {
                 tavern::room_chat_allowed(self, session, &req.receive_id)
             });
-            if !self.tavern.may_speak(role_id, guid, self.clock.now_secs() as i64) {
+            if !self
+                .tavern
+                .may_speak(role_id, guid, self.clock.now_secs() as i64)
+            {
                 self.send_chat_tunnel(session_id, chat::SEND_TEXT, &chat::response(false, None));
                 return;
             }
@@ -2057,7 +2060,10 @@ impl LoopState {
             return;
         };
         if let Some(guid) = tavern::is_room_channel(&upload.receive_id) {
-            if !self.tavern.may_speak(sender.1, guid, self.clock.now_secs() as i64) {
+            if !self
+                .tavern
+                .may_speak(sender.1, guid, self.clock.now_secs() as i64)
+            {
                 self.refuse_voice(session_id);
                 return;
             }

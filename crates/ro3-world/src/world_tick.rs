@@ -49,7 +49,11 @@ impl LoopState {
             .map(|(instance, _)| *instance)
             .collect::<Vec<_>>();
         for instance_id in expired {
-            if !self.dungeon_rt.pending_dungeon_failures.contains(&instance_id) {
+            if !self
+                .dungeon_rt
+                .pending_dungeon_failures
+                .contains(&instance_id)
+            {
                 self.dungeon_rt.pending_dungeon_failures.push(instance_id);
             }
         }
@@ -90,7 +94,11 @@ impl LoopState {
                 self.dungeon_rt.ejection_attempts.remove(&instance_id);
                 continue;
             }
-            let attempts = self.dungeon_rt.ejection_attempts.entry(instance_id).or_default();
+            let attempts = self
+                .dungeon_rt
+                .ejection_attempts
+                .entry(instance_id)
+                .or_default();
             *attempts = attempts.saturating_add(1);
             if *attempts >= 12 {
                 warn!(instance_id, "dungeon settled ejection exhausted retries");
@@ -332,7 +340,10 @@ impl LoopState {
                     .then_some(runtime.generation)
             }) else {
                 // Closed/advanced/settled instances must not retain stale work.
-                self.dungeon_rt.scripted_mechanics.seeks.remove(&instance_id);
+                self.dungeon_rt
+                    .scripted_mechanics
+                    .seeks
+                    .remove(&instance_id);
                 continue;
             };
             let actor_uid = self
@@ -478,7 +489,10 @@ impl LoopState {
             .map(|unit| (unit.uid, unit.pos, unit.template.clone()));
         let Some((boss_uid, boss_pos, boss_template)) = boss else {
             // Upstream stops the recursive schedule when the authored boss is absent.
-            self.dungeon_rt.scripted_mechanics.shelters.remove(&event.instance_id);
+            self.dungeon_rt
+                .scripted_mechanics
+                .shelters
+                .remove(&event.instance_id);
             return;
         };
         match event.phase {
@@ -2593,7 +2607,8 @@ impl LoopState {
             }
             set_property(&mut role.properties, attr::HP, hp);
         }
-        self.last_combat_ms.insert(target_role_id, self.clock.now_ms());
+        self.last_combat_ms
+            .insert(target_role_id, self.clock.now_ms());
         if dead {
             let newly_dead = !was_dead;
             self.exit_scripted_cannon(target_session);

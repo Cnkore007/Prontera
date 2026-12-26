@@ -14,6 +14,7 @@ impl LoopState {
         let clock = clock::SystemClock::shared();
         let now = clock.now_ms();
         let now_instant = clock.now_instant();
+        let social_store = ro3_db::social_growth::SocialStore::new(Arc::clone(roles.db()));
         Self {
             config,
             clock,
@@ -187,7 +188,7 @@ impl LoopState {
             party_afk_seconds: HashMap::new(),
             routes: router::core_routes().expect("game message routes are unique"),
             tavern: tavern::Runtime::default(),
-            social_store: ro3_db::social_growth::SocialStore::new(Arc::clone(roles.db())),
+            social_store,
             social_role_states: HashMap::new(),
             adventure_groups: adventure_group::Runtime::default(),
             metrics,
