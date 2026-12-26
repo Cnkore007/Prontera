@@ -139,4 +139,35 @@ mod tests {
             assert_eq!(entry.completed + entry.failed, entry.count);
         }
     }
+
+    #[test]
+    fn world_metrics_snapshot_tracks_ticks_and_async_checkpoints() {
+        let metrics = WorldMetrics::default();
+        assert!(!metrics.record_tick_duration(12, 50));
+        assert!(!metrics.record_tick_duration(50, 50));
+        assert!(metrics.record_tick_duration(75, 50));
+        assert!(metrics.record_tick_duration(60, 50));
+
+        metrics
+            .checkpoint_async_submitted
+            .store(10, Ordering::Relaxed);
+        metrics
+            .checkpoint_async_coalesced
+            .store(3, Ordering::Relaxed);
+        metrics
+            .checkpoint_async_completed
+            .store(8, Ordering::Relaxed);
+        metrics.checkpoint_async_failed.store(1, Ordering::Relaxed);
+        metrics.checkpoint_in_flight.store(1, Ordering::Relaxed);
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.ticks_total, 4);
+        assert_eq!(snap.slow_ticks_total, 2);
+        assert_eq!(snap.max_tick_ms, 75);
+        assert_eq!(snap.checkpoint_async_submitted, 10);
+        assert_eq!(snap.checkpoint_async_coalesced, 3);
+        assert_eq!(snap.checkpoint_async_completed, 8);
+        assert_eq!(snap.checkpoint_async_failed, 1);
+        assert_eq!(snap.checkpoint_in_flight, 1);
+    }
 }

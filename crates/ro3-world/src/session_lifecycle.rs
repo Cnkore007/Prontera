@@ -105,6 +105,8 @@ impl LoopState {
             world_data: world_data.clone(),
             sessions: HashMap::new(),
             pending_final_checkpoints: HashMap::new(),
+            persist: persistence::AsyncCheckpointQueue::new(),
+            async_persist_enabled: false,
             connections: HashMap::new(),
             reconnect: reconnect::ReconnectStore::default(),
             limiter,
@@ -381,7 +383,127 @@ impl LoopState {
         true
     }
 
+    pub(crate) fn enqueue_checkpoint(
+        &mut self,
+        checkpoint: Checkpoint,
+        kind: persistence::CheckpointKind,
+    ) -> bool {
+        self.persist
+            .enqueue(&self.stores.checkpoints, checkpoint, kind, &self.metrics)
+    }
+
+    pub(crate) fn apply_checkpoint_completion(
+        &mut self,
+        completion: persistence::CheckpointCompletion,
+    ) -> bool {
+        match completion.kind {
+            persistence::CheckpointKind::Periodic => {
+                match completion.result {
+                    Ok(()) => {
+                        let now = self.clock.now_instant();
+                        for session in self.sessions.values_mut() {
+                            if let Some(role) = session.role.as_mut() {
+                                if role.row.id == completion.role_id {
+                                    role.last_save = now;
+                                    role.retry_after = None;
+                                    if role.checkpoint.revision == completion.checkpoint.revision {
+                                        role.dirty = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let retry_at =
+                            self.clock.now_instant() + self.config.position_save_interval;
+                        for session in self.sessions.values_mut() {
+                            if let Some(role) = session.role.as_mut() {
+                                if role.row.id == completion.role_id {
+                                    role.dirty = true;
+                                    role.retry_after = Some(retry_at);
+                                }
+                            }
+                        }
+                        warn!(
+                            role = completion.role_id,
+                            %error,
+                            "position checkpoint failed; will retry"
+                        );
+                    }
+                }
+                false
+            }
+            persistence::CheckpointKind::Final => match completion.result {
+                Ok(()) => self
+                    .pending_final_checkpoints
+                    .remove(&completion.role_id)
+                    .is_some(),
+                Err(error) => {
+                    if let Some(pending) =
+                        self.pending_final_checkpoints.get_mut(&completion.role_id)
+                    {
+                        pending.checkpoint = completion.checkpoint;
+                        pending.next_attempt =
+                            self.clock.now_instant() + self.config.position_save_interval;
+                    }
+                    warn!(
+                        role = completion.role_id,
+                        %error,
+                        "final position checkpoint failed; will retry"
+                    );
+                    false
+                }
+            },
+        }
+    }
+
+    pub(crate) async fn handle_checkpoint_completion(
+        &mut self,
+        completion: persistence::CheckpointCompletion,
+    ) {
+        self.persist
+            .on_completion(&self.stores.checkpoints, &completion, &self.metrics);
+        if self.apply_checkpoint_completion(completion) {
+            self.retry_capacity_cleanups().await;
+        }
+    }
+
+    pub(crate) async fn flush_role_checkpoints(&mut self, role_id: i64) {
+        if !self.persist.has_pending(role_id) {
+            return;
+        }
+        let completions = self
+            .persist
+            .drain_role(&self.stores.checkpoints, role_id, &self.metrics)
+            .await;
+        for completion in completions {
+            let _ = self.apply_checkpoint_completion(completion);
+        }
+    }
+
+    pub(crate) async fn flush_all_checkpoints(&mut self) {
+        if self.persist.is_empty() {
+            return;
+        }
+        let completions = self
+            .persist
+            .drain_all(&self.stores.checkpoints, &self.metrics)
+            .await;
+        let mut freed_final = false;
+        for completion in completions {
+            if self.apply_checkpoint_completion(completion) {
+                freed_final = true;
+            }
+        }
+        if freed_final {
+            self.retry_capacity_cleanups().await;
+        }
+    }
+
     pub(crate) async fn save_final_checkpoint(&mut self, checkpoint: Checkpoint) {
+        if self.persist.has_pending(checkpoint.id) {
+            self.flush_role_checkpoints(checkpoint.id).await;
+        }
         if let Err(error) = self.stores.checkpoints.write_checkpoint(checkpoint).await {
             if let Some(pending) = self.pending_final_checkpoints.get_mut(&checkpoint.id) {
                 pending.checkpoint = checkpoint;
@@ -409,6 +531,7 @@ impl LoopState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn save_checkpoint(&mut self, checkpoint: Checkpoint) -> Result<(), DbError> {
         let current = self
             .sessions
@@ -420,6 +543,9 @@ impl LoopState {
             .map(|role| role.checkpoint.revision);
         if current.is_some_and(|revision| revision != checkpoint.revision) {
             return Ok(());
+        }
+        if self.persist.has_pending(checkpoint.id) {
+            self.flush_role_checkpoints(checkpoint.id).await;
         }
         if let Err(error) = self.stores.checkpoints.write_checkpoint(checkpoint).await {
             for session in self.sessions.values_mut() {
@@ -484,12 +610,18 @@ impl LoopState {
         info!(timeout_ms = timeout.as_millis(), "world drain started");
     }
 
+    pub(crate) fn is_drained(&self) -> bool {
+        self.sessions.is_empty()
+            && self.pending_final_checkpoints.is_empty()
+            && self.persist.is_empty()
+    }
+
     pub(crate) async fn drain_finished(&mut self, now: Instant) -> bool {
         let Some(deadline) = self.lifecycle.drain.deadline else {
             return false;
         };
         if now < deadline {
-            return self.sessions.is_empty() && self.pending_final_checkpoints.is_empty();
+            return self.is_drained();
         }
         let sessions: Vec<u64> = self.sessions.keys().copied().collect();
         info!(
@@ -506,6 +638,7 @@ impl LoopState {
                 warn!(session, %error, "shutdown cleanup deferred");
             }
         }
+        self.flush_all_checkpoints().await;
         let pending: Vec<_> = self
             .pending_final_checkpoints
             .values()
@@ -514,14 +647,15 @@ impl LoopState {
         for checkpoint in pending {
             self.save_final_checkpoint(checkpoint).await;
         }
-        if !self.pending_final_checkpoints.is_empty() {
+        self.flush_all_checkpoints().await;
+        if !self.pending_final_checkpoints.is_empty() || !self.persist.is_empty() {
             warn!("shutdown deadline reached with failed final checkpoints");
         }
         true
     }
 
     pub(crate) fn complete_drain(&mut self) {
-        let result = if self.pending_final_checkpoints.is_empty() {
+        let result = if self.pending_final_checkpoints.is_empty() && self.persist.is_empty() {
             Ok(())
         } else {
             Err("final checkpoints remain unpersisted".into())
@@ -604,6 +738,9 @@ impl LoopState {
             self.role_owner.remove(&role.row.id);
             self.last_combat_ms.remove(&role.row.id);
             self.timed_battle.remove(&role.row.id);
+            if self.persist.has_pending(role.row.id) {
+                self.flush_role_checkpoints(role.row.id).await;
+            }
             self.save_final_checkpoint(role.checkpoint).await;
             info!(role = role.row.id, name = %role.row.name, "role left the world");
         }
@@ -673,6 +810,9 @@ impl LoopState {
             .get(&session_id)
             .map(|session| session.account.clone())
             .ok_or("session is gone")?;
+        if !self.role_owner.contains_key(&req.id) && self.persist.has_pending(req.id) {
+            self.flush_role_checkpoints(req.id).await;
+        }
         if self.pending_final_checkpoints.contains_key(&req.id) {
             self.refuse_select(session_id);
             return Ok(());
@@ -1618,6 +1758,9 @@ impl LoopState {
                     ro3_micro::social::shared_state(self.roles.db().clone(), self.roles.clone());
                 social.unbind_role(session_id, &account, role_id).await;
             }
+            if self.persist.has_pending(role.row.id) {
+                self.flush_role_checkpoints(role.row.id).await;
+            }
             self.save_final_checkpoint(role.checkpoint).await;
             info!(role = role.row.id, name = %role.row.name, "role disconnected");
         }
@@ -2258,8 +2401,18 @@ pub(crate) async fn run_loop(
     }
     let mut ticker = tokio::time::interval(Duration::from_millis(state.config.tick_ms));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    state.async_persist_enabled = true;
     loop {
         tokio::select! {
+            Some(completion) = state.persist.recv_completion() => {
+                state.handle_checkpoint_completion(completion).await;
+                if state.lifecycle.drain.deadline.is_some()
+                    && state.drain_finished(state.clock.now_instant()).await
+                {
+                    state.complete_drain();
+                    break;
+                }
+            }
             command = rx.recv() => {
                 let Some(command) = command else {
                     let sessions: Vec<u64> = state.sessions.keys().copied().collect();
@@ -2268,6 +2421,7 @@ pub(crate) async fn run_loop(
                             warn!(session, %error, "world-loop cleanup deferred");
                         }
                     }
+                    state.flush_all_checkpoints().await;
                     break;
                 };
                 match command {
@@ -2403,12 +2557,18 @@ pub(crate) async fn run_loop(
                             state.complete_drain();
                             break;
                         }
-                        info!(sessions = state.sessions.len(), "waiting for sessions to drain");
+                        info!(
+                            sessions = state.sessions.len(),
+                            in_flight = state.persist.in_flight_count(),
+                            queued = state.persist.queued_count(),
+                            "waiting for sessions to drain"
+                        );
                     }
                 }
             }
             _ = ticker.tick() => {
-                let now = state.clock.now_instant();
+                let tick_start = state.clock.now_instant();
+                let now = tick_start;
                 if state
                     .lifecycle
                     .drain
@@ -2421,6 +2581,26 @@ pub(crate) async fn run_loop(
                     }
                 } else {
                     state.tick().await;
+                    let elapsed_ms = u64::try_from(
+                        state
+                            .clock
+                            .now_instant()
+                            .saturating_duration_since(tick_start)
+                            .as_millis(),
+                    )
+                    .unwrap_or(u64::MAX);
+                    if state
+                        .metrics
+                        .record_tick_duration(elapsed_ms, state.config.tick_ms)
+                    {
+                        warn!(
+                            elapsed_ms,
+                            budget_ms = state.config.tick_ms,
+                            in_flight = state.persist.in_flight_count(),
+                            queued = state.persist.queued_count(),
+                            "world loop tick exceeded budget"
+                        );
+                    }
                     if state.lifecycle.drain.deadline.is_some()
                         && state.drain_finished(state.clock.now_instant()).await
                     {

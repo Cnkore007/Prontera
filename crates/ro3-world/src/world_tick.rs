@@ -228,17 +228,18 @@ impl LoopState {
             .pending_final_checkpoints
             .iter()
             .filter(|(_, pending)| now >= pending.next_attempt)
-            .map(|(id, pending)| (*id, pending.checkpoint))
+            .map(|(_, pending)| pending.checkpoint)
             .collect();
-        for (_, checkpoint) in pending {
-            self.save_final_checkpoint(checkpoint).await;
+        for checkpoint in pending {
+            self.enqueue_checkpoint(checkpoint, persistence::CheckpointKind::Final);
         }
         self.retry_capacity_cleanups().await;
         let mut saves = Vec::new();
-        for session in self.sessions.values_mut() {
-            if let Some(role) = session.role.as_mut() {
+        for session in self.sessions.values() {
+            if let Some(role) = session.role.as_ref() {
                 if role.dirty
                     && !role.scene_loading
+                    && !self.persist.has_pending(role.row.id)
                     && now.duration_since(role.last_save) >= interval
                     && role
                         .retry_after
@@ -249,9 +250,10 @@ impl LoopState {
             }
         }
         for checkpoint in saves {
-            if let Err(error) = self.save_checkpoint(checkpoint).await {
-                warn!(role = checkpoint.id, %error, "position checkpoint failed; will retry");
-            }
+            self.enqueue_checkpoint(checkpoint, persistence::CheckpointKind::Periodic);
+        }
+        if !self.async_persist_enabled {
+            self.flush_all_checkpoints().await;
         }
     }
 

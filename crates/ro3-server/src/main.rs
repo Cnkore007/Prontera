@@ -440,8 +440,6 @@ fn now_secs() -> u64 {
 }
 
 mod metrics {
-    use std::sync::atomic::Ordering;
-
     use serde_json::{json, Value};
 
     pub(crate) fn build_snapshot(
@@ -450,14 +448,23 @@ mod metrics {
         db: ro3_db::MetricsSnapshot,
         messages: &ro3_metrics::MessageMetrics,
     ) -> Value {
+        let world = world_metrics.snapshot();
         json!({
             "tcp": tcp,
             "world": {
-                "messages": world_metrics.messages.load(Ordering::Relaxed),
-                "refused": world_metrics.refused.load(Ordering::Relaxed),
-                "role_selects": world_metrics.role_selects.load(Ordering::Relaxed),
-                "role_creates": world_metrics.role_creates.load(Ordering::Relaxed),
-                "walk_refused": world_metrics.walk_refused.load(Ordering::Relaxed),
+                "messages": world.messages,
+                "refused": world.refused,
+                "role_selects": world.role_selects,
+                "role_creates": world.role_creates,
+                "walk_refused": world.walk_refused,
+                "ticks_total": world.ticks_total,
+                "slow_ticks_total": world.slow_ticks_total,
+                "max_tick_ms": world.max_tick_ms,
+                "checkpoint_async_submitted": world.checkpoint_async_submitted,
+                "checkpoint_async_coalesced": world.checkpoint_async_coalesced,
+                "checkpoint_async_completed": world.checkpoint_async_completed,
+                "checkpoint_async_failed": world.checkpoint_async_failed,
+                "checkpoint_in_flight": world.checkpoint_in_flight,
             },
             "database": {
                 "jobs_total": db.jobs_total,
@@ -475,6 +482,7 @@ mod metrics {
     mod tests {
         use super::*;
         use std::collections::BTreeSet;
+        use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
 
         #[test]
@@ -509,6 +517,18 @@ mod metrics {
             world.role_selects.store(3, Ordering::Relaxed);
             world.role_creates.store(1, Ordering::Relaxed);
             world.walk_refused.store(4, Ordering::Relaxed);
+            world.ticks_total.store(120, Ordering::Relaxed);
+            world.slow_ticks_total.store(2, Ordering::Relaxed);
+            world.max_tick_ms.store(68, Ordering::Relaxed);
+            world
+                .checkpoint_async_submitted
+                .store(19, Ordering::Relaxed);
+            world.checkpoint_async_coalesced.store(5, Ordering::Relaxed);
+            world
+                .checkpoint_async_completed
+                .store(17, Ordering::Relaxed);
+            world.checkpoint_async_failed.store(1, Ordering::Relaxed);
+            world.checkpoint_in_flight.store(1, Ordering::Relaxed);
 
             let messages = ro3_metrics::MessageMetrics::default();
             let measurement =
@@ -536,6 +556,14 @@ mod metrics {
             assert_eq!(snapshot["world"]["role_selects"], 3);
             assert_eq!(snapshot["world"]["role_creates"], 1);
             assert_eq!(snapshot["world"]["walk_refused"], 4);
+            assert_eq!(snapshot["world"]["ticks_total"], 120);
+            assert_eq!(snapshot["world"]["slow_ticks_total"], 2);
+            assert_eq!(snapshot["world"]["max_tick_ms"], 68);
+            assert_eq!(snapshot["world"]["checkpoint_async_submitted"], 19);
+            assert_eq!(snapshot["world"]["checkpoint_async_coalesced"], 5);
+            assert_eq!(snapshot["world"]["checkpoint_async_completed"], 17);
+            assert_eq!(snapshot["world"]["checkpoint_async_failed"], 1);
+            assert_eq!(snapshot["world"]["checkpoint_in_flight"], 1);
 
             assert_eq!(snapshot["database"]["jobs_total"], 17);
             assert_eq!(snapshot["database"]["groups_total"], 5);

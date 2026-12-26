@@ -2,6 +2,37 @@
 
 use super::*;
 
+struct SceneAoiContext {
+    grid: aoi::SpatialGrid,
+    forced: HashSet<aoi::Entity>,
+    extra: Vec<aoi::Candidate>,
+    now_secs: i64,
+}
+
+impl SceneAoiContext {
+    fn new(now_secs: i64) -> Self {
+        Self {
+            grid: aoi::SpatialGrid::for_leave_radius(),
+            forced: HashSet::new(),
+            extra: Vec::new(),
+            now_secs,
+        }
+    }
+}
+
+fn encode_entity_envelope<M: Message>(msg_id: u32, message: &M) -> Bytes {
+    let body = message.encode_to_vec();
+    let mut parameters = Vec::with_capacity(4 + body.len());
+    parameters.extend_from_slice(&msg_id.to_le_bytes());
+    parameters.extend_from_slice(&body);
+    let envelope = EntityMessage {
+        parameters,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    Bytes::from(envelope)
+}
+
 impl LoopState {
     /// A new role starts at the spawn scene's scene-editor born point (upstream
     /// `SceneService.BornPoint`), else at the client's default spawn constants.
@@ -675,9 +706,12 @@ impl LoopState {
             bases,
             ..Default::default()
         };
+        let encoded = view.encode_to_vec();
         // The newcomer is not in `scenes` yet; existing viewers see the new monsters now.
-        for peer in self.scenes.get(&scene).cloned().unwrap_or_default() {
-            self.send_game(peer, msg_id::SYNC_AOI_VIEW, &view);
+        if let Some(peers) = self.scenes.get(&scene) {
+            for &peer in peers {
+                self.send_game_encoded(peer, msg_id::SYNC_AOI_VIEW, &encoded);
+            }
         }
     }
 
@@ -2009,7 +2043,7 @@ impl LoopState {
         let viewer_id = viewer.row.id;
         let scene = viewer.scene;
         let instance_id = viewer.instance_id;
-        let visible = self.aoi.get(&session_id).cloned().unwrap_or_default();
+        let visible = self.aoi.get(&session_id);
         let mut candidates = self
             .scenes
             .get(&scene)
@@ -2021,7 +2055,7 @@ impl LoopState {
                 role.instance_id == instance_id
                     && !role.scene_loading
                     && role.row.id != viewer_id
-                    && !visible.contains(&aoi::Entity::Role(role.row.id))
+                    && visible.is_none_or(|set| !set.contains(&aoi::Entity::Role(role.row.id)))
             })
             .map(|role| {
                 let dx = role.pos[0] - viewer.pos[0];
@@ -2107,9 +2141,13 @@ impl LoopState {
         self.send_scripted_ride_states(session_id);
         self.send_name_boards(session_id);
         self.send_one_piece_map(session_id);
-        for peer in peers {
-            self.sync_aoi(peer, false);
-            self.send_name_boards(peer);
+        if !peers.is_empty() {
+            let mut ctx = SceneAoiContext::new(self.clock.now_secs() as i64);
+            self.populate_scene_aoi(scene, instance_id, &mut ctx);
+            for peer in peers {
+                self.sync_aoi_with_context(peer, scene, instance_id, false, &mut ctx);
+                self.send_name_boards(peer);
+            }
         }
     }
 
@@ -2189,9 +2227,13 @@ impl LoopState {
                     .collect()
             })
             .unwrap_or_default();
-        for peer in peers {
-            self.sync_aoi(peer, false);
-            self.send_name_boards(peer);
+        if !peers.is_empty() {
+            let mut ctx = SceneAoiContext::new(self.clock.now_secs() as i64);
+            self.populate_scene_aoi(scene, instance_id, &mut ctx);
+            for peer in peers {
+                self.sync_aoi_with_context(peer, scene, instance_id, false, &mut ctx);
+                self.send_name_boards(peer);
+            }
         }
         if instance_id != 0 && !self.instance_has_loaded_or_loading_member(scene, instance_id) {
             self.cleanup_instance_monsters(instance_id);
@@ -2345,38 +2387,13 @@ impl LoopState {
             .retain(|(_, instance, _), _| *instance != instance_id);
     }
 
-    /// Visibility for a freshly loaded client. Each client keeps its own visible set so the
-    /// 60 m view radius and 68 m leave radius can differ without thrashing at the boundary.
-    pub(crate) fn sync_aoi(&mut self, session_id: u64, reset: bool) {
-        let Some(session) = self.sessions.get(&session_id) else {
-            return;
-        };
-        let Some(role) = session.role.as_ref() else {
-            return;
-        };
-        let scene = role.scene;
-        let instance_id = role.instance_id;
-        let pos = role.pos;
-        let view_limit = session.view_limit;
-        if self
-            .sessions
-            .get(&session_id)
-            .is_some_and(|session| session.self_pending)
-            || self
-                .sessions
-                .get(&session_id)
-                .and_then(|session| session.role.as_ref())
-                .is_some_and(|role| role.scene_loading)
-        {
-            return;
-        }
-
-        let mut candidates = Vec::new();
+    fn populate_scene_aoi(&self, scene: i64, instance_id: i64, ctx: &mut SceneAoiContext) {
+        let grid = &mut ctx.grid;
+        let forced = &mut ctx.forced;
+        grid.clear();
+        forced.clear();
         if let Some(members) = self.scenes.get(&scene) {
             for member in members {
-                if *member == session_id {
-                    continue;
-                }
                 let Some(session) = self.sessions.get(member) else {
                     continue;
                 };
@@ -2390,7 +2407,7 @@ impl LoopState {
                 else {
                     continue;
                 };
-                candidates.push(aoi::Candidate {
+                grid.insert(aoi::Candidate {
                     entity: aoi::Entity::Role(role.row.id),
                     pos: role.pos,
                 });
@@ -2410,23 +2427,23 @@ impl LoopState {
                 else {
                     continue;
                 };
-                candidates.push(aoi::Candidate {
+                grid.insert(aoi::Candidate {
                     entity: aoi::Entity::Monster(unit.uid),
                     pos: unit.pos,
                 });
             }
         }
         for npc in &self.world_data.map(scene).npcs {
-            candidates.push(aoi::Candidate {
+            grid.insert(aoi::Candidate {
                 entity: aoi::Entity::Npc(npc.uid),
                 pos: [npc.x, npc.y, npc.z],
             });
         }
-        candidates.extend(self.gathering_candidates(scene, instance_id));
-        candidates.extend(self.rift_candidates(scene, instance_id));
-        candidates.extend(self.melody_prop_candidates(scene, instance_id));
+        grid.extend(self.gathering_candidates(scene, instance_id));
+        grid.extend(self.rift_candidates(scene, instance_id));
+        grid.extend(self.melody_prop_candidates(scene, instance_id));
         if instance_id == 0 {
-            candidates.extend(
+            grid.extend(
                 self.stalls
                     .values()
                     .filter(|row| !row.ended && row.scene_entry == scene)
@@ -2441,61 +2458,100 @@ impl LoopState {
             .values()
             .filter(|ground| ground.scene == scene && ground.instance_id == instance_id)
         {
-            candidates.push(aoi::Candidate {
+            grid.insert(aoi::Candidate {
                 entity: aoi::Entity::Npc(ground.uid as i64),
                 pos: ground.pos,
             });
         }
-        if let Some(role) = self
+        if instance_id != 0 {
+            if let Some(script) = self.instance_scripts.get(&instance_id) {
+                grid.extend(self.scripted_actor_candidates(scene, &script.actors));
+            }
+            grid.extend(self.casual_supply_candidates(instance_id));
+            grid.extend(self.survivor_candidates(instance_id));
+            grid.extend(self.raid_trial_candidates(scene, instance_id));
+            grid.extend(tower_pets::candidates(&self.tower_pets, scene, instance_id));
+            grid.extend(self.scripted_companion_candidates(scene, instance_id));
+            grid.extend(self.guild_challenge_actor_candidates(scene, instance_id));
+        }
+        for (uid, flight) in &self.scripted_flights {
+            if flight.scene == scene && flight.instance_id == instance_id {
+                forced.insert(aoi::Entity::Monster(*uid));
+            }
+        }
+    }
+
+    fn viewer_extra_aoi_candidates(&self, session_id: u64, ctx: &mut SceneAoiContext) {
+        let extra = &mut ctx.extra;
+        extra.clear();
+        let Some(role) = self
             .sessions
             .get(&session_id)
             .and_then(|session| session.role.as_ref())
-        {
-            candidates.extend(self.war_machine_aoi_candidates(role));
-            candidates.extend(self.territory_escort_cargo_aoi(
-                &self.territory_escort,
-                role,
-                self.clock.now_secs() as i64,
-            ));
-            candidates.extend(self.territory_escort_cart_aoi(
-                &self.territory_escort,
-                &self.dungeon_rt.territory_escort_carts,
-                role,
-                self.clock.now_secs() as i64,
-            ));
-        }
-        if instance_id != 0 {
-            if let Some(script) = self.instance_scripts.get(&instance_id) {
-                candidates.extend(self.scripted_actor_candidates(scene, &script.actors));
-            }
-            candidates.extend(self.casual_supply_candidates(instance_id));
-            candidates.extend(self.survivor_candidates(instance_id));
-            candidates.extend(self.raid_trial_candidates(scene, instance_id));
-            candidates.extend(tower_pets::candidates(&self.tower_pets, scene, instance_id));
-            candidates.extend(self.scripted_companion_candidates(scene, instance_id));
-            candidates.extend(self.guild_challenge_actor_candidates(scene, instance_id));
-        }
+        else {
+            return;
+        };
+        extra.extend(self.war_machine_aoi_candidates(role));
+        let cargo = self.territory_escort_cargo_aoi(&self.territory_escort, role, ctx.now_secs);
+        extra.extend(cargo);
+        let carts = self.territory_escort_cart_aoi(
+            &self.territory_escort,
+            &self.dungeon_rt.territory_escort_carts,
+            role,
+            ctx.now_secs,
+        );
+        extra.extend(carts);
+    }
 
-        let previous = self.aoi.get(&session_id).cloned().unwrap_or_default();
-        let forced = self
-            .scripted_flights
-            .iter()
-            .filter_map(|(uid, flight)| {
-                (flight.scene == scene && flight.instance_id == instance_id)
-                    .then_some(aoi::Entity::Monster(*uid))
-            })
-            .collect::<HashSet<_>>();
-        let selection = aoi::select_from_with_limit_and_forced(
-            &previous,
-            &candidates,
+    fn sync_aoi_with_context(
+        &mut self,
+        session_id: u64,
+        scene: i64,
+        instance_id: i64,
+        reset: bool,
+        ctx: &mut SceneAoiContext,
+    ) {
+        let Some(session) = self.sessions.get(&session_id) else {
+            return;
+        };
+        if session.self_pending {
+            return;
+        }
+        let Some(role) = session.role.as_ref() else {
+            return;
+        };
+        if role.scene_loading || role.scene != scene || role.instance_id != instance_id {
+            return;
+        }
+        let role_id = role.row.id;
+        let pos = role.pos;
+        let view_limit = session.view_limit;
+        self.viewer_extra_aoi_candidates(session_id, ctx);
+        let empty = HashSet::new();
+        let previous = self.aoi.get(&session_id).unwrap_or(&empty);
+        let selection = ctx.grid.select_for_viewer(
+            previous,
             pos,
             reset,
             view_limit,
-            &forced,
+            &ctx.forced,
+            &ctx.extra,
+            Some(role_id),
         );
+        self.apply_aoi_selection(session_id, scene, instance_id, reset, selection);
+    }
+
+    fn apply_aoi_selection(
+        &mut self,
+        session_id: u64,
+        scene: i64,
+        instance_id: i64,
+        reset: bool,
+        selection: aoi::Selection,
+    ) {
         if reset || !selection.entered.is_empty() || !selection.left.is_empty() {
             let now = self.clock.now_ms();
-            let mut bases = Vec::new();
+            let mut bases = Vec::with_capacity(selection.entered.len());
             for entity in &selection.entered {
                 if let Some(base) = tower_pets::entity(&self.tower_pets, *entity, now) {
                     bases.push(base);
@@ -2656,20 +2712,54 @@ impl LoopState {
         self.casual_madogear_seen(session_id);
     }
 
+    /// Visibility for a freshly loaded client. Each client keeps its own visible set so the
+    /// 60 m view radius and 68 m leave radius can differ without thrashing at the boundary.
+    pub(crate) fn sync_aoi(&mut self, session_id: u64, reset: bool) {
+        let Some(session) = self.sessions.get(&session_id) else {
+            return;
+        };
+        if session.self_pending {
+            return;
+        }
+        let Some(role) = session.role.as_ref() else {
+            return;
+        };
+        if role.scene_loading {
+            return;
+        }
+        let scene = role.scene;
+        let instance_id = role.instance_id;
+        let mut ctx = SceneAoiContext::new(self.clock.now_secs() as i64);
+        self.populate_scene_aoi(scene, instance_id, &mut ctx);
+        self.sync_aoi_with_context(session_id, scene, instance_id, reset, &mut ctx);
+    }
+
     pub(crate) fn sync_all_aoi(&mut self) {
-        let sessions: Vec<u64> = self
-            .sessions
-            .iter()
-            .filter_map(|(session_id, session)| {
-                session
-                    .role
-                    .as_ref()
-                    .filter(|role| !role.scene_loading)
-                    .map(|_| *session_id)
-            })
-            .collect();
-        for session_id in sessions {
-            self.sync_aoi(session_id, false);
+        let mut groups: HashMap<(i64, i64), Vec<u64>> = HashMap::new();
+        for (&session_id, session) in &self.sessions {
+            if session.self_pending {
+                continue;
+            }
+            let Some(role) = session.role.as_ref() else {
+                continue;
+            };
+            if role.scene_loading {
+                continue;
+            }
+            groups
+                .entry((role.scene, role.instance_id))
+                .or_default()
+                .push(session_id);
+        }
+        if groups.is_empty() {
+            return;
+        }
+        let mut ctx = SceneAoiContext::new(self.clock.now_secs() as i64);
+        for ((scene, instance_id), session_ids) in groups {
+            self.populate_scene_aoi(scene, instance_id, &mut ctx);
+            for session_id in session_ids {
+                self.sync_aoi_with_context(session_id, scene, instance_id, false, &mut ctx);
+            }
         }
     }
 
@@ -2683,15 +2773,10 @@ impl LoopState {
         let Some(members) = self.scenes.get(&scene) else {
             return;
         };
-        let body = message.encode_to_vec();
-        let mut parameters = Vec::with_capacity(4 + body.len());
-        parameters.extend_from_slice(&msg_id.to_le_bytes());
-        parameters.extend_from_slice(&body);
-        let envelope = EntityMessage {
-            parameters,
-            ..Default::default()
+        if members.is_empty() || (members.len() == 1 && members.contains(&except)) {
+            return;
         }
-        .encode_to_vec();
+        let envelope = encode_entity_envelope(msg_id, message);
         for member in members {
             if *member == except {
                 continue;
@@ -2754,15 +2839,10 @@ impl LoopState {
         let Some(members) = self.scenes.get(&scene) else {
             return;
         };
-        let body = message.encode_to_vec();
-        let mut parameters = Vec::with_capacity(4 + body.len());
-        parameters.extend_from_slice(&msg_id.to_le_bytes());
-        parameters.extend_from_slice(&body);
-        let envelope = EntityMessage {
-            parameters,
-            ..Default::default()
+        if members.is_empty() || (members.len() == 1 && members.contains(&except)) {
+            return;
         }
-        .encode_to_vec();
+        let envelope = encode_entity_envelope(msg_id, message);
         for member in members {
             if *member == except {
                 continue;
@@ -2808,19 +2888,15 @@ impl LoopState {
         let Some(members) = self.scenes.get(&scene) else {
             return;
         };
+        if members.is_empty() || (members.len() == 1 && members.contains(&except)) {
+            return;
+        }
         let source_session = match entity {
             aoi::Entity::Role(id) => self.role_owner.get(&id).copied(),
             _ => None,
         };
-        let body = message.encode_to_vec();
-        let mut parameters = Vec::with_capacity(4 + body.len());
-        parameters.extend_from_slice(&msg_id.to_le_bytes());
-        parameters.extend_from_slice(&body);
-        let envelope = EntityMessage {
-            parameters,
-            ..Default::default()
-        }
-        .encode_to_vec();
+        let envelope = encode_entity_envelope(msg_id, message);
+        let always_visible = self.entity_always_visible(scene, instance_id, entity);
         for member in members {
             if *member == except {
                 continue;
@@ -2835,8 +2911,7 @@ impl LoopState {
             let visible = session.role.as_ref().is_some_and(|role| {
                 role.instance_id == instance_id
                     && !role.scene_loading
-                    && (self.entity_always_visible(scene, instance_id, entity)
-                        || aoi::within_leave(source_pos, role.pos))
+                    && (always_visible || aoi::within_leave(source_pos, role.pos))
                     && (is_source || self.aoi.get(member).is_none_or(|set| set.contains(&entity)))
             });
             if visible {
