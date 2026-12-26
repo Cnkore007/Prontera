@@ -531,6 +531,7 @@ impl LoopState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn save_checkpoint(&mut self, checkpoint: Checkpoint) -> Result<(), DbError> {
         let current = self
             .sessions
