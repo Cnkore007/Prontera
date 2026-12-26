@@ -827,7 +827,7 @@ impl LoopState {
                 .map_err(|error| format!("invalid item use times: {error}"))?,
             None => DbItemsInfo::default(),
         };
-        let now = self.clock.now_ms();
+        let now = self.now_ms();
         let item_cds = item_use_times
             .item_cds
             .as_ref()
@@ -1057,10 +1057,10 @@ impl LoopState {
 
         let assets = RoleAssets {
             basic_info: Some(base_info(&role, &account, Some(&selected_power))),
-            server_time_ms: self.clock.now_ms(),
+            server_time_ms: self.now_ms(),
             server_info: Some(ServerBasicInfo {
                 server_open_time: self.config.server_open_time_secs,
-                server_logic_time: self.clock.now_secs(),
+                server_logic_time: self.now_secs(),
             }),
             ..Default::default()
         };
@@ -1640,7 +1640,7 @@ impl LoopState {
         }
         let entity = entity_info.as_deref().and_then(reconnect::parse_mailbox);
         let candidate = auth.as_deref().and_then(reconnect::parse_auth);
-        let now = self.clock.now_instant();
+        let now = self.now_instant();
         if !channel.is_encrypted()
             || !channel.is_open()
             || self
