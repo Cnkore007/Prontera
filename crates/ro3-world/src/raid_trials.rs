@@ -1082,9 +1082,10 @@ impl LoopState {
             self.publish_buff_removed(session_id, &removed);
             self.rebuild_player_properties(session_id);
             self.publish_player_stats(session_id, false);
-            let mut runtime = self.raid_trials.remove(&instance_id).unwrap();
-            self.end_raid_trial(&mut runtime, true, now);
-            self.raid_trials.insert(instance_id, runtime);
+            if let Some(mut runtime) = self.raid_trials.remove(&instance_id) {
+                self.end_raid_trial(&mut runtime, true, now);
+                self.raid_trials.insert(instance_id, runtime);
+            }
         }
     }
 
@@ -1124,9 +1125,10 @@ impl LoopState {
                     .all(|object| object.gone)
         };
         if solved {
-            let mut runtime = self.raid_trials.remove(&instance_id).unwrap();
-            self.end_raid_trial(&mut runtime, true, crate::now_ms());
-            self.raid_trials.insert(instance_id, runtime);
+            if let Some(mut runtime) = self.raid_trials.remove(&instance_id) {
+                self.end_raid_trial(&mut runtime, true, crate::now_ms());
+                self.raid_trials.insert(instance_id, runtime);
+            }
         }
     }
 
@@ -1152,13 +1154,12 @@ impl LoopState {
             })
             .unwrap_or_default();
         for (actor_uid, monster_uid) in caught {
-            let mut runtime = self.raid_trials.remove(&instance_id).unwrap();
-            self.remove_raid_trial_object(
-                runtime.active.as_mut().unwrap(),
-                actor_uid,
-                crate::now_ms(),
-            );
-            self.raid_trials.insert(instance_id, runtime);
+            if let Some(mut runtime) = self.raid_trials.remove(&instance_id) {
+                if let Some(active) = runtime.active.as_mut() {
+                    self.remove_raid_trial_object(active, actor_uid, crate::now_ms());
+                }
+                self.raid_trials.insert(instance_id, runtime);
+            }
             if let Some(monster_uid) = monster_uid {
                 self.kill_monster(monster_uid, crate::now_ms());
             }
@@ -1182,9 +1183,10 @@ impl LoopState {
                     }
             });
         if solved {
-            let mut runtime = self.raid_trials.remove(&instance_id).unwrap();
-            self.end_raid_trial(&mut runtime, true, crate::now_ms());
-            self.raid_trials.insert(instance_id, runtime);
+            if let Some(mut runtime) = self.raid_trials.remove(&instance_id) {
+                self.end_raid_trial(&mut runtime, true, crate::now_ms());
+                self.raid_trials.insert(instance_id, runtime);
+            }
         }
     }
 }
@@ -1257,7 +1259,7 @@ impl LoopState {
             return Some(response);
         }
         let now = crate::now_ms();
-        let boss_uid = self.raid_trials[&instance_id].boss_uid;
+        let boss_uid = self.raid_trials.get(&instance_id)?.boss_uid;
         if object.spec.use_kind == "color" {
             let Some(color) = object.color else {
                 response.result = crate::npc::ERROR_NPC_PARAMETER;
@@ -2044,12 +2046,19 @@ impl LoopState {
                 });
             }
             if trial.rule == "compose" {
-                replay_offset = (replay_offset
-                    + objects
-                        .iter()
-                        .filter(|object| object.spec_index == spec_index)
-                        .count())
-                    % trial.replay.as_ref().unwrap().pool.len();
+                if let Some(pool_len) = trial
+                    .replay
+                    .as_ref()
+                    .map(|replay| replay.pool.len())
+                    .filter(|&len| len > 0)
+                {
+                    replay_offset = (replay_offset
+                        + objects
+                            .iter()
+                            .filter(|object| object.spec_index == spec_index)
+                            .count())
+                        % pool_len;
+                }
             }
         }
         runtime.replay_offset = replay_offset;
@@ -2189,16 +2198,9 @@ impl LoopState {
                 }
             }
         }
+        let trial = run.trial.clone();
+        let count = run.objects.iter().filter(|object| !object.pickup).count() as u32;
         runtime.active = Some(run);
-        let trial = runtime.active.as_ref().unwrap().trial.clone();
-        let count = runtime
-            .active
-            .as_ref()
-            .unwrap()
-            .objects
-            .iter()
-            .filter(|object| !object.pickup)
-            .count() as u32;
         let tips = trial
             .tip_by_count
             .get(&count)
@@ -2216,7 +2218,9 @@ impl LoopState {
             }
         }
         if trial.boss.show > 0 {
-            self.play_raid_trial_show(runtime.active.as_mut().unwrap(), boss_uid, now);
+            if let Some(active) = runtime.active.as_mut() {
+                self.play_raid_trial_show(active, boss_uid, now);
+            }
         }
         if let Some(charge) = trial.charge.as_ref() {
             let charge = charge.clone();
@@ -2239,12 +2243,9 @@ impl LoopState {
                 );
             }
         }
-        self.advance_raid_trial_fuses(
-            runtime.active.as_mut().unwrap(),
-            &participants,
-            boss_uid,
-            now,
-        );
+        if let Some(active) = runtime.active.as_mut() {
+            self.advance_raid_trial_fuses(active, &participants, boss_uid, now);
+        }
     }
 
     fn send_raid_trial_tip(&mut self, instance_id: i64, tip: i32, trial: &RaidTrial) {
@@ -2623,14 +2624,10 @@ impl LoopState {
         let mut zones = run
             .objects
             .iter()
-            .filter(|object| !object.gone && object.spec.burst.is_some())
-            .map(|object| {
-                (
-                    object.actor_uid,
-                    object.spec.burst.clone().unwrap(),
-                    object.pos,
-                    object.face,
-                )
+            .filter(|object| !object.gone)
+            .filter_map(|object| {
+                let burst = object.spec.burst.clone()?;
+                Some((object.actor_uid, burst, object.pos, object.face))
             })
             .collect::<Vec<_>>();
         zones.sort_by_key(|(uid, _, _, _)| *uid);
@@ -3125,9 +3122,10 @@ impl LoopState {
                 .iter()
                 .any(|object| !object.pickup && !object.gone && object.spec.approach_ms > 0)
         {
-            let mut runtime = self.raid_trials.remove(&run.instance_id).unwrap();
-            self.end_raid_trial(&mut runtime, true, now);
-            self.raid_trials.insert(run.instance_id, runtime);
+            if let Some(mut runtime) = self.raid_trials.remove(&run.instance_id) {
+                self.end_raid_trial(&mut runtime, true, now);
+                self.raid_trials.insert(run.instance_id, runtime);
+            }
         }
     }
 
@@ -3429,7 +3427,7 @@ impl LoopState {
         now: u64,
     ) {
         for object in &mut run.objects {
-            let Some((length, _)) = object.spec.lane else {
+            let Some((length, width)) = object.spec.lane else {
                 continue;
             };
             if !object.spec.sweep
@@ -3463,12 +3461,9 @@ impl LoopState {
                     .copied()
                     .unwrap_or([forward - object.judged_travelled, side]);
                 object.seen.insert(participant.role_id, now_local);
-                let half = object.spec.lane.unwrap().1 * 0.5;
-                let hit = segment_hits_square(before, now_local, half);
-                if segment_hits_square(before, now_local, object.spec.lane.unwrap().1 * 0.5) {
+                let half = width * 0.5;
+                if segment_hits_square(before, now_local, half) {
                     run.swept_role_ids.insert(participant.role_id);
-                }
-                if hit {
                     let knock_due = object.spec.knock.as_ref().is_none_or(|_| {
                         run.knock_again_ms
                             .get(&participant.role_id)
@@ -3527,10 +3522,9 @@ impl LoopState {
                 if let Some(step) = run.objects[object_index].replay_step {
                     if !run.recorded.contains(&step) {
                         run.recorded.push(step);
-                        self.send_raid_trial_say(
-                            participant.session_id,
-                            run.trial.replay.as_ref().unwrap().step_tip,
-                        );
+                        if let Some(replay) = run.trial.replay.as_ref() {
+                            self.send_raid_trial_say(participant.session_id, replay.step_tip);
+                        }
                     }
                 }
             }
@@ -3660,7 +3654,9 @@ impl LoopState {
         }
         for index in 0..run.objects.len() {
             let (before, after) = run.objects.split_at_mut(index);
-            let (object, rest) = after.split_first_mut().unwrap();
+            let Some((object, rest)) = after.split_first_mut() else {
+                continue;
+            };
             let Some(shuffle) = object.spec.shuffle.as_ref() else {
                 continue;
             };

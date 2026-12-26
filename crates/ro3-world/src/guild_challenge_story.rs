@@ -50,28 +50,26 @@ fn story_event(scene: i64, plot: i64) -> DungeonEventNotify {
 
 impl crate::LoopState {
     pub(super) fn guild_challenge_opening_story(&mut self, run_id: i64, session_id: u64) {
-        let Some(run) = self.guild_challenge.runs.get(&run_id) else {
+        if self
+            .world_data
+            .data()
+            .row("PlotInterpretation", OPENING)
+            .is_none()
+        {
+            return;
+        }
+        let Some(run) = self.guild_challenge.runs.get_mut(&run_id) else {
             return;
         };
         if run.stage != 1
             || run.started_ms.is_some()
             || run.settled
             || run.opening_sent.contains(&session_id)
-            || self
-                .world_data
-                .data()
-                .row("PlotInterpretation", OPENING)
-                .is_none()
         {
             return;
         }
         let scene = run.scene;
-        self.guild_challenge
-            .runs
-            .get_mut(&run_id)
-            .unwrap()
-            .opening_sent
-            .insert(session_id);
+        run.opening_sent.insert(session_id);
         self.send_game(
             session_id,
             msg_id::DUNGEON_EVENT,
@@ -127,7 +125,9 @@ impl crate::LoopState {
             .copied()
             .filter(|session_id| present.contains(session_id))
             .collect();
-        let run = self.guild_challenge.runs.get_mut(&run_id).unwrap();
+        let Some(run) = self.guild_challenge.runs.get_mut(&run_id) else {
+            return;
+        };
         run.story = story;
         run.story_watchers = watchers;
         run.story_deadline_ms = crate::now_ms().saturating_add(STORY_WAIT_MS);
@@ -390,8 +390,8 @@ impl crate::LoopState {
                     .insert(*session_id, run_id);
             }
         }
-        self.guild_challenge.runs.insert(run_id, run.clone());
-        self.guild_challenge.runs.get_mut(&run_id).unwrap().scene = lobby;
+        run.scene = lobby;
+        self.guild_challenge.runs.insert(run_id, run);
         self.sync_guild_challenge_story_actors(run_id, &specs);
     }
 }

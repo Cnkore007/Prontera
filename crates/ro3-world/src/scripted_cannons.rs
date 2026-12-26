@@ -318,8 +318,7 @@ impl crate::LoopState {
         true
     }
 
-    fn scripted_cannon_status(&self, session_id: u64, seat: CannonSeat) -> InteractChangeNtf {
-        let role_id = self.sessions[&session_id].role.as_ref().unwrap().row.id;
+    fn scripted_cannon_status(role_id: i64, seat: CannonSeat) -> InteractChangeNtf {
         InteractChangeNtf {
             uid: role_id,
             data_info: Some(InteractInfo {
@@ -337,8 +336,14 @@ impl crate::LoopState {
     }
 
     fn send_scripted_cannon_status(&self, session_id: u64, seat: CannonSeat) {
-        let notify = self.scripted_cannon_status(session_id, seat);
-        let role = self.sessions[&session_id].role.as_ref().unwrap();
+        let Some(role) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.role.as_ref())
+        else {
+            return;
+        };
+        let notify = Self::scripted_cannon_status(role.row.id, seat);
         self.send_game(
             session_id,
             war_projectiles::MSG_INTERACT_CHANGE_NTF,

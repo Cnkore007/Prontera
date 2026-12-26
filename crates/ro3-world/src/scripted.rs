@@ -1487,7 +1487,7 @@ impl SceneActors {
             now,
         );
         let actor = next.active[index].clone();
-        let buffs = next.bodies[&uid].buffs.clone();
+        let buffs = body.buffs.clone();
         *self = next;
         world.actor_buffs_changed(scene, instance_id, &actor, placement, &buffs, &delta);
         Some(delta)
@@ -2532,7 +2532,7 @@ impl LoopState {
         interaction_id: i32,
         carrier_uid: Option<u64>,
     ) -> bool {
-        let Some(script) = self.instance_scripts.get(&instance_id) else {
+        let Some(script) = self.instance_scripts.get_mut(&instance_id) else {
             return false;
         };
         let Some(step) = script.scene.steps.get(script.step) else {
@@ -2541,11 +2541,7 @@ impl LoopState {
         let Some(index) = match_scripted_interaction(step, interaction_id) else {
             return false;
         };
-        self.instance_scripts
-            .get_mut(&instance_id)
-            .unwrap()
-            .seen
-            .insert(index);
+        script.seen.insert(index);
         self.advance_script_instance_with_carrier(instance_id, carrier_uid, false);
         true
     }

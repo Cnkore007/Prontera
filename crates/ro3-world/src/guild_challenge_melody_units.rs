@@ -244,11 +244,11 @@ impl LoopState {
             MelodyStep::WaterWall => {
                 self.spawn_guild_challenge_melody_shadows(run_id);
                 self.spawn_guild_challenge_melody_almagias(run_id);
-                let almagias = self.melody_encounters[&run_id]
-                    .almagias
-                    .iter()
-                    .copied()
-                    .collect::<Vec<_>>();
+                let almagias = self
+                    .melody_encounters
+                    .get(&run_id)
+                    .map(|runtime| runtime.almagias.iter().copied().collect::<Vec<_>>())
+                    .unwrap_or_default();
                 for uid in almagias {
                     let Some(unit) = self.monsters.get_mut(&uid) else {
                         continue;
@@ -497,7 +497,9 @@ impl LoopState {
         );
         let cast_serial;
         {
-            let unit = self.monsters.get_mut(&caster).unwrap();
+            let Some(unit) = self.monsters.get_mut(&caster) else {
+                return false;
+            };
             if unit.boss_rotation.is_none() {
                 let template = unit.template.clone();
                 let mut book = ro3_data::boss_skills::BossSkillSets::new(
@@ -551,32 +553,35 @@ impl LoopState {
                     .points
                     .get(&20)
                     .map_or(unit.pos[1], |point| point.y);
-                let runtime = self.melody_encounters.get_mut(&run_id).unwrap();
-                let boss = self.melody_runs.get(&run_id).unwrap().boss;
-                if skill.logic.to_ascii_lowercase().starts_with(FIN_FAMILY) {
-                    runtime.waves.plan_fins(
-                        self.world_data.as_ref(),
-                        unit.scene,
-                        &skill.logic,
-                        unit.pos,
-                        face,
-                        height,
-                        caster,
-                        boss,
-                        skill_id,
-                    );
-                } else if skill.logic.to_ascii_lowercase().starts_with(WALL_STEM) {
-                    runtime.waves.plan_wall(
-                        self.world_data.as_ref(),
-                        unit.scene,
-                        run_id,
-                        height,
-                        caster,
-                        boss,
-                        skill_id,
-                    );
-                } else {
-                    runtime.waves.plan_vortex(unit.pos, caster, boss, skill_id);
+                if let (Some(runtime), Some(boss)) = (
+                    self.melody_encounters.get_mut(&run_id),
+                    self.melody_runs.get(&run_id).map(|melody| melody.boss),
+                ) {
+                    if skill.logic.to_ascii_lowercase().starts_with(FIN_FAMILY) {
+                        runtime.waves.plan_fins(
+                            self.world_data.as_ref(),
+                            unit.scene,
+                            &skill.logic,
+                            unit.pos,
+                            face,
+                            height,
+                            caster,
+                            boss,
+                            skill_id,
+                        );
+                    } else if skill.logic.to_ascii_lowercase().starts_with(WALL_STEM) {
+                        runtime.waves.plan_wall(
+                            self.world_data.as_ref(),
+                            unit.scene,
+                            run_id,
+                            height,
+                            caster,
+                            boss,
+                            skill_id,
+                        );
+                    } else {
+                        runtime.waves.plan_vortex(unit.pos, caster, boss, skill_id);
+                    }
                 }
             } else {
                 Self::queue_boss_ground_warnings(
@@ -642,7 +647,9 @@ impl LoopState {
             .as_ref()
             .map_or(0, |rotation| rotation.runtime.cast_serial);
         let until = unit.busy_until_ms;
-        let melody = self.melody_runs.get_mut(&run_id).unwrap();
+        let Some(melody) = self.melody_runs.get_mut(&run_id) else {
+            return;
+        };
         let final_harp = melody.next >= 7;
         let skill_id = if final_harp {
             super::guild_challenge_melody::HARP_SKILL
@@ -660,9 +667,10 @@ impl LoopState {
                 melody.hold_until_ms = melody.hold_until_ms.saturating_add(late);
                 melody.hold_from_ms = now;
                 let end = melody.hold_until_ms;
-                let run = self.guild_challenge.runs[&run_id].clone();
-                for session_id in self.guild_challenge_room_members(&run) {
-                    self.melody_give_lope(session_id, end);
+                if let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() {
+                    for session_id in self.guild_challenge_room_members(&run) {
+                        self.melody_give_lope(session_id, end);
+                    }
                 }
             }
         }
@@ -679,7 +687,9 @@ impl LoopState {
             .cloned()
             .collect::<Vec<_>>();
         for spec in specs {
-            let scene = self.guild_challenge.runs[&run_id].scene;
+            let Some(scene) = self.guild_challenge.runs.get(&run_id).map(|run| run.scene) else {
+                continue;
+            };
             let Some(at) = self.world_data.map(scene).points.get(&spec.point).copied() else {
                 continue;
             };
@@ -715,7 +725,9 @@ impl LoopState {
             if exists {
                 continue;
             }
-            let scene = self.guild_challenge.runs[&run_id].scene;
+            let Some(scene) = self.guild_challenge.runs.get(&run_id).map(|run| run.scene) else {
+                continue;
+            };
             let Some(at) = self.world_data.map(scene).points.get(&spec.point).copied() else {
                 continue;
             };
@@ -752,8 +764,7 @@ impl LoopState {
             unit.control.forbidden |= crate::forbidden_mask(1);
         }
         self.monsters.insert(uid, unit);
-        {
-            let runtime = self.melody_encounters.get_mut(&run_id).unwrap();
+        if let Some(runtime) = self.melody_encounters.get_mut(&run_id) {
             runtime.spawned.insert(uid);
             if spec.hidden {
                 runtime.almagias.insert(uid);
@@ -764,11 +775,9 @@ impl LoopState {
         self.sync_all_aoi();
         if !spec.hidden {
             if let Some((target, _, _)) = self.melody_nearest_target(run_id, [at.x, at.y, at.z]) {
-                crate::engage(
-                    self.monsters.get_mut(&uid).unwrap(),
-                    target,
-                    crate::now_ms(),
-                );
+                if let Some(unit) = self.monsters.get_mut(&uid) {
+                    crate::engage(unit, target, crate::now_ms());
+                }
             }
         } else {
             let fighters = self

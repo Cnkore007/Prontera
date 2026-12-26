@@ -786,10 +786,11 @@ pub(crate) fn normalize_titles(data: &GameData, life: &mut DbLifeJobInfo) {
             .get_mut(&job)
             .and_then(|info| info.title_info.as_mut())
         {
-            let allowed = &eligible[&job];
-            title
-                .skill_extra_skill
-                .retain(|sort, _| allowed.contains(sort));
+            if let Some(allowed) = eligible.get(&job) {
+                title
+                    .skill_extra_skill
+                    .retain(|sort, _| allowed.contains(sort));
+            }
         }
     }
 }
@@ -833,6 +834,12 @@ impl crate::LoopState {
                 restrict: life_bytes.0.clone(),
                 runtime: life_bytes.1.clone(),
             });
+        let expected_forge = self
+            .life_forge
+            .get(&role_id)
+            .ok_or("missing life forge state")?
+            .persisted
+            .clone();
         self.roles
             .save_life_job_action(
                 role_id,
@@ -841,16 +848,22 @@ impl crate::LoopState {
                 None,
                 life_update,
                 ro3_db::LifeJobUpdate {
-                    expected: self.life_forge[&role_id].persisted.clone(),
+                    expected: expected_forge,
                     next: bytes.clone(),
                 },
             )
             .await
             .map_err(|error| format!("life title save failed: {error}"))?;
-        let runtime = self.life_forge.get_mut(&role_id).expect("loaded");
+        let runtime = self
+            .life_forge
+            .get_mut(&role_id)
+            .ok_or("missing life forge state")?;
         runtime.job = next_job;
         runtime.persisted = Some(bytes);
-        let life = self.life_jobs.get_mut(&role_id).expect("loaded");
+        let life = self
+            .life_jobs
+            .get_mut(&role_id)
+            .ok_or("missing life state")?;
         life.state = next_life;
         life.persisted = Some(life_bytes);
         if let Some(live) = self
@@ -932,8 +945,16 @@ impl crate::LoopState {
             return Ok(());
         };
         let data = self.world_data.data();
-        let mut next = self.life_forge[&role.row.id].job.clone();
-        let mut result = if active_level(&next, i64::from(req.job_id)) < 0 {
+        let Some(mut next) = self
+            .life_forge
+            .get(&role.row.id)
+            .map(|runtime| runtime.job.clone())
+        else {
+            tracing::warn!(role_id = role.row.id, "missing life forge state");
+            return Ok(());
+        };
+        let job_id = i64::from(req.job_id);
+        let mut result = if active_level(&next, job_id) < 0 {
             ERROR_LIFE_INACTIVE
         } else {
             0
@@ -941,13 +962,13 @@ impl crate::LoopState {
         let mut items = role.items.clone();
         let mut currency = role.currency.clone();
         if result == 0 {
-            let title = &next.life_job_info_map[&i64::from(req.job_id)].title_info;
-            let next_level = title
-                .as_ref()
-                .map_or(1, |title| title.job_level.saturating_add(1));
+            let title = next
+                .life_job_info_map
+                .get(&job_id)
+                .and_then(|info| info.title_info.as_ref());
+            let next_level = title.map_or(1, |title| title.job_level.saturating_add(1));
             let row = data.table("LifeJobTitleConfig").values().find(|row| {
-                int(row, "_iJobId") == i64::from(req.job_id)
-                    && int(row, "_iLevel") == i64::from(next_level)
+                int(row, "_iJobId") == job_id && int(row, "_iLevel") == i64::from(next_level)
             });
             match row {
                 None => result = ERROR_LIFE_TITLE_MISSING,
@@ -963,28 +984,27 @@ impl crate::LoopState {
                     result = ERROR_LIFE_TITLE_REQUIREMENTS
                 }
                 Some(row) => {
-                    let title = next
-                        .life_job_info_map
-                        .get_mut(&i64::from(req.job_id))
-                        .unwrap()
-                        .title_info
-                        .get_or_insert_with(Default::default);
-                    title.job_level = next_level;
-                    let slot_id = int(row, "_iSlotId");
-                    if let Some(slot) = data.row("LifeSkillSlots", slot_id) {
-                        title
-                            .job_title_detail
-                            .insert(int(slot, "_iSort") as i32, offer(data, slot, 0));
-                    }
-                    match crate::life_forge::costs(row, "_kUnlockcost", 1)
-                        .and_then(|cost| pay_exchange_costs(data, &items, &currency, &cost))
-                    {
-                        Ok((next_items, next_currency)) => {
-                            items = next_items;
-                            currency = next_currency;
-                            normalize_titles(data, &mut next);
+                    if let Some(job_info) = next.life_job_info_map.get_mut(&job_id) {
+                        let title = job_info.title_info.get_or_insert_with(Default::default);
+                        title.job_level = next_level;
+                        let slot_id = int(row, "_iSlotId");
+                        if let Some(slot) = data.row("LifeSkillSlots", slot_id) {
+                            title
+                                .job_title_detail
+                                .insert(int(slot, "_iSort") as i32, offer(data, slot, 0));
                         }
-                        Err(error) => result = error,
+                        match crate::life_forge::costs(row, "_kUnlockcost", 1)
+                            .and_then(|cost| pay_exchange_costs(data, &items, &currency, &cost))
+                        {
+                            Ok((next_items, next_currency)) => {
+                                items = next_items;
+                                currency = next_currency;
+                                normalize_titles(data, &mut next);
+                            }
+                            Err(error) => result = error,
+                        }
+                    } else {
+                        result = ERROR_LIFE_INACTIVE;
                     }
                 }
             }
@@ -1021,7 +1041,14 @@ impl crate::LoopState {
             return Ok(());
         };
         let data = self.world_data.data();
-        let mut next = self.life_forge[&role.row.id].job.clone();
+        let Some(mut next) = self
+            .life_forge
+            .get(&role.row.id)
+            .map(|runtime| runtime.job.clone())
+        else {
+            tracing::warn!(role_id = role.row.id, "missing life forge state");
+            return Ok(());
+        };
         let mut result = if active_level(&next, job) < 0 {
             ERROR_LIFE_INACTIVE
         } else if !(1..=i32::MAX as i64).contains(&level)
@@ -1032,13 +1059,15 @@ impl crate::LoopState {
             0
         };
         if result == 0 {
-            let title = next
+            let Some(title) = next
                 .life_job_info_map
                 .get_mut(&job)
-                .unwrap()
-                .title_info
-                .as_mut()
-                .unwrap();
+                .and_then(|info| info.title_info.as_mut())
+            else {
+                return self
+                    .send_choice_reply(session_id, extra_slot, ERROR_LIFE_SKILL_MISSING)
+                    .await;
+            };
             let slots = if extra_slot {
                 &mut title.skill_extra_skill
             } else {
@@ -1113,7 +1142,14 @@ impl crate::LoopState {
             return Ok(());
         };
         let data = self.world_data.data();
-        let mut next = self.life_forge[&role.row.id].job.clone();
+        let Some(mut next) = self
+            .life_forge
+            .get(&role.row.id)
+            .map(|runtime| runtime.job.clone())
+        else {
+            tracing::warn!(role_id = role.row.id, "missing life forge state");
+            return Ok(());
+        };
         let mut result = if active_level(&next, job) < 0 {
             ERROR_LIFE_INACTIVE
         } else if !(1..=i32::MAX as i64).contains(&level) {
@@ -1130,13 +1166,15 @@ impl crate::LoopState {
                     .send_refresh_reply(session_id, extra_slot, result)
                     .await;
             };
-            let title = next
+            let Some(title) = next
                 .life_job_info_map
                 .get_mut(&job)
-                .unwrap()
-                .title_info
-                .as_mut()
-                .unwrap();
+                .and_then(|info| info.title_info.as_mut())
+            else {
+                return self
+                    .send_refresh_reply(session_id, extra_slot, ERROR_LIFE_SKILL_MISSING)
+                    .await;
+            };
             let slots = if extra_slot {
                 &mut title.skill_extra_skill
             } else {

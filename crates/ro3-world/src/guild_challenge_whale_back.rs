@@ -224,10 +224,13 @@ impl crate::LoopState {
         let Some((boss, _, _, _, _)) = self.whale_back_boss(&run) else {
             return;
         };
+        let Some(boss_npc_id) = self.monsters.get(&boss).map(|unit| unit.template.npc_id) else {
+            return;
+        };
         let easy = self
             .world_data
             .data()
-            .row("NPCConfig", i64::from(self.monsters[&boss].template.npc_id))
+            .row("NPCConfig", i64::from(boss_npc_id))
             .and_then(|row| row.get("_iAISpecial"))
             .and_then(serde_json::Value::as_str)
             .is_some_and(|ai| ai.eq_ignore_ascii_case("kunBenSecStatEasy"));
@@ -405,7 +408,9 @@ impl crate::LoopState {
             (CLOUD_EXPLOSION, false)
         };
         let next_cloud_ms = crate::now_ms() + self.whale_back_cd(skill).max(TICK_MS);
-        let runtime = self.whale_back.get_mut(&run_id).unwrap();
+        let Some(runtime) = self.whale_back.get_mut(&run_id) else {
+            return;
+        };
         runtime.cloud_count += 1;
         runtime.next_cloud_ms = next_cloud_ms;
         let cast_id = self.whale_back_show(boss, skill);
@@ -646,7 +651,9 @@ impl crate::LoopState {
             return;
         }
         let group = MINION_GROUPS[runtime.minion_wave % MINION_GROUPS.len()];
-        self.whale_back.get_mut(&run_id).unwrap().minion_wave += 1;
+        if let Some(runtime) = self.whale_back.get_mut(&run_id) {
+            runtime.minion_wave += 1;
+        }
         let map = self.world_data.map(run.scene);
         let Some(points) = map.scene_groups.get(&group) else {
             return;
@@ -678,7 +685,9 @@ impl crate::LoopState {
                 continue;
             };
             spawned += 1;
-            self.whale_back.get_mut(&run_id).unwrap().minions.push(uid);
+            if let Some(runtime) = self.whale_back.get_mut(&run_id) {
+                runtime.minions.push(uid);
+            }
             self.engage_whale_back_unit(run_id, uid, false);
         }
     }
@@ -714,7 +723,9 @@ impl crate::LoopState {
         if giants.is_empty() {
             return;
         }
-        self.whale_back.get_mut(&run_id).unwrap().elites.clear();
+        if let Some(runtime) = self.whale_back.get_mut(&run_id) {
+            runtime.elites.clear();
+        }
         let giant_count = giants.len();
         for (index, npc) in giants.into_iter().enumerate() {
             let angle = std::f32::consts::TAU * index as f32 / giant_count as f32;
@@ -726,21 +737,23 @@ impl crate::LoopState {
             let Some(uid) = self.spawn_whale_back_monster(run_id, npc as i32, 0, pos, false) else {
                 continue;
             };
-            self.whale_back.get_mut(&run_id).unwrap().elites.push(uid);
+            if let Some(runtime) = self.whale_back.get_mut(&run_id) {
+                runtime.elites.push(uid);
+            }
             self.engage_whale_back_unit(run_id, uid, true);
         }
         debug_assert_ne!(boss, 0);
     }
 
     pub(super) fn tick_guild_challenge_whale_back(&mut self, run_id: i64) {
-        let Some(runtime) = self.whale_back.get(&run_id) else {
+        let now = crate::now_ms();
+        let Some(runtime) = self.whale_back.get_mut(&run_id) else {
             return;
         };
-        let now = crate::now_ms();
         if now < runtime.next_tick_ms {
             return;
         }
-        self.whale_back.get_mut(&run_id).unwrap().next_tick_ms = now + TICK_MS;
+        runtime.next_tick_ms = now + TICK_MS;
         let Some(run) = self.guild_challenge.runs.get(&run_id).cloned() else {
             self.end_guild_challenge_whale_back(run_id);
             return;
@@ -762,7 +775,11 @@ impl crate::LoopState {
             self.end_guild_challenge_whale_back(run_id);
             return;
         };
-        if self.whale_back[&run_id].boss != boss {
+        if self
+            .whale_back
+            .get(&run_id)
+            .is_none_or(|runtime| runtime.boss != boss)
+        {
             self.end_guild_challenge_whale_back(run_id);
             return;
         }
@@ -801,8 +818,7 @@ impl crate::LoopState {
                     .collect::<HashMap<_, _>>()
             })
             .unwrap_or_default();
-        {
-            let runtime = self.whale_back.get_mut(&run_id).unwrap();
+        if let Some(runtime) = self.whale_back.get_mut(&run_id) {
             runtime.jellies.retain(|uid, _| alive.contains(uid));
             runtime.mouths.retain(|uid, _| alive.contains(uid));
             runtime.minions.retain(|uid| alive.contains(uid));
@@ -881,44 +897,48 @@ impl crate::LoopState {
             self.step_whale_back_cloud(run_id);
         }
         if boss_target.is_none() {
-            let runtime = self.whale_back.get(&run_id).unwrap();
-            if runtime.pulled && boss_hp >= boss_max_hp {
+            if self
+                .whale_back
+                .get(&run_id)
+                .is_some_and(|runtime| runtime.pulled)
+                && boss_hp >= boss_max_hp
+            {
                 self.start_over_whale_back(run_id);
             }
             return;
         }
-        self.whale_back.get_mut(&run_id).unwrap().pulled = true;
+        if let Some(runtime) = self.whale_back.get_mut(&run_id) {
+            runtime.pulled = true;
+        }
         let cloud_due = self.whale_back.get(&run_id).is_some_and(|runtime| {
             !runtime.easy && runtime.cloud.is_none() && now >= runtime.next_cloud_ms
         });
         if cloud_due {
             self.start_whale_back_cloud(run_id);
         }
-        let (minions_due, elites_due) = {
-            let runtime = self.whale_back.get(&run_id).unwrap();
+        let Some((minions_due, elites_due, easy)) = self.whale_back.get(&run_id).map(|runtime| {
             (
                 now >= runtime.next_minions_ms,
                 now >= runtime.next_elites_ms,
+                runtime.easy,
             )
+        }) else {
+            return;
         };
         if minions_due {
-            let skill = if self.whale_back[&run_id].easy {
-                SUMMON_EASY
-            } else {
-                SUMMON_HARD
-            };
-            self.whale_back.get_mut(&run_id).unwrap().next_minions_ms =
-                now + self.whale_back_cd(skill).max(TICK_MS);
+            let skill = if easy { SUMMON_EASY } else { SUMMON_HARD };
+            let next_ms = now + self.whale_back_cd(skill).max(TICK_MS);
+            if let Some(runtime) = self.whale_back.get_mut(&run_id) {
+                runtime.next_minions_ms = next_ms;
+            }
             self.summon_whale_back_minions(run_id);
         }
         if elites_due {
-            let skill = if self.whale_back[&run_id].easy {
-                ELITES_EASY
-            } else {
-                ELITES_HARD
-            };
-            self.whale_back.get_mut(&run_id).unwrap().next_elites_ms =
-                now + self.whale_back_cd(skill).max(TICK_MS);
+            let skill = if easy { ELITES_EASY } else { ELITES_HARD };
+            let next_ms = now + self.whale_back_cd(skill).max(TICK_MS);
+            if let Some(runtime) = self.whale_back.get_mut(&run_id) {
+                runtime.next_elites_ms = next_ms;
+            }
             self.summon_whale_back_elites(run_id);
         }
         debug_assert_ne!(boss, 0);

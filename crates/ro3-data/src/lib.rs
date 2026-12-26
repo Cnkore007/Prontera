@@ -1154,21 +1154,21 @@ impl WorldData {
     /// yields an empty map; an unreadable/malformed existing scene document also returns a cached
     /// empty map, but records a failure. Use [`Self::map_is_valid`] before admitting a scene.
     pub fn map(&self, scene: i64) -> Arc<MapWorld> {
-        if let Some(map) = self.maps.lock().unwrap().get(&scene) {
+        if let Some(map) = self.lock_maps().get(&scene) {
             return map.clone();
         }
         let map = Arc::new(match self.load(scene) {
             Ok(map) => map,
             Err(error) => {
                 warn!(scene, %error, "scene editor load failed; map admission is refused");
-                self.map_errors.lock().unwrap().insert(scene, error);
+                self.lock_map_errors().insert(scene, error);
                 MapWorld {
                     scene,
                     ..Default::default()
                 }
             }
         });
-        self.maps.lock().unwrap().insert(scene, map.clone());
+        self.lock_maps().insert(scene, map.clone());
         map
     }
 
@@ -1176,13 +1176,25 @@ impl WorldData {
     /// behavior; damaged existing scene-editor JSON fails closed.
     pub fn map_is_valid(&self, scene: i64) -> bool {
         self.map(scene);
-        !self.map_errors.lock().unwrap().contains_key(&scene)
+        !self.lock_map_errors().contains_key(&scene)
     }
 
     /// The cached scene-editor load failure, if any.
     pub fn map_error(&self, scene: i64) -> Option<String> {
         self.map(scene);
-        self.map_errors.lock().unwrap().get(&scene).cloned()
+        self.lock_map_errors().get(&scene).cloned()
+    }
+
+    fn lock_maps(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Arc<MapWorld>>> {
+        self.maps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_map_errors(&self) -> std::sync::MutexGuard<'_, HashMap<i64, String>> {
+        self.map_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn scene_dir(&self) -> PathBuf {

@@ -852,17 +852,19 @@ impl crate::LoopState {
                 .await
                 .map_err(|error| error.to_string())?;
             let published_at = crate::now_secs() as i64;
-            let mut latest = self.guild_challenge.states[&guild_id].state.clone();
-            if reconcile(
-                self.world_data.data().as_ref(),
-                &mut latest,
-                published_at,
-                self.config.utc_offset_seconds,
-                self.config.server_open_time_secs,
-            ) {
-                self.save_guild_challenge_state(guild_id, latest)
-                    .await
-                    .map_err(|error| error.to_string())?;
+            if let Some(cached) = self.guild_challenge.states.get(&guild_id) {
+                let mut latest = cached.state.clone();
+                if reconcile(
+                    self.world_data.data().as_ref(),
+                    &mut latest,
+                    published_at,
+                    self.config.utc_offset_seconds,
+                    self.config.server_open_time_secs,
+                ) {
+                    self.save_guild_challenge_state(guild_id, latest)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
             }
             if let Some(cached) = self.guild_challenge.states.get(&guild_id) {
                 let state = cached.state.clone();
@@ -992,9 +994,12 @@ impl crate::LoopState {
             },
         );
         if code == 0 {
+            let Some(call) = call.as_ref() else {
+                return Ok(());
+            };
             for member in &members {
                 if let Some(session_id) = self.role_owner.get(&member.role_id).copied() {
-                    self.send_game(session_id, CALL_NOTIFY, call.as_ref().unwrap());
+                    self.send_game(session_id, CALL_NOTIFY, call);
                 }
             }
         }
@@ -1051,7 +1056,14 @@ impl crate::LoopState {
                     continue;
                 }
             }
-            let before = self.guild_challenge.states[&guild_id].state.clone();
+            let Some(before) = self
+                .guild_challenge
+                .states
+                .get(&guild_id)
+                .map(|cached| cached.state.clone())
+            else {
+                continue;
+            };
             let state = match self.ensure_guild_challenge_state(guild_id).await {
                 Ok(state) => state,
                 Err(error) => {

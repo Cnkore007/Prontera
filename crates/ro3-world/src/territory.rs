@@ -2667,10 +2667,19 @@ impl LoopState {
             let dz = role.pos[2] - row.z;
             if dx * dx + dz * dz > 25.0 {
                 if row.away_since == 0 {
-                    self.territory_store
+                    if let Err(error) = self
+                        .territory_store
                         .update_territory_queue_times(role_id, row.enter_at, now)
                         .await
-                        .unwrap();
+                    {
+                        tracing::warn!(
+                            session_id,
+                            role_id,
+                            %error,
+                            "territory queue away-time update failed"
+                        );
+                        continue;
+                    }
                     self.send_game(
                         session_id,
                         msg_id::TERRITORY_QUEUE_AREA,
@@ -2684,10 +2693,19 @@ impl LoopState {
                         .await;
                 }
             } else if row.away_since != 0 {
-                self.territory_store
+                if let Err(error) = self
+                    .territory_store
                     .update_territory_queue_times(role_id, row.enter_at, 0)
                     .await
-                    .unwrap();
+                {
+                    tracing::warn!(
+                        session_id,
+                        role_id,
+                        %error,
+                        "territory queue return-time update failed"
+                    );
+                    continue;
+                }
                 self.send_game(
                     session_id,
                     msg_id::TERRITORY_QUEUE_AREA,
@@ -2697,10 +2715,19 @@ impl LoopState {
             if row.away_since == 0 && self.territory_admission_ready(row.zone_id, row.scene_entry) {
                 if row.enter_at == 0 {
                     let enter_at = now + 3;
-                    self.territory_store
+                    if let Err(error) = self
+                        .territory_store
                         .update_territory_queue_times(role_id, enter_at, row.away_since)
                         .await
-                        .unwrap();
+                    {
+                        tracing::warn!(
+                            session_id,
+                            role_id,
+                            %error,
+                            "territory queue enter-time update failed"
+                        );
+                        continue;
+                    }
                     self.send_game(
                         session_id,
                         msg_id::TERRITORY_QUEUE_ENTER_NOTIFY,
@@ -2716,10 +2743,19 @@ impl LoopState {
                     }
                 }
             } else if row.enter_at != 0 {
-                self.territory_store
+                if let Err(error) = self
+                    .territory_store
                     .update_territory_queue_times(role_id, 0, row.away_since)
                     .await
-                    .unwrap();
+                {
+                    tracing::warn!(
+                        session_id,
+                        role_id,
+                        %error,
+                        "territory queue reset-time update failed"
+                    );
+                    continue;
+                }
                 self.notify_territory_queue(session_id, &row).await;
             }
         }
@@ -2777,8 +2813,10 @@ impl LoopState {
                 let mut owner = field.owner_guild;
                 let mut challenger = field.challenger_guild;
                 let mut progress = field.progress;
-                if present.len() == 1 {
-                    let guild_id = *present.iter().next().unwrap();
+                let single_guild = (present.len() == 1)
+                    .then(|| present.iter().next().copied())
+                    .flatten();
+                if let Some(guild_id) = single_guild {
                     if guild_id != owner {
                         if challenger != guild_id {
                             challenger = guild_id;
@@ -2895,15 +2933,14 @@ impl LoopState {
     }
 
     pub(crate) async fn send_territory_sync(&mut self, session_id: u64) {
-        if self
+        let Some(role_id) = self
             .sessions
             .get(&session_id)
             .and_then(|session| session.role.as_ref())
-            .is_none()
-        {
+            .map(|role| role.row.id)
+        else {
             return;
-        }
-        let role_id = self.sessions[&session_id].role.as_ref().unwrap().row.id;
+        };
         self.refresh_guild_tech_attributes(session_id).await;
         if let Ok(Some(row)) = self.territory_store.territory_queue(role_id).await {
             self.territory_queue_roles.insert(role_id);

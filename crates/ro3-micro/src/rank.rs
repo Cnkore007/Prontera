@@ -198,21 +198,20 @@ impl RankService {
             .map_err(|error| error.to_string())
     }
 
-    fn fresh(&self) -> bool {
-        self.cache.lock().as_ref().is_some_and(|cached| {
-            (self.clock)()
-                .checked_duration_since(cached.built_at)
-                .is_some_and(|elapsed| elapsed < SNAPSHOT_TTL)
-        })
+    fn fresh_snapshot(&self) -> Option<Arc<RankSnapshot>> {
+        let guard = self.cache.lock();
+        let cached = guard.as_ref()?;
+        let elapsed = (self.clock)().checked_duration_since(cached.built_at)?;
+        (elapsed < SNAPSHOT_TTL).then(|| cached.snapshot.clone())
     }
 
     async fn snapshot(&self) -> Result<Arc<RankSnapshot>, String> {
-        if self.fresh() {
-            return Ok(self.cache.lock().as_ref().unwrap().snapshot.clone());
+        if let Some(snapshot) = self.fresh_snapshot() {
+            return Ok(snapshot);
         }
         let _build = self.build_lock.lock().await;
-        if self.fresh() {
-            return Ok(self.cache.lock().as_ref().unwrap().snapshot.clone());
+        if let Some(snapshot) = self.fresh_snapshot() {
+            return Ok(snapshot);
         }
         let rows = self.load_rows().await?;
         let snapshot = Arc::new(RankSnapshot::new(

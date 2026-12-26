@@ -1233,15 +1233,29 @@ fn replace_bag(
 ) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM item WHERE role_id = ?1", [role])?;
     for item in items {
+        let attrs = serde_json::to_string(&item.attrs)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let enchantments = serde_json::to_string(&item.enchantments)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         conn.execute(
             "INSERT INTO item(role_id,guid,entry,stack,pack,sort,expire_tm,is_locked,grid,attrs,enchantments,
                               bind_type,bind_expire)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            rusqlite::params![role, item.guid, item.entry, item.stack, item.pack, item.sort,
-                item.expire_tm, item.is_locked, item.grid,
-                serde_json::to_string(&item.attrs).unwrap(),
-                serde_json::to_string(&item.enchantments).unwrap(),
-                item.bind_type, item.bind_expire],
+            rusqlite::params![
+                role,
+                item.guid,
+                item.entry,
+                item.stack,
+                item.pack,
+                item.sort,
+                item.expire_tm,
+                item.is_locked,
+                item.grid,
+                attrs,
+                enchantments,
+                item.bind_type,
+                item.bind_expire
+            ],
         )?;
     }
     conn.execute("DELETE FROM currency WHERE role_id = ?1", [role])?;
@@ -2186,14 +2200,16 @@ impl LoopState {
         };
         let result = if !book.infos.contains_key(&req.id) {
             ERROR_TASK_MISSING
-        } else if !self.task_index.defs.contains_key(&req.id) {
-            ERROR_TASK_NO_CONFIG
-        } else if !book.infos.get(&req.id).is_some_and(active) {
-            ERROR_TASK_STATUS
-        } else if self.task_index.defs[&req.id].if_give_up != 1 {
-            ERROR_TASK_NO_GIVE_UP
+        } else if let Some(def) = self.task_index.defs.get(&req.id) {
+            if !book.infos.get(&req.id).is_some_and(active) {
+                ERROR_TASK_STATUS
+            } else if def.if_give_up != 1 {
+                ERROR_TASK_NO_GIVE_UP
+            } else {
+                0
+            }
         } else {
-            0
+            ERROR_TASK_NO_CONFIG
         };
         if result == 0 {
             book.infos.remove(&req.id);
@@ -2219,19 +2235,22 @@ impl LoopState {
         let Some((mut book, raw)) = self.task_entry(session_id) else {
             return Ok(());
         };
+        let def = self.task_index.defs.get(&req.id);
         let result = if !book.infos.contains_key(&req.id) {
             ERROR_TASK_MISSING
-        } else if !self.task_index.defs.contains_key(&req.id) {
-            ERROR_TASK_NO_CONFIG
-        } else if !book.infos.get(&req.id).is_some_and(active) {
-            ERROR_TASK_STATUS
-        } else if self.task_index.defs[&req.id].if_reset != 1 {
-            ERROR_TASK_NO_GIVE_UP
+        } else if let Some(def) = def {
+            if !book.infos.get(&req.id).is_some_and(active) {
+                ERROR_TASK_STATUS
+            } else if def.if_reset != 1 {
+                ERROR_TASK_NO_GIVE_UP
+            } else {
+                0
+            }
         } else {
-            0
+            ERROR_TASK_NO_CONFIG
         };
         if result == 0 {
-            let slots = self.task_index.defs[&req.id].targets.len().max(1);
+            let slots = def.map_or(1, |def| def.targets.len().max(1));
             book.infos.insert(
                 req.id,
                 TaskInfo {
@@ -2264,8 +2283,8 @@ impl LoopState {
         let Some((mut book, raw)) = self.task_entry(session_id) else {
             return Ok(());
         };
-        let result = if book.infos.get_mut(&req.id).is_some() {
-            book.infos.get_mut(&req.id).unwrap().follow = req.follow;
+        let result = if let Some(info) = book.infos.get_mut(&req.id) {
+            info.follow = req.follow;
             if let Err(error) = self.commit_task_state(session_id, book, raw).await {
                 warn!(task = req.id, %error, "task follow commit failed");
                 self.task_api_error(session_id, TASK_FOLLOW, ERROR_UNKNOWN, req.id);
@@ -2533,21 +2552,27 @@ impl LoopState {
             return Ok(());
         };
         let task_id = 100;
-        let mut result = if !self.task_index.defs.contains_key(&task_id) {
-            ERROR_TASK_NO_CONFIG
-        } else if !book.infos.contains_key(&task_id) {
-            ERROR_TASK_MISSING
-        } else if book.infos[&task_id].status != TASK_RUNNING
-            || book.infos[&task_id].complete_num != vec![0]
-            || self.task_index.defs[&task_id].targets != vec![vec![TARGET_PYD_DOWNLOAD, 1]]
-        {
-            ERROR_TASK_STATUS
+        let mut result = if let Some(def) = self.task_index.defs.get(&task_id) {
+            if let Some(info) = book.infos.get(&task_id) {
+                if info.status != TASK_RUNNING
+                    || info.complete_num != vec![0]
+                    || def.targets != vec![vec![TARGET_PYD_DOWNLOAD, 1]]
+                {
+                    ERROR_TASK_STATUS
+                } else {
+                    0
+                }
+            } else {
+                ERROR_TASK_MISSING
+            }
         } else {
-            0
+            ERROR_TASK_NO_CONFIG
         };
         if result == 0 {
-            book.infos.get_mut(&task_id).unwrap().complete_num = vec![1];
-            book.infos.get_mut(&task_id).unwrap().status = TASK_FINISH;
+            if let Some(info) = book.infos.get_mut(&task_id) {
+                info.complete_num = vec![1];
+                info.status = TASK_FINISH;
+            }
             if let Err(error) = self.commit_task_state(session_id, book, raw).await {
                 warn!(%error, "PYD task finish commit failed");
                 self.task_api_error(session_id, FINISH_PYD_TASK, ERROR_UNKNOWN, task_id);
@@ -2604,18 +2629,27 @@ impl LoopState {
             );
             return Ok(());
         }
-        let def = &defs[&req.id];
-        book.infos.insert(
-            req.id,
-            TaskInfo {
-                task_id: req.id,
-                status: TASK_RUNNING,
-                complete_num: vec![0; def.targets.len().max(1)],
-                start_time: crate::now_ms() as i64,
-                follow: true,
-                ..Default::default()
-            },
-        );
+        let Some(def) = defs.get(&req.id) else {
+            self.send_game(
+                session_id,
+                TASK_ACCEPT,
+                &TaskAcceptResp {
+                    result: ERROR_TASK_NO_CONFIG,
+                    id: req.id,
+                    npc_id: req.npc_id,
+                },
+            );
+            return Ok(());
+        };
+        let info = TaskInfo {
+            task_id: req.id,
+            status: TASK_RUNNING,
+            complete_num: vec![0; def.targets.len().max(1)],
+            start_time: crate::now_ms() as i64,
+            follow: true,
+            ..Default::default()
+        };
+        book.infos.insert(req.id, info.clone());
         let bytes = book.encode_to_vec();
         let expected = self.task_entry(session_id).and_then(|entry| entry.1);
         if let Err(error) = save_task_book(self.roles.db(), role_id, expected, bytes.clone()).await
@@ -2632,7 +2666,6 @@ impl LoopState {
             );
             return Ok(());
         }
-        let info = book.infos[&req.id].clone();
         self.store_task(session_id, book, Some(bytes));
         self.refresh_special_dungeon_tasks(session_id).await;
         self.request_task_settle(session_id);
@@ -2877,7 +2910,16 @@ impl LoopState {
             );
             let step_levelled = progress.level > role.row.level;
             crate::grant_items(self.world_data.data(), &mut items, &mut currency, &ordinary);
-            book.infos.get_mut(&one.id).unwrap().status = TASK_STATUS_DELIVERY;
+            let Some(info) = book.infos.get_mut(&one.id) else {
+                warn!(
+                    role = role_id,
+                    task = one.id,
+                    "task missing during delivery"
+                );
+                self.task_delivery_error(session_id, automatic, ERROR_TASK_MISSING, one.id);
+                continue;
+            };
+            info.status = TASK_STATUS_DELIVERY;
             let count = book
                 .complete_task_num
                 .get(&one.id)
@@ -2965,9 +3007,11 @@ impl LoopState {
                 live.row.job_level = progress.job_level;
                 live.row.job_exp = progress.job_exp;
             }
-            let updated_info = book.infos[&one.id].clone();
+            let updated_info = book.infos.get(&one.id).cloned();
             self.store_task(session_id, book, Some(bytes));
-            changed_infos.push(updated_info);
+            if let Some(updated_info) = updated_info {
+                changed_infos.push(updated_info);
+            }
             changed_counts.push((one.id, count));
             committed.push(TaskDeliverySingleResp {
                 result: 0,

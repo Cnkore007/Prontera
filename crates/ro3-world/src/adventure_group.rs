@@ -541,12 +541,14 @@ async fn save(
         role_updates.push((*role, saved.revision, next_relation.encode()));
         tavern_states.push((*role, saved.tavern));
     }
+    let payload = serde_json::to_vec(&next)
+        .map_err(|error| DbError::Commit(format!("encode adventure group: {error}")))?;
     state
         .social_store
         .commit_group(ro3_db::social_growth::GroupCommit {
             group_id: group.id,
             expected_revision: expected,
-            payload: serde_json::to_vec(&next).unwrap(),
+            payload,
             role_updates,
             costs: Vec::new(),
             grants: Vec::new(),
@@ -728,14 +730,11 @@ async fn add_exp(state: &mut LoopState, group_id: i64, amount: i64) -> Result<()
     }
     let revision = next.revision;
     next.revision += 1;
+    let payload = serde_json::to_vec(&next)
+        .map_err(|error| DbError::Commit(format!("encode adventure group: {error}")))?;
     state
         .social_store
-        .add_group_exp(
-            next.id,
-            revision,
-            serde_json::to_vec(&next).unwrap(),
-            next.revision,
-        )
+        .add_group_exp(next.id, revision, payload, next.revision)
         .await?;
     state.adventure_groups.groups.insert(next.id, next.clone());
     for member in next.members.keys() {
@@ -1205,7 +1204,7 @@ async fn create(state: &mut LoopState, session: u64, body: &[u8]) {
         return;
     }
     state.adventure_groups.group_of.insert(role.row.id, id);
-    let group = state.adventure_groups.groups[&id].clone();
+    let group = state.adventure_groups.groups.get(&id).cloned();
     state.send_game(
         session,
         CREATE,
@@ -1215,7 +1214,7 @@ async fn create(state: &mut LoopState, session: u64, body: &[u8]) {
             ..Default::default()
         },
     );
-    sync(state, session, Some(&group));
+    sync(state, session, group.as_ref());
 }
 
 async fn check_brothers(state: &mut LoopState, session: u64, msg_id: u32) {
@@ -1331,13 +1330,20 @@ async fn start_brothers(state: &mut LoopState, session: u64) {
             tracing::warn!(%error, "adventure party create failed");
         }
     }
-    for member in state.adventure_groups.groups[&group.id]
-        .members
-        .keys()
-        .filter(|id| **id != role.row.id)
-        .copied()
-        .collect::<Vec<_>>()
-    {
+    let members: Vec<_> = state
+        .adventure_groups
+        .groups
+        .get(&group.id)
+        .map(|group| {
+            group
+                .members
+                .keys()
+                .filter(|id| **id != role.row.id)
+                .copied()
+                .collect()
+        })
+        .unwrap_or_default();
+    for member in members {
         if state.parties.team_of(member).is_none() {
             let request = msg::InviteIntoTeamReq {
                 guid: member,
@@ -1381,7 +1387,16 @@ async fn enter_ritual(state: &mut LoopState, session: u64) {
         );
         return;
     }
-    let party = state.parties.team_of(role.row.id).cloned().unwrap();
+    let Some(party) = state.parties.team_of(role.row.id).cloned() else {
+        state.send_game(
+            session,
+            ENTER_RITUAL,
+            &msg::EnterSwornBrothersDungeonRes {
+                result: ERROR_UNKNOWN,
+            },
+        );
+        return;
+    };
     let mut next = group;
     for member in &party.members {
         if let Some(live) = state
@@ -1474,17 +1489,12 @@ async fn enter_ritual(state: &mut LoopState, session: u64) {
         }
     }
     for session_id in state.sessions.keys().copied().collect::<Vec<_>>() {
-        if state
+        if let Some(live) = state
             .sessions
             .get(&session_id)
             .and_then(|live| live.role.as_ref())
-            .is_some_and(|live| next.members.contains_key(&live.row.id))
+            .filter(|live| next.members.contains_key(&live.row.id))
         {
-            let live = state
-                .sessions
-                .get(&session_id)
-                .and_then(|live| live.role.as_ref())
-                .unwrap();
             let position = live.pos;
             let face = live.face;
             state.send_game(
@@ -1693,7 +1703,10 @@ async fn delete(state: &mut LoopState, session: u64) {
         send_error(state, session, DELETE, ERROR_NOT_IN_GROUP);
         return;
     };
-    let group = state.adventure_groups.groups[&id].clone();
+    let Some(group) = state.adventure_groups.groups.get(&id).cloned() else {
+        send_error(state, session, DELETE, ERROR_NOT_IN_GROUP);
+        return;
+    };
     if group.owner != role.row.id || (group.status == 3 && group.members.len() > 1) {
         send_error(state, session, DELETE, ERROR_PERMISSION);
         return;
@@ -1795,7 +1808,7 @@ async fn list(state: &mut LoopState, session: u64, body: &[u8], helper: bool) {
                 result: 0,
                 data: selected
                     .iter()
-                    .map(|group| state.adventure_groups.data(group.id).unwrap())
+                    .filter_map(|group| state.adventure_groups.data(group.id))
                     .collect(),
                 search_name: req.search_name,
                 total_adventure_group_count: total,
@@ -1811,7 +1824,7 @@ async fn list(state: &mut LoopState, session: u64, body: &[u8], helper: bool) {
                 result: 0,
                 data: selected
                     .iter()
-                    .map(|group| state.adventure_groups.data(group.id).unwrap())
+                    .filter_map(|group| state.adventure_groups.data(group.id))
                     .collect(),
                 search_name: req.search_name,
                 total_adventure_group_count: total,
@@ -2462,6 +2475,7 @@ async fn normal_ope(state: &mut LoopState, session: u64, body: &[u8]) {
                             .map(|saved| saved.revision)
                             .unwrap_or(0),
                     );
+                    let group_id = group.id;
                     if save(state, group, vec![(data.invited_player_id, relation)])
                         .await
                         .is_err()
@@ -2469,10 +2483,10 @@ async fn normal_ope(state: &mut LoopState, session: u64, body: &[u8]) {
                         send_error(state, session, NORMAL_OPE, ERROR_UNKNOWN);
                         return;
                     }
-                    state.adventure_groups.group_of.insert(
-                        data.invited_player_id,
-                        state.adventure_groups.group_of[&role.row.id],
-                    );
+                    state
+                        .adventure_groups
+                        .group_of
+                        .insert(data.invited_player_id, group_id);
                 } else {
                     let relation = state
                         .adventure_groups
@@ -3056,7 +3070,11 @@ async fn read(state: &LoopState, session: u64, msg_id: u32) {
             session,
             msg_id,
             &msg::PullNormalAdventureGroupMemberRes {
-                member_data: state.adventure_groups.data(id).unwrap().member_data,
+                member_data: state
+                    .adventure_groups
+                    .data(id)
+                    .map(|data| data.member_data)
+                    .unwrap_or_default(),
             },
         ),
         FULL_DATA => {
@@ -3318,7 +3336,10 @@ async fn water(state: &mut LoopState, session: u64, body: &[u8]) {
         return;
     }
     let today = day_start(state.config.utc_offset_seconds);
-    let member = group.members.get_mut(&role.row.id).unwrap();
+    let Some(member) = group.members.get_mut(&role.row.id) else {
+        send_error(state, session, WATER, ERROR_NOT_IN_GROUP);
+        return;
+    };
     if member.water_day == today
         && member.watering
             >= param(
