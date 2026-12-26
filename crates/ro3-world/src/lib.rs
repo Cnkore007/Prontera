@@ -160,6 +160,7 @@ pub mod msg_id;
 pub mod mvp;
 pub mod npc;
 pub mod party;
+pub(crate) mod persistence;
 pub mod progression;
 mod raid_trials;
 pub mod reconnect;
@@ -404,6 +405,64 @@ pub struct WorldMetrics {
     pub role_creates: AtomicU64,
     /// Walks a refused-walk check snapped back (`CheatMonitor.Walk`).
     pub walk_refused: AtomicU64,
+    pub ticks_total: AtomicU64,
+    pub slow_ticks_total: AtomicU64,
+    pub max_tick_ms: AtomicU64,
+    pub checkpoint_async_submitted: AtomicU64,
+    pub checkpoint_async_coalesced: AtomicU64,
+    pub checkpoint_async_completed: AtomicU64,
+    pub checkpoint_async_failed: AtomicU64,
+    pub checkpoint_in_flight: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct WorldMetricsSnapshot {
+    pub messages: u64,
+    pub refused: u64,
+    pub reconnect_account_lookups: u64,
+    pub role_selects: u64,
+    pub role_creates: u64,
+    pub walk_refused: u64,
+    pub ticks_total: u64,
+    pub slow_ticks_total: u64,
+    pub max_tick_ms: u64,
+    pub checkpoint_async_submitted: u64,
+    pub checkpoint_async_coalesced: u64,
+    pub checkpoint_async_completed: u64,
+    pub checkpoint_async_failed: u64,
+    pub checkpoint_in_flight: u64,
+}
+
+impl WorldMetrics {
+    pub fn snapshot(&self) -> WorldMetricsSnapshot {
+        WorldMetricsSnapshot {
+            messages: self.messages.load(Ordering::Relaxed),
+            refused: self.refused.load(Ordering::Relaxed),
+            reconnect_account_lookups: self.reconnect_account_lookups.load(Ordering::Relaxed),
+            role_selects: self.role_selects.load(Ordering::Relaxed),
+            role_creates: self.role_creates.load(Ordering::Relaxed),
+            walk_refused: self.walk_refused.load(Ordering::Relaxed),
+            ticks_total: self.ticks_total.load(Ordering::Relaxed),
+            slow_ticks_total: self.slow_ticks_total.load(Ordering::Relaxed),
+            max_tick_ms: self.max_tick_ms.load(Ordering::Relaxed),
+            checkpoint_async_submitted: self.checkpoint_async_submitted.load(Ordering::Relaxed),
+            checkpoint_async_coalesced: self.checkpoint_async_coalesced.load(Ordering::Relaxed),
+            checkpoint_async_completed: self.checkpoint_async_completed.load(Ordering::Relaxed),
+            checkpoint_async_failed: self.checkpoint_async_failed.load(Ordering::Relaxed),
+            checkpoint_in_flight: self.checkpoint_in_flight.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn record_tick_duration(&self, elapsed_ms: u64, budget_ms: u64) -> bool {
+        self.ticks_total.fetch_add(1, Ordering::Relaxed);
+        self.max_tick_ms.fetch_max(elapsed_ms, Ordering::Relaxed);
+        if elapsed_ms > budget_ms {
+            self.slow_ticks_total.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -519,12 +578,12 @@ struct PowerSnapshot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Checkpoint {
-    id: i64,
-    revision: u64,
-    scene: i64,
-    pos: [f32; 3],
-    face: f32,
+pub(crate) struct Checkpoint {
+    pub(crate) id: i64,
+    pub(crate) revision: u64,
+    pub(crate) scene: i64,
+    pub(crate) pos: [f32; 3],
+    pub(crate) face: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -533,7 +592,7 @@ struct PendingFinalCheckpoint {
     next_attempt: std::time::Instant,
 }
 
-trait CheckpointStore: Send + Sync {
+pub(crate) trait CheckpointStore: Send + Sync {
     fn write_checkpoint(
         &self,
         checkpoint: Checkpoint,
@@ -1816,6 +1875,8 @@ struct LoopState {
     world_data: Arc<WorldData>,
     sessions: HashMap<u64, Session>,
     pending_final_checkpoints: HashMap<i64, PendingFinalCheckpoint>,
+    pub(crate) persist: persistence::AsyncCheckpointQueue,
+    pub(crate) async_persist_enabled: bool,
     connections: HashMap<u64, ConnectionBinding>,
     reconnect: reconnect::ReconnectStore,
     limiter: Arc<parking_lot::Mutex<reconnect::RefusalLimiter>>,
