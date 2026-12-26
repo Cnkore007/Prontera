@@ -12,7 +12,7 @@
 [![License](https://img.shields.io/badge/License-GPL--3.0--or--later%20%7C%20MITNC--1.0-blue?style=flat-square)](LICENSE)
 [![Issues](https://img.shields.io/github/issues/Cnkore007/Prontera?style=flat-square)](https://github.com/Cnkore007/Prontera/issues)
 
-[核心亮点](#-v004-核心亮点) · [系统架构](#-系统架构) · [快速开始](#-快速开始) · [功能全景](#-功能全景) · [云端自动化](#-测试与云端自动化) · [文档](#-文档)
+[核心亮点](#-v005-核心亮点) · [系统架构](#-系统架构) · [快速开始](#-快速开始) · [功能全景](#-功能全景) · [云端自动化](#-测试与云端自动化) · [文档](#-文档)
 
 </div>
 
@@ -21,11 +21,13 @@
 
 ---
 
-## ✨ v0.0.4 核心亮点
+## ✨ v0.0.5 核心亮点
 
 | 模块 | 主要能力 |
 | --- | --- |
-| **核心与存储** | 12-crate 模块化 Rust workspace，输出 `prontera-server` 与 `prontera-bot`；SQLite WAL 升级至 **Schema v70**，启动时自动迁移 |
+| **架构止血（P0）** | `ro3-world/src/lib.rs` 瘦身 **96.2%**（52,825 → 2,008 行）拆分为 15 个高内聚子模块、`LoopState` 收拢 5 个内部子结构体；全服务端生产 `.unwrap()` 归零（消除 389 处 `.unwrap()` 与 150+ 处高危下标）；新增 `Clock` 虚拟时钟抽象根治测试墙钟抖动 |
+| **并发与性能（P1）** | 引入 `SpatialGrid` 空间网格 AOI 与 `O(N log N)` `BinaryHeap` 玩家上限重平衡、场景级批量视野刷新与 `Bytes` 零拷贝广播；新增按角色保序合并的非阻塞异步持久化管线 `AsyncCheckpointQueue`（64 并发写盘）；`/prontera/metrics` 导出 8 项慢 Tick 与异步持久化指标 |
+| **核心与存储** | 12-crate 模块化 Rust workspace，输出 `prontera-server` 与 `prontera-bot`；SQLite WAL 保持 **Schema v70**（从 `v0.0.4` 升级无 Schema 变更，低版本启动时自动迁移） |
 | **团队本与 Raid** | 16/16 Raid 脚本与 50 个 Trial 全目录接入（12 种规则、连线/引信/波次/组合回放）；**Ilmata / Guild Challenge** 完整闭环（Whale 迁移/鲸背战、Melody P2–P3 与 30% Opening Movement、ChaosCourt 三阶段、成员剧情与持久拍卖） |
 | **副本与大型竞技** | 脚本化副本 **12/12** 全目录接入（含同伴 AI、骑乘/驾驶与续关）；**Tower**（楼层与宠物编队）、**Valhalla**、**Realm**、**Training** 闭环；新增 **Mock Battle 40v40 战场**与 **Survivor 百人逃杀** |
 | **经济与社交成长** | 玩家市场、摆摊、礼物码、普通副本与公会联赛拍卖生产链、外观与职业专精、通用宠物/图腾/Emblem/Paragon、酒馆、冒险团与语音消息 |
@@ -48,7 +50,7 @@ flowchart LR
     Data --> Config["配置表 / 导航 / 本地化"]
 ```
 
-- **`ro3-world`**：单线程权威世界模拟循环，负责场景、战斗、NPC、任务、副本、竞技与社交状态。
+- **`ro3-world`**：单线程权威世界模拟循环（15 个模块化子模块、`SpatialGrid` 空间网格 AOI、`Clock` 虚拟时钟与 `AsyncCheckpointQueue` 按角色非阻塞异步持久化），负责场景、战斗、NPC、任务、副本、竞技与社交状态。
 - **`ro3-db`**：SQLite WAL 持久化、提交后回复与启动时 Schema v70 自动迁移。
 - **`ro3-net` / `ro3-proto` / `ro3-crypto` / `ro3-private-files`**：TCP 帧、协议消息、RSA/zlib/RC4 握手及跨平台（Linux / macOS / Windows）敏感文件权限保护。
 - **`ro3-bot` 与 `scripts/e2e*.sh`**：无头协议机器人与启动/重连/停机/玩法端到端回归。
@@ -56,15 +58,16 @@ flowchart LR
 ## 🚀 快速开始
 
 > [!WARNING]
-> 若从 `v0.0.3`（Schema v58）升级至 `v0.0.4`（Schema v70），启动服务前请先备份现有 `prontera.db` 及相关 `-wal` / `-shm` 文件。
+> - 若从 `v0.0.3`（Schema v58）升级至 `v0.0.4+`（Schema v70），启动服务前请先备份现有 `prontera.db` 及相关 `-wal` / `-shm` 文件。
+> - 从 `v0.0.4` 升级至 `v0.0.5` **无 Schema 变更**（保持 Schema v70），可直接平滑替换可执行文件。
 
 ### 方式一：下载预编译三端发行包（推荐）
 
 前往 [GitHub Releases](https://github.com/Cnkore007/Prontera/releases) 下载对应平台压缩包，并使用同页的 `.sha256` 或 `SHA256SUMS.txt` 校验完整性：
 
-- **Linux**：`prontera-v0.0.4-linux-x86_64.zip`
-- **macOS (Apple Silicon)**：`prontera-v0.0.4-macos-aarch64.zip`
-- **Windows**：`prontera-v0.0.4-windows-x86_64.zip`
+- **Linux**：`prontera-v0.0.5-linux-x86_64.zip`
+- **macOS (Apple Silicon)**：`prontera-v0.0.5-macos-aarch64.zip`
+- **Windows**：`prontera-v0.0.5-windows-x86_64.zip`
 
 解压后将 `prontera.example.toml` 复制为 `prontera.toml`，按需修改配置即可启动。
 
@@ -120,7 +123,7 @@ RUST_LOG=info ./target/release/prontera-server --config prontera.toml
 <summary>展开完整功能清单</summary>
 
 - **账号与会话**：HTTP SDK 登录与区服列表、RSA/zlib/RC4 加密握手、创角/选角、心跳、断线保存、同角色静音重连与优雅排空停机。
-- **世界与导航**：空间 AOI（60m 进入 / 68m 离开 / 149 实体上限）、场景成员同步、NPC 与怪物加载、导航网格高度吸附与行走校验（`enforce` / `log` / `off`）、传送与 Kafra 旅行、怪物游荡/仇恨/追击/攻击/死亡/刷新。
+- **世界与导航**：`SpatialGrid` 空间网格 AOI（60m 进入 / 68m 离开 / 149 实体上限、`O(N log N)` 重平衡与 `Bytes` 零拷贝广播）、场景成员同步、NPC 与怪物加载、导航网格高度吸附与行走校验（`enforce` / `log` / `off`）、传送与 Kafra 旅行、怪物游荡/仇恨/追击/攻击/死亡/刷新。
 - **角色与成长**：配置表驱动属性管线、加点方案、Base/Job 经验与等级上限、转职进阶、技能书/学习/技能栏、功能开放条件、天赋方案、外观与职业专精、通用宠物/图腾/Emblem/Paragon 与战力计算。
 - **战斗与技能**：普攻、单体/范围伤害与治疗、吟唱与冷却、Buff/Debuff、护盾、周期伤害与治疗、光环、控制状态及技能净化（`Cleanse` / `Cleanse2`、`Antidote`、`Detoxify` 与毒免疫）。
 - **副本与大型玩法**：
@@ -134,7 +137,7 @@ RUST_LOG=info ./target/release/prontera-server --config prontera.toml
 - **社交与公会**：地图/队伍/私聊/语音消息/离线补发、五人队伍与 10 槽队伍标记、好友、酒馆、冒险团、公会全流程（创建按 `GuildCreateCostShow` 扣费、审批/邀请/权限/日志/科技/建筑/公会之家/召集/篝火/商队/黑市/联赛结算）、邮件与全员群发。
 - **生活与日常**：MVP 基础奖励与共享奖励池、野外 MVP 存活与复活倒计时简报、七日签到与每日活跃、Bonus Time、vigor 限制状态、生活职业切换/配方学习/锻造、生活称号与技能修正、活力药剂、魔法食物与采集节点/小游戏同步。
 - **领土与战备**：区域层级与阶段时钟、持久归属、拍卖/自动竞价、战斗队列、据点占领、战争机器/载具/炮弹/残骸、赛季荣耀榜单与护送运行时。
-- **运维与工具**：SQLite WAL（`synchronous=FULL`）与提交后回复、`/prontera/status`、`/prontera/metrics`、`/prontera/online`、本地化工具 `l10n`、无头测试机器人 `prontera-bot` 及 E2E 脚本集。
+- **运维与工具**：SQLite WAL（`synchronous=FULL`）、`AsyncCheckpointQueue` 按角色保序非阻塞异步持久化与提交后回复、`/prontera/status`、`/prontera/metrics`（含 8 项慢 Tick 与异步持久化指标）、`/prontera/online`、本地化工具 `l10n`、无头测试机器人 `prontera-bot` 及 E2E 脚本集。
 
 </details>
 
@@ -145,7 +148,7 @@ RUST_LOG=info ./target/release/prontera-server --config prontera.toml
 | `GET` | `/prontera/gate-key.pem` | 公开 | 返回 Gate RSA 公钥（PKCS#1 PEM） |
 | `GET` | `/prontera/status` | 公开 | 返回当前在线玩家数 |
 | `GET` | `/prontera/online` | 运维 | 仅限回环地址、无代理转发头且 `x-prontera-operator` 匹配 |
-| `GET` | `/prontera/metrics` | 运维 | 导出 TCP 帧、世界消息与数据库指标快照 |
+| `GET` | `/prontera/metrics` | 运维 | 导出 TCP 帧、世界消息、慢 Tick / 异步持久化与数据库指标快照 |
 | `POST` | `/prontera/mail/system` | 运维 | 发放系统邮件（`PRONTERA_OPERATOR_TOKEN` 或 `--mail-operator-token`） |
 
 ## 🌍 本地化脚手架

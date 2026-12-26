@@ -36,6 +36,12 @@
 - 落地五路并行跨端 CI（含 `macos-15` / `windows-latest`）、打 Tag 自动发布 **Linux `x86_64` / macOS `aarch64` / Windows `x86_64`** 三端发行包与每周云端 E2E 回归，并修复 Windows 下 `ro3-private-files` 编译问题。
 - 全面刷新并美化 `README.md`、`CHANGELOG.md` 与 `ROADMAP.md`。
 
+## v0.0.5（已完成）
+
+- **P0 架构止血（PR #19）**：`ro3-world/src/lib.rs` 瘦身 **96.2%**（52,825 → 2,008 行）拆分为 15 个职责清晰的子模块，将 `LoopState` 30 个内部字段收拢为 5 个子结构体；全服务端清零 389 处生产 `.unwrap()` 与 150+ 处高危下标访问；引入 `Clock` 虚拟时钟抽象（`clock.rs`）根治 `guild_challenge_tests.rs` 全部 5 处墙钟抖动。
+- **P1 并发与性能优化（PR #20）**：落地 `SpatialGrid` 空间网格 AOI（68m 单元桶索引）与 `BinaryHeap` `O(N log N)` 玩家上限重平衡，重构场景级批量视野刷新并采用 `Bytes` 零拷贝广播；落地按角色保序合并、64 并发限流的非阻塞异步持久化管线 `AsyncCheckpointQueue`，消除 50ms 世界循环上的串行 fsync 阻塞。
+- **可观测性与验证**：通过 `WorldMetricsSnapshot` 与 `/prontera/metrics` 导出 8 项慢 Tick 及异步持久化核心指标，新增 8 项网格/并发持久化/指标单元测试；数据库 Schema 保持 **v70**，从 `v0.0.4` 平滑升级无迁移成本。
+
 ## 后续里程碑
 
 ### 稳定性与可观测性

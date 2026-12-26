@@ -4,6 +4,34 @@
 
 ## [Unreleased]
 
+## [0.0.5] - 2026-12-26
+
+### Added
+
+- Virtual `Clock` abstraction (`ro3-world/src/clock.rs`: `Clock` trait, `SystemClock`, `ManualClock`) wired into `LoopState` for deterministic world simulation and unit testing (PR #19).
+- `SpatialGrid` spatial grid AOI (`GRID_CELL_SIZE = 68.0`) and `BinaryHeap` `O(N log N)` player-cap rebalancing in `ro3-world/src/aoi.rs`, preserving 60m/68m hysteresis, 5m replacement thresholds, forced distant units, and safe handling of negative or non-finite coordinates (PR #20).
+- Non-blocking per-role ordered async checkpoint persistence pipeline `AsyncCheckpointQueue` (`ro3-world/src/persistence.rs`) featuring in-place snapshot coalescing, bounded 64 concurrent in-flight writes (`MAX_INFLIGHT_CHECKPOINTS = 64`), zero busy-loop idling, and safe draining across `select_role`, `detach_role`, final cleanup, and graceful shutdown (PR #20).
+- 8 slow-tick and async persistence observability metrics (`ticks_total`, `slow_ticks_total`, `max_tick_ms`, `checkpoint_async_submitted`, `checkpoint_async_coalesced`, `checkpoint_async_completed`, `checkpoint_async_failed`, `checkpoint_in_flight`) exported via `WorldMetricsSnapshot` and `/prontera/metrics` (PR #20).
+- 8 new unit tests covering spatial grid equivalence/safety/crowded battlefield scale (`aoi.rs`), async checkpoint concurrency/coalescing/retry/drain (`persistence.rs`), and world metrics snapshots (`metrics.rs`), alongside `/prontera/metrics` export assertions in `ro3-server/src/main.rs` (PR #20).
+
+### Changed
+
+- Split `ro3-world/src/lib.rs` by 96.2% (52,825 → 2,008 lines) into 15 cohesive submodules (`msg_id`, `session_lifecycle`, `world_dispatch`, `scene_aoi`, `world_tick`, `combat_runtime`, `buff_runtime`, `role_inventory`, `dungeon_runtime`, `dungeon_specials_runtime`, `role_progression`, `combat_helpers`, `inventory_helpers`, `tests`, `metrics`) and grouped 30 internal `LoopState` fields into 5 sub-structs (`WorldCoreStores`, `LifecycleState`, `WorldTimers`, `DungeonRuntimeState`, `SceneCombatState`) with full API compatibility (PR #19).
+- Refactored `sync_all_aoi` (plus `join_scene` / `leave_scene_inner` peer syncs) into scene-level batched visibility refreshes using one `SpatialGrid` and `forced` set per active `(scene, instance_id)` with zero-copy `Bytes` broadcast envelopes (PR #20).
+- Advanced the workspace version from `0.0.4` to `0.0.5` across all 12 `ro3-*` workspace crates; the SQLite database schema remains **v70** (no migration required when upgrading from `v0.0.4`).
+- Updated `README.md`, `CHANGELOG.md`, and `ROADMAP.md` to highlight the P0 architectural refactoring and P1 concurrency/performance upgrades.
+
+### Fixed
+
+- Eliminated all 389 production `.unwrap()` calls and 150+ unsafe map `[&key]` indexings across server crates (`ro3-world`, `ro3-data`, `ro3-db`, `ro3-http`, `ro3-micro`), bringing production `.unwrap()` count to zero (PR #19).
+- Fixed all 5 flaky wall-clock assertions in `guild_challenge_tests.rs` by routing timing through the virtual `Clock` abstraction (PR #19).
+- Eliminated serial per-role SQLite fsync stalls on the 50ms world tick loop during high-concurrency checkpoint flushes while preserving strict monotonic per-role revision order and failure retry semantics (PR #20).
+
+### Validation
+
+- Validated in GitHub Actions across 5 parallel CI jobs (`Lint & Audit`, `MSRV 1.89 Check`, `test`, `Check (macos-15)`, `Check (windows-latest)`); 3-platform release archives are built and verified in cloud by `release.yml`.
+- Static audit confirmed 0 production `.unwrap()` calls across all server crates; all automated tests use synthetic configuration and do not certify native-client compatibility.
+
 ## [0.0.4] - 2026-12-26
 
 ### Added
