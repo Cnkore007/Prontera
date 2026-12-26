@@ -147,6 +147,16 @@ fn verify_owner(metadata: &fs::Metadata, path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+fn verify_owner(_metadata: &fs::Metadata, path: &Path) -> io::Result<()> {
+    windows::verify_owner(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn verify_owner(_metadata: &fs::Metadata, _path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 #[cfg(unix)]
 fn restrict(path: &Path, directory: bool) -> io::Result<()> {
     use std::os::fd::AsRawFd;

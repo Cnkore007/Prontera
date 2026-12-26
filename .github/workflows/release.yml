@@ -1,0 +1,258 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional version label for dry-run artifact build (e.g. v0.0.4-rc.1)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify Before Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: "stable"
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-prontera-release-verify-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-prontera-release-verify-
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test workspace
+        env:
+          RUST_MIN_STACK: 16777216
+        run: cargo test --workspace --locked
+
+  build:
+    name: Build (${{ matrix.target_label }})
+    needs: [verify]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_label: linux-x86_64
+            exe_ext: ""
+          - os: macos-15
+            target_label: macos-aarch64
+            exe_ext: ""
+          - os: windows-latest
+            target_label: windows-x86_64
+            exe_ext: ".exe"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: "stable"
+
+      - name: Rust cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-prontera-release-${{ matrix.target_label }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-prontera-release-${{ matrix.target_label }}-
+
+      - name: Build release binaries
+        run: cargo build --release --locked --bin prontera-server --bin prontera-bot
+
+      - name: Package release archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          COMMIT_SHA: ${{ github.sha }}
+          TARGET_LABEL: ${{ matrix.target_label }}
+        run: |
+          set -euo pipefail
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            VERSION="$REF_NAME"
+          elif [[ -n "$INPUT_TAG" ]]; then
+            VERSION="$INPUT_TAG"
+          else
+            VERSION="dev-${COMMIT_SHA:0:7}"
+          fi
+
+          if [[ ! "$VERSION" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid version label: $VERSION" >&2
+            exit 1
+          fi
+
+          PKG_DIR="prontera-${VERSION}-${TARGET_LABEL}"
+          STAGE_DIR="dist/${PKG_DIR}"
+          ZIP_NAME="${PKG_DIR}.zip"
+
+          rm -rf dist
+          mkdir -p "$STAGE_DIR"
+
+          cp "target/release/prontera-server" "$STAGE_DIR/"
+          cp "target/release/prontera-bot" "$STAGE_DIR/"
+          cp "prontera.example.toml" "README.md" "CHANGELOG.md" "LICENSE" "$STAGE_DIR/"
+          if [[ -f "LICENSE-MITNC" ]]; then
+            cp "LICENSE-MITNC" "$STAGE_DIR/"
+          fi
+          cp -r "localization" "$STAGE_DIR/localization"
+          find "$STAGE_DIR/localization" -name "report.json" -delete
+
+          (
+            cd dist
+            zip -r "$ZIP_NAME" "$PKG_DIR"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$ZIP_NAME" > "${ZIP_NAME}.sha256"
+            else
+              shasum -a 256 "$ZIP_NAME" > "${ZIP_NAME}.sha256"
+            fi
+          )
+
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          COMMIT_SHA: ${{ github.sha }}
+          TARGET_LABEL: ${{ matrix.target_label }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:REF_TYPE -eq "tag") {
+            $version = $env:REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $version = $env:INPUT_TAG
+          } else {
+            $version = "dev-" + $env:COMMIT_SHA.Substring(0, 7)
+          }
+
+          if ($version -notmatch '^[A-Za-z0-9._-]+$') {
+            throw "Invalid version label: $version"
+          }
+
+          $pkgDir = "prontera-$version-$env:TARGET_LABEL"
+          $stageDir = Join-Path "dist" $pkgDir
+          $zipName = "$pkgDir.zip"
+          $zipPath = Join-Path "dist" $zipName
+
+          if (Test-Path "dist") {
+            Remove-Item -Recurse -Force "dist"
+          }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          Copy-Item "target/release/prontera-server.exe" $stageDir
+          Copy-Item "target/release/prontera-bot.exe" $stageDir
+          Copy-Item "prontera.example.toml", "README.md", "CHANGELOG.md", "LICENSE" $stageDir
+          if (Test-Path "LICENSE-MITNC") {
+            Copy-Item "LICENSE-MITNC" $stageDir
+          }
+          Copy-Item -Recurse "localization" (Join-Path $stageDir "localization")
+          Get-ChildItem -Path (Join-Path $stageDir "localization") -Recurse -Filter "report.json" | Remove-Item -Force
+
+          Compress-Archive -Path $stageDir -DestinationPath $zipPath -CompressionLevel Optimal
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          $shaPath = Join-Path (Resolve-Path "dist").Path "$zipName.sha256"
+          [System.IO.File]::WriteAllText($shaPath, "$hash  $zipName`n", [System.Text.UTF8Encoding]::new($false))
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: prontera-${{ matrix.target_label }}
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS.txt
+          LC_ALL=C ls -1 *.sha256 | sort | while IFS= read -r file; do
+            cat "$file"
+          done > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "$REPO" --clobber
+          else
+            EXTRA_ARGS=()
+            if [[ "$TAG" == *-* ]]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" release-assets/* \
+              --repo "$REPO" \
+              --title "Prontera $TAG" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi
