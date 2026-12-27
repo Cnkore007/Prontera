@@ -108,6 +108,11 @@ impl GameConnectionHandler {
         }
         if !channel.is_encrypted() {
             warn!("game gate: connectServer before the encryption handshake");
+            self.shared
+                .world
+                .metrics
+                .gate_unencrypted_connect_refused
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.send_connect_response(channel, connect_server_resp::RespType::ConnectRefused);
             return Ok(());
         }
@@ -213,12 +218,22 @@ impl GameConnectionHandler {
         };
         let Some(account) = account else {
             warn!("game gate: connectServer with an unknown engine sign");
+            self.shared
+                .world
+                .metrics
+                .gate_invalid_sign_refused
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.send_connect_response(channel, connect_server_resp::RespType::ConnectRefused);
             return Ok(());
         };
         if is_switch {
             let bound = self.state.lock().account.clone();
             if bound.as_deref() != Some(account.as_str()) {
+                self.shared
+                    .world
+                    .metrics
+                    .gate_switch_account_mismatch
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.send_connect_response(channel, connect_server_resp::RespType::ConnectRefused);
                 return Ok(());
             }
@@ -515,6 +530,11 @@ pub fn spawn_game_gate(
                 continue;
             };
             let Some(_permit) = try_acquire_connection(&connections, remote.ip()) else {
+                state
+                    .world
+                    .metrics
+                    .gate_ip_conn_limited
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 warn!(%remote, "game gate: per-address connection limit reached");
                 continue;
             };

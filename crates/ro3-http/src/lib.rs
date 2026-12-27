@@ -72,6 +72,45 @@ impl Default for HttpConfig {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct HttpMetrics {
+    pub login_rate_limited: AtomicU64,
+    pub login_refused: AtomicU64,
+    pub gift_rate_limited_ip: AtomicU64,
+    pub gift_rate_limited_account: AtomicU64,
+    pub gift_auth_refused: AtomicU64,
+    pub gift_role_mismatch: AtomicU64,
+    pub gift_invalid_code: AtomicU64,
+    pub operator_denied: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct HttpMetricsSnapshot {
+    pub login_rate_limited: u64,
+    pub login_refused: u64,
+    pub gift_rate_limited_ip: u64,
+    pub gift_rate_limited_account: u64,
+    pub gift_auth_refused: u64,
+    pub gift_role_mismatch: u64,
+    pub gift_invalid_code: u64,
+    pub operator_denied: u64,
+}
+
+impl HttpMetrics {
+    pub fn snapshot(&self) -> HttpMetricsSnapshot {
+        HttpMetricsSnapshot {
+            login_rate_limited: self.login_rate_limited.load(Ordering::Relaxed),
+            login_refused: self.login_refused.load(Ordering::Relaxed),
+            gift_rate_limited_ip: self.gift_rate_limited_ip.load(Ordering::Relaxed),
+            gift_rate_limited_account: self.gift_rate_limited_account.load(Ordering::Relaxed),
+            gift_auth_refused: self.gift_auth_refused.load(Ordering::Relaxed),
+            gift_role_mismatch: self.gift_role_mismatch.load(Ordering::Relaxed),
+            gift_invalid_code: self.gift_invalid_code.load(Ordering::Relaxed),
+            operator_denied: self.operator_denied.load(Ordering::Relaxed),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct HttpState {
     pub config: Arc<HttpConfig>,
@@ -80,6 +119,7 @@ pub struct HttpState {
     pub online: Arc<AtomicU64>,
     pub limiter: Arc<RateLimiter>,
     pub metrics: Arc<dyn Fn() -> serde_json::Value + Send + Sync>,
+    pub metrics_counters: Arc<HttpMetrics>,
     pub system_mail: Option<Arc<dyn SystemMailSender>>,
     pub gift_codes: Arc<GiftCodeStore>,
     pub roles: Arc<RoleStore>,
@@ -126,6 +166,7 @@ impl HttpState {
             online,
             limiter,
             metrics,
+            metrics_counters: Arc::new(HttpMetrics::default()),
             system_mail: None,
             gift_codes: Arc::new(GiftCodeStore::new(accounts.db().clone())),
             roles: Arc::new(RoleStore::new(accounts.db().clone(), 6)),
@@ -146,6 +187,11 @@ impl HttpState {
         self.roles = roles;
         self.game_data = game_data;
         self.gift_account_limiter = gift_account_limiter;
+        self
+    }
+
+    pub fn with_http_metrics(mut self, metrics_counters: Arc<HttpMetrics>) -> Self {
+        self.metrics_counters = metrics_counters;
         self
     }
 
@@ -231,22 +277,44 @@ async fn gift_card_use(
     request: Request,
 ) -> Json<GiftCardAnswer> {
     if !state.gift_ip_limiter.allow(client_address(peer)) {
+        state
+            .metrics_counters
+            .gift_rate_limited_ip
+            .fetch_add(1, Ordering::Relaxed);
         return Json(gift_answer(1971));
     }
     let Some(request) = read_gift_request(request).await else {
         return Json(gift_answer(1961));
     };
     let Some(account_id) = request.account_id.as_deref() else {
+        state
+            .metrics_counters
+            .gift_auth_refused
+            .fetch_add(1, Ordering::Relaxed);
         return Json(gift_answer(1962));
     };
     let Some(account_token) = request.account_token.as_deref() else {
+        state
+            .metrics_counters
+            .gift_auth_refused
+            .fetch_add(1, Ordering::Relaxed);
         return Json(gift_answer(1962));
     };
     let account = match state.accounts.resolve_token("engine", account_token).await {
         Ok(Some(account)) if account == account_id => account,
-        _ => return Json(gift_answer(1962)),
+        _ => {
+            state
+                .metrics_counters
+                .gift_auth_refused
+                .fetch_add(1, Ordering::Relaxed);
+            return Json(gift_answer(1962));
+        }
     };
     if !state.gift_account_limiter.allow(&account) {
+        state
+            .metrics_counters
+            .gift_rate_limited_account
+            .fetch_add(1, Ordering::Relaxed);
         return Json(gift_answer(1971));
     }
     let role_id = request
@@ -254,6 +322,10 @@ async fn gift_card_use(
         .as_deref()
         .and_then(|value| value.parse::<i64>().ok());
     let Some(role_id) = role_id.filter(|value| *value > 0) else {
+        state
+            .metrics_counters
+            .gift_role_mismatch
+            .fetch_add(1, Ordering::Relaxed);
         return Json(gift_answer(1963));
     };
     let owned = match state.roles.get(role_id).await {
@@ -261,6 +333,10 @@ async fn gift_card_use(
         _ => false,
     };
     if !owned {
+        state
+            .metrics_counters
+            .gift_role_mismatch
+            .fetch_add(1, Ordering::Relaxed);
         return Json(gift_answer(1963));
     }
     let Some(code) = request
@@ -269,9 +345,17 @@ async fn gift_card_use(
         .map(str::trim)
         .filter(|code| !code.is_empty() && code.len() <= 64)
     else {
+        state
+            .metrics_counters
+            .gift_invalid_code
+            .fetch_add(1, Ordering::Relaxed);
         return Json(gift_answer(1964));
     };
     let Some(saved) = state.gift_codes.read(code, &account).await.ok().flatten() else {
+        state
+            .metrics_counters
+            .gift_invalid_code
+            .fetch_add(1, Ordering::Relaxed);
         return Json(gift_answer(1964));
     };
     let now = unix_now();
@@ -306,7 +390,24 @@ async fn gift_card_use(
             tracing::info!(%account, role_id, code, "gift code redeemed");
             Json(gift_answer(1959))
         }
-        Ok(Err(code)) => Json(gift_answer(code)),
+        Ok(Err(code)) => {
+            match code {
+                1963 => {
+                    state
+                        .metrics_counters
+                        .gift_role_mismatch
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                1964 => {
+                    state
+                        .metrics_counters
+                        .gift_invalid_code
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            Json(gift_answer(code))
+        }
         Err(error) => {
             tracing::error!(%error, "gift code redemption failed");
             Json(gift_answer(1972))
@@ -478,6 +579,10 @@ async fn login(
 ) -> Response {
     let address = client_address(peer);
     if !state.limiter.allow(address) {
+        state
+            .metrics_counters
+            .login_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
         return (StatusCode::TOO_MANY_REQUESTS, "").into_response();
     }
     let identity = form.identity.unwrap_or_default();
@@ -502,6 +607,10 @@ async fn login(
             }
         },
         other => {
+            state
+                .metrics_counters
+                .login_refused
+                .fetch_add(1, Ordering::Relaxed);
             tracing::debug!(?other, "login refused");
             Json(json!({ "code": 401 })).into_response()
         }
@@ -612,6 +721,17 @@ async fn system_mail(
 }
 
 fn operator_allowed(state: &HttpState, peer: SocketAddr, headers: &HeaderMap) -> bool {
+    let allowed = check_operator_allowed(state, peer, headers);
+    if !allowed {
+        state
+            .metrics_counters
+            .operator_denied
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    allowed
+}
+
+fn check_operator_allowed(state: &HttpState, peer: SocketAddr, headers: &HeaderMap) -> bool {
     let Some(expected) = state.config.operator_token.as_deref() else {
         return false;
     };
@@ -967,5 +1087,270 @@ mod tests {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             later + Duration::from_secs(60)
         ));
+    }
+
+    #[test]
+    fn http_metrics_snapshot_defaults_to_zero() {
+        let metrics = HttpMetrics::default();
+        let snap = metrics.snapshot();
+        assert_eq!(snap, HttpMetricsSnapshot::default());
+        let json = serde_json::to_value(snap).unwrap();
+        assert_eq!(
+            json,
+            json!({
+                "login_rate_limited": 0,
+                "login_refused": 0,
+                "gift_rate_limited_ip": 0,
+                "gift_rate_limited_account": 0,
+                "gift_auth_refused": 0,
+                "gift_role_mismatch": 0,
+                "gift_invalid_code": 0,
+                "operator_denied": 0,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn login_refusals_and_rate_limits_increment_counters() {
+        let fixture = GiftFixture::new().await;
+        let shared = Arc::new(HttpMetrics::default());
+        let config = Arc::new(HttpConfig {
+            login_attempts_per_minute: 1,
+            ..(*fixture.state.config).clone()
+        });
+        let state = HttpState::new(
+            config,
+            fixture.state.accounts.clone(),
+            "test-key".into(),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(|| json!({})),
+        )
+        .with_http_metrics(shared.clone());
+
+        let refused = login(
+            State(state.clone()),
+            ConnectInfo(test_peer()),
+            Form(LoginForm {
+                identity: Some("alice".into()),
+                credential: Some("wrong-secret".into()),
+            }),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::OK);
+        let body = to_bytes(refused.into_body(), 1024).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["code"], 401);
+
+        let limited = login(
+            State(state),
+            ConnectInfo(test_peer()),
+            Form(LoginForm {
+                identity: Some("alice".into()),
+                credential: Some("secret".into()),
+            }),
+        )
+        .await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        assert_eq!(
+            shared.snapshot(),
+            HttpMetricsSnapshot {
+                login_rate_limited: 1,
+                login_refused: 1,
+                ..HttpMetricsSnapshot::default()
+            }
+        );
+        let _ = std::fs::remove_dir_all(fixture._root);
+    }
+
+    #[tokio::test]
+    async fn gift_refusals_and_rate_limits_increment_counters() {
+        let mut fixture = GiftFixture::new().await;
+        let shared = Arc::new(HttpMetrics::default());
+        fixture.state = fixture.state.with_http_metrics(shared.clone());
+
+        // 1962: missing account_id, missing account_token, invalid token.
+        let missing_account = Request::builder()
+            .uri("/gift-card/use/v2")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({
+                    "account_token": fixture.token,
+                    "role_id": fixture.role_id,
+                    "gift_card_code": "NOPE"
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(
+            gift_card_use(
+                State(fixture.state.clone()),
+                ConnectInfo(test_peer()),
+                missing_account,
+            )
+            .await
+            .0
+            .code,
+            1962
+        );
+        let missing_token = Request::builder()
+            .uri("/gift-card/use/v2")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({
+                    "account_id": "alice",
+                    "role_id": fixture.role_id,
+                    "gift_card_code": "NOPE"
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(
+            gift_card_use(
+                State(fixture.state.clone()),
+                ConnectInfo(test_peer()),
+                missing_token,
+            )
+            .await
+            .0
+            .code,
+            1962
+        );
+        assert_eq!(
+            fixture
+                .redeem("NOPE", "alice", "wrong-token", fixture.role_id)
+                .await["code"],
+            1962
+        );
+
+        // 1963: invalid role_id and unowned role_id.
+        assert_eq!(
+            fixture
+                .redeem("NOPE", "alice", &fixture.token, 0)
+                .await["code"],
+            1963
+        );
+        assert_eq!(
+            fixture
+                .redeem("NOPE", "alice", &fixture.token, fixture.role_id + 999)
+                .await["code"],
+            1963
+        );
+
+        // 1964: blank code and unknown code.
+        assert_eq!(
+            fixture
+                .redeem("   ", "alice", &fixture.token, fixture.role_id)
+                .await["code"],
+            1964
+        );
+        assert_eq!(
+            fixture
+                .redeem("UNKNOWN", "alice", &fixture.token, fixture.role_id)
+                .await["code"],
+            1964
+        );
+
+        // 1971: account limiter.
+        fixture.state.gift_account_limiter = Arc::new(AccountRateLimiter::new(1));
+        assert_eq!(
+            fixture
+                .redeem("UNKNOWN", "alice", &fixture.token, fixture.role_id)
+                .await["code"],
+            1964
+        );
+        assert_eq!(
+            fixture
+                .redeem("UNKNOWN", "alice", &fixture.token, fixture.role_id)
+                .await["code"],
+            1971
+        );
+
+        // 1971: IP limiter.
+        fixture.state.gift_ip_limiter = Arc::new(RateLimiter::new(1));
+        assert_eq!(
+            fixture
+                .redeem("UNKNOWN", "alice", &fixture.token, fixture.role_id)
+                .await["code"],
+            1971
+        );
+        assert_eq!(
+            fixture
+                .redeem("UNKNOWN", "alice", &fixture.token, fixture.role_id)
+                .await["code"],
+            1971
+        );
+
+        assert_eq!(
+            shared.snapshot(),
+            HttpMetricsSnapshot {
+                gift_rate_limited_ip: 1,
+                gift_rate_limited_account: 2,
+                gift_auth_refused: 3,
+                gift_role_mismatch: 2,
+                gift_invalid_code: 3,
+                ..HttpMetricsSnapshot::default()
+            }
+        );
+        let _ = std::fs::remove_dir_all(fixture._root);
+    }
+
+    #[tokio::test]
+    async fn operator_denied_increments_on_every_rejection_path() {
+        let fixture = GiftFixture::new().await;
+        let shared = Arc::new(HttpMetrics::default());
+        let state = fixture.state.with_http_metrics(shared.clone());
+
+        let no_token_config = Arc::new(HttpConfig {
+            operator_token: None,
+            ..(*state.config).clone()
+        });
+        let no_token_state = HttpState::new(
+            no_token_config,
+            state.accounts.clone(),
+            "test-key".into(),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(|| json!({})),
+        )
+        .with_http_metrics(shared.clone());
+
+        let mut valid_headers = HeaderMap::new();
+        valid_headers.insert("x-prontera-operator", "operator-secret".parse().unwrap());
+        let remote_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 40000);
+
+        // 1. No configured operator token.
+        assert!(!operator_allowed(
+            &no_token_state,
+            test_peer(),
+            &valid_headers
+        ));
+        // 2. Non-loopback peer.
+        assert!(!operator_allowed(&state, remote_peer, &valid_headers));
+        // 3-5. Proxy forwarding headers.
+        for header_name in ["x-forwarded-for", "forwarded", "x-real-ip"] {
+            let mut headers = valid_headers.clone();
+            headers.insert(header_name, "203.0.113.10".parse().unwrap());
+            assert!(!operator_allowed(&state, test_peer(), &headers));
+        }
+        // 6. Missing operator header.
+        assert!(!operator_allowed(&state, test_peer(), &HeaderMap::new()));
+        // 7. Wrong operator header via /prontera/metrics handler.
+        let mut wrong_headers = HeaderMap::new();
+        wrong_headers.insert("x-prontera-operator", "wrong".parse().unwrap());
+        let denied = metrics(State(state.clone()), ConnectInfo(test_peer()), wrong_headers).await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+
+        // Allowed request must not increment operator_denied.
+        let allowed = metrics(State(state), ConnectInfo(test_peer()), valid_headers).await;
+        assert_eq!(allowed.status(), StatusCode::OK);
+
+        assert_eq!(
+            shared.snapshot(),
+            HttpMetricsSnapshot {
+                operator_denied: 7,
+                ..HttpMetricsSnapshot::default()
+            }
+        );
+        let _ = std::fs::remove_dir_all(fixture._root);
     }
 }

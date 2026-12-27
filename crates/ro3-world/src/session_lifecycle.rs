@@ -1807,6 +1807,9 @@ impl LoopState {
             None => self.limiter.lock().limited(&remote_ip, None, now),
         };
         if limited {
+            self.metrics
+                .gate_reconnect_rate_limited
+                .fetch_add(1, Ordering::Relaxed);
             self.send_refusal(channel);
             return Ok(None);
         }
@@ -1982,6 +1985,9 @@ impl LoopState {
 
     pub(crate) fn send_refusal(&mut self, channel: ChannelHandle) {
         self.metrics.refused.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .gate_reconnect_refused
+            .fetch_add(1, Ordering::Relaxed);
         channel.send(
             1,
             ro3_proto::phonest::ConnectServerResp {
@@ -2505,8 +2511,15 @@ pub(crate) async fn run_loop(
                             Some(entity) => limited.limited_entity(entity, now),
                             None => limited.limited(&remote_ip, None, now),
                         };
+                        let admitted_limited = limited && state.lifecycle.drain.deadline.is_none();
+                        if admitted_limited {
+                            state
+                                .metrics
+                                .gate_reconnect_rate_limited
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                         let _ = reply.send(Ok((
-                            limited && state.lifecycle.drain.deadline.is_none(),
+                            admitted_limited,
                             limited_entity.filter(|_| limited).map(str::to_string),
                         )));
                     }

@@ -150,6 +150,9 @@ impl LoopState {
                 }
                 // A dead role does not move (`WorldCoreService`'s `Ready` check).
                 if role.dead || role.control.forbid_move {
+                    self.metrics
+                        .walk_dropped_dead_or_frozen
+                        .fetch_add(1, Ordering::Relaxed);
                     return;
                 }
                 if mode == WalkCheck::Off || ride_driver {
@@ -168,6 +171,9 @@ impl LoopState {
             if let Some(carry) = role.allowance.carry {
                 let now_ms = self.clock.now_ms();
                 if carry.predates(new_pos, now_ms) {
+                    self.metrics
+                        .walk_dropped_carry_predated
+                        .fetch_add(1, Ordering::Relaxed);
                     return;
                 }
                 if carry.expired(now_ms) {
