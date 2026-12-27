@@ -1225,9 +1225,7 @@ mod tests {
 
         // 1963: invalid role_id and unowned role_id.
         assert_eq!(
-            fixture
-                .redeem("NOPE", "alice", &fixture.token, 0)
-                .await["code"],
+            fixture.redeem("NOPE", "alice", &fixture.token, 0).await["code"],
             1963
         );
         assert_eq!(
@@ -1337,7 +1335,12 @@ mod tests {
         // 7. Wrong operator header via /prontera/metrics handler.
         let mut wrong_headers = HeaderMap::new();
         wrong_headers.insert("x-prontera-operator", "wrong".parse().unwrap());
-        let denied = metrics(State(state.clone()), ConnectInfo(test_peer()), wrong_headers).await;
+        let denied = metrics(
+            State(state.clone()),
+            ConnectInfo(test_peer()),
+            wrong_headers,
+        )
+        .await;
         assert_eq!(denied.status(), StatusCode::NOT_FOUND);
 
         // Allowed request must not increment operator_denied.

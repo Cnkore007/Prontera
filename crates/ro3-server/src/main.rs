@@ -571,7 +571,9 @@ mod metrics {
     ) -> Value {
         let world = world_metrics.snapshot();
         let tick_duration_ms = world_metrics.tick_duration_snapshot();
-        let walk_refused_total = world.walk_refused.saturating_add(world.walk_refused_log_only);
+        let walk_refused_total = world
+            .walk_refused
+            .saturating_add(world.walk_refused_log_only);
         let abnormal_movement_total = walk_refused_total
             .saturating_add(world.walk_dropped_dead_or_frozen)
             .saturating_add(world.walk_dropped_carry_predated);

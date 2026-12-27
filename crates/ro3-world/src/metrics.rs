@@ -304,9 +304,7 @@ mod tests {
         metrics
             .gate_reconnect_refused
             .fetch_add(7, Ordering::Relaxed);
-        metrics
-            .gate_ip_conn_limited
-            .fetch_add(8, Ordering::Relaxed);
+        metrics.gate_ip_conn_limited.fetch_add(8, Ordering::Relaxed);
 
         let snap = metrics.snapshot();
         assert_eq!(snap.walk_dropped_dead_or_frozen, 3);
