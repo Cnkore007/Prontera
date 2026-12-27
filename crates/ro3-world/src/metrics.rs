@@ -279,4 +279,41 @@ mod tests {
         assert_eq!(metrics.snapshot().slow_tick_alerts_total, 2);
         assert_eq!(metrics.snapshot().slow_tick_max_streak, peak);
     }
+
+    #[test]
+    fn abnormal_movement_and_gate_abuse_counters_snapshot() {
+        let metrics = WorldMetrics::default();
+        metrics
+            .walk_dropped_dead_or_frozen
+            .fetch_add(3, Ordering::Relaxed);
+        metrics
+            .walk_dropped_carry_predated
+            .fetch_add(4, Ordering::Relaxed);
+        metrics
+            .gate_unencrypted_connect_refused
+            .fetch_add(1, Ordering::Relaxed);
+        metrics
+            .gate_invalid_sign_refused
+            .fetch_add(2, Ordering::Relaxed);
+        metrics
+            .gate_switch_account_mismatch
+            .fetch_add(5, Ordering::Relaxed);
+        metrics
+            .gate_reconnect_rate_limited
+            .fetch_add(6, Ordering::Relaxed);
+        metrics
+            .gate_reconnect_refused
+            .fetch_add(7, Ordering::Relaxed);
+        metrics.gate_ip_conn_limited.fetch_add(8, Ordering::Relaxed);
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.walk_dropped_dead_or_frozen, 3);
+        assert_eq!(snap.walk_dropped_carry_predated, 4);
+        assert_eq!(snap.gate_unencrypted_connect_refused, 1);
+        assert_eq!(snap.gate_invalid_sign_refused, 2);
+        assert_eq!(snap.gate_switch_account_mismatch, 5);
+        assert_eq!(snap.gate_reconnect_rate_limited, 6);
+        assert_eq!(snap.gate_reconnect_refused, 7);
+        assert_eq!(snap.gate_ip_conn_limited, 8);
+    }
 }

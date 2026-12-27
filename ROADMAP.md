@@ -42,12 +42,19 @@
 - **P1 并发与性能优化（PR #20）**：落地 `SpatialGrid` 空间网格 AOI（68m 单元桶索引）与 `BinaryHeap` `O(N log N)` 玩家上限重平衡，重构场景级批量视野刷新并采用 `Bytes` 零拷贝广播；落地按角色保序合并、64 并发限流的非阻塞异步持久化管线 `AsyncCheckpointQueue`，消除 50ms 世界循环上的串行 fsync 阻塞。
 - **可观测性与验证**：通过 `WorldMetricsSnapshot` 与 `/prontera/metrics` 导出 8 项慢 Tick 及异步持久化核心指标，新增 8 项网格/并发持久化/指标单元测试；数据库 Schema 保持 **v70**，从 `v0.0.4` 平滑升级无迁移成本。
 
+## main 已合入（v0.0.5 之后）
+
+- **P2 可观测性与启动校验加固（PR #23，`67f1904`，`main` 6/6 CI 通过）**：
+  - `/prontera/metrics` 增量导出行走拒绝分原因计数器（`walk_refused_*` 与 `walk_refused_log_only`）、36 桶 `world.tick_duration_ms` 延迟直方图、限流慢 Tick 告警计数器与顶层 `alerts` 摘要。
+  - `ro3-server` 补全启动配置边界/端口唯一性校验、回退模式告警与脱敏启动摘要（不记录 `operator_token`）。
+  - 修复 `reconnect_tests.rs` 两处调度竞态（未改动 `gate.rs`）。
+
 ## 后续里程碑
 
 ### 稳定性与可观测性
 
-- 补充 `/prontera/metrics` 中的异常移动与反作弊计数器。
-- 细化关键协议路径的延迟分位监控与慢 tick 告警。
+- 扩展 `/prontera/metrics` 中的异常移动、网关滥用与 HTTP 反作弊计数器及顶层 `anticheat` 汇总（`feat/anticheat-metrics-expansion` 进行中，待 CI 验证、尚未合入 `main`）；后续候选埋点见只读审计：`combat_runtime.rs:377`（技能冷却拒绝）、`scripted_rides.rs:316,843`（骑乘/朝向 `.is_finite()`）、`war_vehicles.rs:1534`（超距错误 804）。
+- 细化关键协议路径的延迟分位监控（世界 Tick 直方图与限流慢 Tick 告警已随 PR #23 合入）。
 - 完善 `prontera-bot` 长稳压测与断线重连回归矩阵。
 
 ### 玩法内容补齐
@@ -58,5 +65,5 @@
 
 ### 工程化与发布
 
-- 完善配置校验与启动自检错误信息。
+- 持续完善配置校验与启动自检错误信息（基础边界与端口冲突校验已随 PR #23 合入）。
 - 完善运维文档、备份恢复流程与数据库迁移回归测试。

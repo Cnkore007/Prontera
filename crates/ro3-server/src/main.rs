@@ -404,15 +404,18 @@ async fn main() -> Result<()> {
     );
 
     let net_metrics = Arc::new(ro3_net::Metrics::default());
+    let http_metrics = Arc::new(ro3_http::HttpMetrics::default());
     let metrics_json = {
         let net = net_metrics.clone();
         let world_metrics = world.metrics.clone();
         let db = db.clone();
+        let http = http_metrics.clone();
         Arc::new(move || {
             metrics::build_snapshot(
                 net.snapshot(),
                 &world_metrics,
                 db.metrics(),
+                http.snapshot(),
                 ro3_net::message_metrics(),
             )
         }) as Arc<dyn Fn() -> serde_json::Value + Send + Sync>
@@ -442,6 +445,7 @@ async fn main() -> Result<()> {
         online.clone(),
         metrics_json,
     )
+    .with_http_metrics(http_metrics)
     .with_gift_codes(
         Arc::new(GiftCodeStore::new(db.clone())),
         roles.clone(),
@@ -562,10 +566,34 @@ mod metrics {
         tcp: ro3_net::MetricsSnapshot,
         world_metrics: &ro3_world::WorldMetrics,
         db: ro3_db::MetricsSnapshot,
+        http: ro3_http::HttpMetricsSnapshot,
         messages: &ro3_metrics::MessageMetrics,
     ) -> Value {
         let world = world_metrics.snapshot();
         let tick_duration_ms = world_metrics.tick_duration_snapshot();
+        let walk_refused_total = world
+            .walk_refused
+            .saturating_add(world.walk_refused_log_only);
+        let abnormal_movement_total = walk_refused_total
+            .saturating_add(world.walk_dropped_dead_or_frozen)
+            .saturating_add(world.walk_dropped_carry_predated);
+        // `gate_reconnect_refused` is a superset of `gate_reconnect_rate_limited`,
+        // so only count `gate_reconnect_refused` here to avoid double-counting.
+        let gate_abuse_total = world
+            .gate_unencrypted_connect_refused
+            .saturating_add(world.gate_invalid_sign_refused)
+            .saturating_add(world.gate_switch_account_mismatch)
+            .saturating_add(world.gate_reconnect_refused)
+            .saturating_add(world.gate_ip_conn_limited);
+        let http_abuse_total = http
+            .login_rate_limited
+            .saturating_add(http.login_refused)
+            .saturating_add(http.gift_rate_limited_ip)
+            .saturating_add(http.gift_rate_limited_account)
+            .saturating_add(http.gift_auth_refused)
+            .saturating_add(http.gift_role_mismatch)
+            .saturating_add(http.gift_invalid_code)
+            .saturating_add(http.operator_denied);
         json!({
             "tcp": tcp,
             "world": {
@@ -580,6 +608,14 @@ mod metrics {
                 "walk_refused_blocked": world.walk_refused_blocked,
                 "walk_refused_detour_too_long": world.walk_refused_detour_too_long,
                 "walk_refused_too_fast": world.walk_refused_too_fast,
+                "walk_dropped_dead_or_frozen": world.walk_dropped_dead_or_frozen,
+                "walk_dropped_carry_predated": world.walk_dropped_carry_predated,
+                "gate_unencrypted_connect_refused": world.gate_unencrypted_connect_refused,
+                "gate_invalid_sign_refused": world.gate_invalid_sign_refused,
+                "gate_switch_account_mismatch": world.gate_switch_account_mismatch,
+                "gate_reconnect_rate_limited": world.gate_reconnect_rate_limited,
+                "gate_reconnect_refused": world.gate_reconnect_refused,
+                "gate_ip_conn_limited": world.gate_ip_conn_limited,
                 "ticks_total": world.ticks_total,
                 "slow_ticks_total": world.slow_ticks_total,
                 "max_tick_ms": world.max_tick_ms,
@@ -592,6 +628,14 @@ mod metrics {
                 "checkpoint_async_completed": world.checkpoint_async_completed,
                 "checkpoint_async_failed": world.checkpoint_async_failed,
                 "checkpoint_in_flight": world.checkpoint_in_flight,
+            },
+            "http": http,
+            "anticheat": {
+                "abnormal_movement_total": abnormal_movement_total,
+                "gate_abuse_total": gate_abuse_total,
+                "http_abuse_total": http_abuse_total,
+                "walk_refused_total": walk_refused_total,
+                "walk_refused_log_only": world.walk_refused_log_only,
             },
             "alerts": {
                 "slow_tick_streak": world.slow_tick_streak,
@@ -638,14 +682,46 @@ mod metrics {
                 failures_total: 1,
                 last_group_us: 320,
             };
-            let empty = build_snapshot(tcp(), &empty_world, db(), &empty_messages);
+            let empty_http = ro3_http::HttpMetricsSnapshot::default();
+            let empty = build_snapshot(tcp(), &empty_world, db(), empty_http, &empty_messages);
             assert_eq!(empty["inbound"], json!({}));
             assert_eq!(empty["outbound"], json!({}));
             assert!(!empty["inbound"].is_null());
             assert!(!empty["outbound"].is_null());
             assert_eq!(empty["world"]["walk_refused_log_only"], 0);
+            assert_eq!(empty["world"]["walk_dropped_dead_or_frozen"], 0);
+            assert_eq!(empty["world"]["walk_dropped_carry_predated"], 0);
+            assert_eq!(empty["world"]["gate_unencrypted_connect_refused"], 0);
+            assert_eq!(empty["world"]["gate_invalid_sign_refused"], 0);
+            assert_eq!(empty["world"]["gate_switch_account_mismatch"], 0);
+            assert_eq!(empty["world"]["gate_reconnect_rate_limited"], 0);
+            assert_eq!(empty["world"]["gate_reconnect_refused"], 0);
+            assert_eq!(empty["world"]["gate_ip_conn_limited"], 0);
             assert_eq!(empty["world"]["slow_tick_streak"], 0);
             assert_eq!(empty["world"]["tick_duration_ms"]["count"], 0);
+            assert_eq!(
+                empty["http"],
+                json!({
+                    "login_rate_limited": 0,
+                    "login_refused": 0,
+                    "gift_rate_limited_ip": 0,
+                    "gift_rate_limited_account": 0,
+                    "gift_auth_refused": 0,
+                    "gift_role_mismatch": 0,
+                    "gift_invalid_code": 0,
+                    "operator_denied": 0,
+                })
+            );
+            assert_eq!(
+                empty["anticheat"],
+                json!({
+                    "abnormal_movement_total": 0,
+                    "gate_abuse_total": 0,
+                    "http_abuse_total": 0,
+                    "walk_refused_total": 0,
+                    "walk_refused_log_only": 0,
+                })
+            );
             assert_eq!(empty["alerts"]["slow_tick_streak"], 0);
             assert_eq!(empty["alerts"]["slow_tick_alert_active"], false);
             assert_eq!(empty["alerts"]["slow_tick_alerts_total"], 0);
@@ -661,6 +737,25 @@ mod metrics {
             world.record_walk_refusal(ro3_world::WalkRefusal::Blocked, true);
             world.record_walk_refusal(ro3_world::WalkRefusal::DetourTooLong, true);
             world.record_walk_refusal(ro3_world::WalkRefusal::TooFast, false);
+            world
+                .walk_dropped_dead_or_frozen
+                .store(2, Ordering::Relaxed);
+            world
+                .walk_dropped_carry_predated
+                .store(3, Ordering::Relaxed);
+            world
+                .gate_unencrypted_connect_refused
+                .store(1, Ordering::Relaxed);
+            world.gate_invalid_sign_refused.store(2, Ordering::Relaxed);
+            world
+                .gate_switch_account_mismatch
+                .store(3, Ordering::Relaxed);
+            world
+                .gate_reconnect_rate_limited
+                .store(4, Ordering::Relaxed);
+            // Superset of gate_reconnect_rate_limited (4 rate-limited + 2 other refusals).
+            world.gate_reconnect_refused.store(6, Ordering::Relaxed);
+            world.gate_ip_conn_limited.store(5, Ordering::Relaxed);
             // Five consecutive slow ticks activate the slow-tick alert and record the histogram.
             for ms in [60, 62, 64, 66, 68] {
                 assert!(world.record_tick_duration(ms, 50));
@@ -675,6 +770,17 @@ mod metrics {
             world.checkpoint_async_failed.store(1, Ordering::Relaxed);
             world.checkpoint_in_flight.store(1, Ordering::Relaxed);
 
+            let http = ro3_http::HttpMetricsSnapshot {
+                login_rate_limited: 1,
+                login_refused: 2,
+                gift_rate_limited_ip: 3,
+                gift_rate_limited_account: 4,
+                gift_auth_refused: 5,
+                gift_role_mismatch: 6,
+                gift_invalid_code: 7,
+                operator_denied: 8,
+            };
+
             let messages = ro3_metrics::MessageMetrics::default();
             let measurement =
                 messages.begin_inbound_at(31081, Instant::now() - Duration::from_millis(2));
@@ -685,7 +791,7 @@ mod metrics {
             messages.record_outbound(2, 128);
             messages.record_outbound(4, 64);
 
-            let snapshot = build_snapshot(tcp(), &world, db(), &messages);
+            let snapshot = build_snapshot(tcp(), &world, db(), http, &messages);
 
             // Existing tcp/world/database fields remain intact.
             assert_eq!(snapshot["tcp"]["connections_active"], 2);
@@ -707,6 +813,14 @@ mod metrics {
             assert_eq!(snapshot["world"]["walk_refused_blocked"], 1);
             assert_eq!(snapshot["world"]["walk_refused_detour_too_long"], 1);
             assert_eq!(snapshot["world"]["walk_refused_too_fast"], 1);
+            assert_eq!(snapshot["world"]["walk_dropped_dead_or_frozen"], 2);
+            assert_eq!(snapshot["world"]["walk_dropped_carry_predated"], 3);
+            assert_eq!(snapshot["world"]["gate_unencrypted_connect_refused"], 1);
+            assert_eq!(snapshot["world"]["gate_invalid_sign_refused"], 2);
+            assert_eq!(snapshot["world"]["gate_switch_account_mismatch"], 3);
+            assert_eq!(snapshot["world"]["gate_reconnect_rate_limited"], 4);
+            assert_eq!(snapshot["world"]["gate_reconnect_refused"], 6);
+            assert_eq!(snapshot["world"]["gate_ip_conn_limited"], 5);
             assert_eq!(snapshot["world"]["ticks_total"], 5);
             assert_eq!(snapshot["world"]["slow_ticks_total"], 5);
             assert_eq!(snapshot["world"]["max_tick_ms"], 68);
@@ -718,6 +832,33 @@ mod metrics {
             assert_eq!(snapshot["world"]["checkpoint_async_completed"], 17);
             assert_eq!(snapshot["world"]["checkpoint_async_failed"], 1);
             assert_eq!(snapshot["world"]["checkpoint_in_flight"], 1);
+
+            assert_eq!(
+                snapshot["http"],
+                json!({
+                    "login_rate_limited": 1,
+                    "login_refused": 2,
+                    "gift_rate_limited_ip": 3,
+                    "gift_rate_limited_account": 4,
+                    "gift_auth_refused": 5,
+                    "gift_role_mismatch": 6,
+                    "gift_invalid_code": 7,
+                    "operator_denied": 8,
+                })
+            );
+            // walk_refused_total = 4 + 1 = 5; abnormal_movement_total = 5 + 2 + 3 = 10.
+            // gate_abuse_total = 1 + 2 + 3 + 6 + 5 = 17 (excludes rate_limited subset 4).
+            // http_abuse_total = 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 = 36.
+            assert_eq!(
+                snapshot["anticheat"],
+                json!({
+                    "abnormal_movement_total": 10,
+                    "gate_abuse_total": 17,
+                    "http_abuse_total": 36,
+                    "walk_refused_total": 5,
+                    "walk_refused_log_only": 1,
+                })
+            );
 
             let tick_hist = snapshot["world"]["tick_duration_ms"]
                 .as_object()

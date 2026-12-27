@@ -1,8 +1,8 @@
 # 项目进度核对
 
-更新时间：2026-12-27。当前 `main` 分支最新提交为 `a356ba9`（PR #22，CI/发版流程优化），最新发布版本为 **`v0.0.5`**（`be171a9`，PR #21）；此前 `v0.0.4`（`14c4b8c`）已完成 Schema v70 与跨端自动化，`v0.0.5` 已合入 P0 架构重构（PR #19）与 P1 并发/性能优化（PR #20）。
+更新时间：2026-12-27。当前 `main` 分支最新提交为 **`67f1904`**（PR #23，P2 可观测性与启动校验加固，已通过 `main` 6/6 CI Run `#52124639605`）；此前 PR #22（`a356ba9`）优化了 CI/发版流程，最新发布版本为 **`v0.0.5`**（`be171a9`，PR #21，含 P0 PR #19 与 P1 PR #20）。
 
-当前工作分支 `feat/p2-observability` 基于 `a356ba9` 开发 P2 可观测性与启动校验加固（尚未合并、待 CI/远端验证）。
+当前工作分支 `feat/anticheat-metrics-expansion` 基于 `main @ 67f1904`，正在扩展异常移动与反作弊监控指标（尚未合并、待 CI 验证）。
 
 本文件是当前进度快照；各切片的历史实现细节、v0.0.2–v0.0.4 审计记录保留在下方历史章节以及 `PARITY_UPDATE_*.md`、`CONTENT_GAP.md` 与 `SCRIPTED_GAPS.md` 中。
 
@@ -27,8 +27,8 @@
   - PR 仅修改仓库根目录或 `docs/` 下的 Markdown、`scripts/` 下的顶层 Shell 脚本时，跳过两个跨平台检查（推送 `main` 与手动运行仍执行全部检查）。
   - `test` 任务切换为 `cargo-nextest` 加独立 doctest 步骤，默认不重试，手动运行支持 `retry_failed` 对失败用例单独重试一次。
   - `release.yml` 仅复用同一提交在 `main` 上最近一次推送且五项检查全部成功的 CI 结果（查询失败、结果不完整或手动试编则执行完整发版前验证）；Linux 发行包使用 Ubuntu 24.04 构建。
-- **P2 分支改动（`feat/p2-observability`，待 CI/远端验证，尚未合入 `main`）**：
-  - **注**：本机未执行 `cargo` 编译或测试；以下改动待独立静态复核并通过 GitHub Actions CI 或远端编译机执行验证后方可计为已验证。
+- **P2 可观测性与启动校验加固（PR #23，`67f1904`，已合入 `main`）**：
+  - 经 `main` 推送 CI **6/6 全部通过**（Run `#52124639605`：`paths`、`test`、`MSRV 1.89 Check`、`Lint & Audit`、`Check (macos-15)`、`Check (windows-latest)`）。
   - **反作弊行走拒绝细分、Tick 延迟直方图与限流慢 Tick 告警（`ro3-world`）**：
     - `crates/ro3-world/src/lib.rs`：重导出 `WalkRefusal`；新增 `SLOW_TICK_ALERT_STREAK = 5`、`SLOW_TICK_ALERT_COOLDOWN_TICKS = 60`、`TickDurationOutcome`；`WorldMetrics` / `WorldMetricsSnapshot`（保持 `Copy + Eq + Serialize`）增量添加 `walk_refused_log_only`、`walk_refused_nan`、`walk_refused_unwalkable`、`walk_refused_blocked`、`walk_refused_detour_too_long`、`walk_refused_too_fast`、`slow_tick_streak`、`slow_tick_max_streak`、`slow_tick_alerts_total`，并新增 `tick_duration_ms: ro3_metrics::FixedHistogram`、`tick_duration_snapshot()`、`record_walk_refusal(reason, enforced)`、`record_tick_duration_outcome(elapsed_ms, budget_ms)` 与 `WorldMetricsSnapshot::slow_tick_alert_active()`；保留 `record_tick_duration` 原签名与契约。
     - `crates/ro3-world/src/scene_aoi.rs`：接入 `record_walk_refusal`（区分强制拦截与 `WalkCheck::Log` 仅记录：`walk_refused` 计强制拦截，`walk_refused_log_only` 计 log-only，分原因计数器两者均计）。
@@ -41,10 +41,16 @@
     - CI run `51944381848` 的实际失败用例为 `reconnect_tests::incoming_close_during_gate_ban_validation_preserves_old_transport_and_auth`（而非 `gate_wrong_auth_and_world_refusals_share_limiter_across_nat`）。两处竞态均在 `crates/ro3-world/src/reconnect_tests.rs` 修复（未改动 `gate.rs`）：
       - `incoming_close_during_gate_ban_validation_preserves_old_transport_and_auth`：在 `read_pool = 1` 下先等待 `ticks_total != 0` 让首 tick `tick_market() -> refresh_stalls()` 完成，再占用唯一读连接，避免 200ms 超时；并将 `release_rx.recv().unwrap()` 改为 `let _ = release_rx.recv()` 以消除次生 unwind panic。
       - `reconnect_gate_wire_flow`：后续 `SwitchToAccount` RPC/请求与 `NewConnection` 请求改由 `wire.send(...)` 经 `serve_connection` 串行分发，与生产 `GameGate` 一致，消除在 `gate.rs` 设置 `account = Some(account)` 前绕过 TCP 直接调用 `replacement_handler.handle(...)` 的竞态。
+- **异常移动与反作弊计数器扩展（`feat/anticheat-metrics-expansion`，进行中，待静态复核与 CI 验证，尚未合入 `main`）**：
+  - **注**：本机未执行 `cargo` 编译或测试；以下改动待独立静态复核并通过 CI 验证后方可计为已验证。
+  - **HTTP 安全与反滥用计数（`ro3-http`）**：`crates/ro3-http/src/lib.rs` 新增无锁 `HttpMetrics` / `HttpMetricsSnapshot`（`login_rate_limited`、`login_refused`、`gift_rate_limited_ip`、`gift_rate_limited_account`、`gift_auth_refused`、`gift_role_mismatch`、`gift_invalid_code`、`operator_denied`）及 `HttpState::metrics_counters` / `with_http_metrics(...)`（`HttpState::new` 签名不变），`operator_denied` 独立于 `.world` / `.inbound` / `.outbound`；新增 4 项单测（`http_metrics_snapshot_defaults_to_zero`、`login_refusals_and_rate_limits_increment_counters`、`gift_refusals_and_rate_limits_increment_counters`、`operator_denied_increments_on_every_rejection_path`）。
+  - **世界异常移动与网关滥用计数（`ro3-world`）**：`WorldMetrics` / `WorldMetricsSnapshot`（保持 `Copy + Eq + Serialize`）增量新增 8 项计数器：`walk_dropped_dead_or_frozen`（`scene_aoi.rs`）、`walk_dropped_carry_predated`（`scene_aoi.rs`）、`gate_unencrypted_connect_refused`（`gate.rs`）、`gate_invalid_sign_refused`（`gate.rs`）、`gate_switch_account_mismatch`（`gate.rs`）、`gate_reconnect_rate_limited`（`session_lifecycle.rs`）、`gate_reconnect_refused`（`session_lifecycle.rs`，含 `gate_reconnect_rate_limited` 的超集）、`gate_ip_conn_limited`（`gate.rs`）。`gate.rs` 仅做 `AtomicU64::fetch_add` 计数，未改动锁与调度顺序；`metrics.rs` 新增 `abnormal_movement_and_gate_abuse_counters_snapshot` 单测。
+  - **`/prontera/metrics` 导出与 E2E 校验（`ro3-server`、`scripts/e2e-metrics.sh`）**：`crates/ro3-server/src/main.rs` 共享 `Arc<ro3_http::HttpMetrics>` 并严格增量导出 8 项新 `world` 字段、顶层 `http` 对象及顶层 `anticheat` 汇总（`abnormal_movement_total`、`gate_abuse_total`、`http_abuse_total`、`walk_refused_total`、`walk_refused_log_only`；`gate_abuse_total` 排除 `gate_reconnect_rate_limited` 子集，避免双重计数），保留全部既有键并更新 `snapshot_is_additive_and_uses_upstream_histogram_shape`。`scripts/e2e-metrics.sh`（兼容 Bash 3.2）修复第 5 步 `(.world == $prev.world)` 受 50ms tick 推进影响的既有误报（排除 tick 演进字段后比对稳定字段，并校验 `ticks_total` 不减、6 次未授权探测令 `operator_denied` 与 `http_abuse_total` 各 `+6`），并在第 2/4 步校验 `http` / `anticheat` 字段与代数恒等式。
+  - **后续候选（本轮只读审计记录，未改动对应文件）**：`combat_runtime.rs:377`（技能冷却未到拒绝）、`scripted_rides.rs:316,843`（骑乘/朝向 `.is_finite()` 检查）、`war_vehicles.rs:1534`（超距错误 804）。
 
 ## 结论
 
-- `v0.0.5`（含 P0 PR #19、P1 PR #20）与 PR #22 CI/发版优化已合并到 `main`；历史上的 v0.0.3 发布整理与 Issue #9 修复同样保留在主干与下方审计记录中。
+- `v0.0.5`（含 P0 PR #19、P1 PR #20）、PR #22 CI/发版优化与 PR #23（`67f1904`，P2 可观测性与启动校验加固，6/6 CI 通过）已合并到 `main`；历史上的 v0.0.3 发布整理与 Issue #9 修复同样保留在主干与下方审计记录中。
 - 当前数据库 Schema 为 **v70**，工作区包含 12 个 crate，输出 `prontera-server` 与 `prontera-bot`。
 - 基础服务端链路、生活职业、Rift 权威运行时、Mock Battle 战场、Survivor 核心流程、Guild Challenge/Whale/Melody 子集和 Boss 轮转均有自动化测试覆盖。
 - 脚本化 guides 路线已接入，`1000401 Maya's nest` 进入目录并通过实际准入测试。

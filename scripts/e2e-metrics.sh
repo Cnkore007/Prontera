@@ -52,6 +52,8 @@ baseline_json="${baseline_http%$'\n'*}"
 jq -e '
   (.tcp | type == "object") and
   (.world | type == "object") and
+  (.http | type == "object") and
+  (.anticheat | type == "object") and
   (.database | type == "object") and
   (.inbound | type == "object") and
   (.outbound | type == "object")
@@ -95,6 +97,14 @@ jq -e --argjson base "$baseline_json" '
   (.world.role_creates >= 1) and
   (.world.role_selects >= 1) and
   (.world.walk_refused >= 1) and
+  (.world | has("walk_dropped_dead_or_frozen") and has("walk_dropped_carry_predated") and has("gate_unencrypted_connect_refused") and has("gate_invalid_sign_refused") and has("gate_switch_account_mismatch") and has("gate_reconnect_rate_limited") and has("gate_reconnect_refused") and has("gate_ip_conn_limited")) and
+  (.http | has("login_rate_limited") and has("login_refused") and has("gift_rate_limited_ip") and has("gift_rate_limited_account") and has("gift_auth_refused") and has("gift_role_mismatch") and has("gift_invalid_code") and has("operator_denied")) and
+  (.http.operator_denied >= 2) and
+  (.anticheat.walk_refused_total == (.world.walk_refused + .world.walk_refused_log_only)) and
+  (.anticheat.walk_refused_log_only == .world.walk_refused_log_only) and
+  (.anticheat.abnormal_movement_total == (.anticheat.walk_refused_total + .world.walk_dropped_dead_or_frozen + .world.walk_dropped_carry_predated)) and
+  (.anticheat.gate_abuse_total == (.world.gate_unencrypted_connect_refused + .world.gate_invalid_sign_refused + .world.gate_switch_account_mismatch + .world.gate_reconnect_refused + .world.gate_ip_conn_limited)) and
+  (.anticheat.http_abuse_total == (.http.login_rate_limited + .http.login_refused + .http.gift_rate_limited_ip + .http.gift_rate_limited_account + .http.gift_auth_refused + .http.gift_role_mismatch + .http.gift_invalid_code + .http.operator_denied)) and
   (.database.jobs_total > $base.database.jobs_total) and
   (.database | has("groups_total") and has("group_jobs_max") and has("failures_total") and has("last_group_us")) and
 
@@ -131,9 +141,24 @@ done
 
 final_json="$(curl -sf -H "x-prontera-operator: $operator_token" "http://127.0.0.1:$http_port/prontera/metrics")"
 jq -e --argjson prev "$after_json" '
-  (.world == $prev.world) and
+  def stable_world:
+    del(
+      .ticks_total,
+      .tick_duration_ms,
+      .max_tick_ms,
+      .slow_ticks_total,
+      .slow_tick_streak,
+      .slow_tick_max_streak,
+      .slow_tick_alerts_total
+    );
+  (.world | stable_world) == ($prev.world | stable_world) and
+  (.world.ticks_total >= $prev.world.ticks_total) and
   (.inbound == $prev.inbound) and
-  (.outbound == $prev.outbound)
+  (.outbound == $prev.outbound) and
+  (.http.operator_denied == ($prev.http.operator_denied + 6)) and
+  (.anticheat.http_abuse_total == ($prev.anticheat.http_abuse_total + 6)) and
+  (.anticheat.abnormal_movement_total == $prev.anticheat.abnormal_movement_total) and
+  (.anticheat.gate_abuse_total == $prev.anticheat.gate_abuse_total)
 ' <<<"$final_json" >/dev/null || {
   echo "unauthorized probes changed metrics snapshot" >&2
   exit 1
