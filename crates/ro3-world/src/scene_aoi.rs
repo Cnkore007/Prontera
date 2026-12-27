@@ -197,8 +197,8 @@ impl LoopState {
             let accepted = match checked {
                 Ok(_) => true,
                 Err((refusal, spend)) => {
-                    let enforced = !(mode == WalkCheck::Log
-                        && new_pos.iter().all(|value| value.is_finite()));
+                    let enforced =
+                        !(mode == WalkCheck::Log && new_pos.iter().all(|value| value.is_finite()));
                     self.metrics.record_walk_refusal(refusal, enforced);
                     debug!(
                         role = role.row.id,
