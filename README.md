@@ -171,9 +171,15 @@ cargo run -p ro3-data --bin l10n -- \
 
 | 工作流 | 触发方式 | 职责 |
 | --- | --- | --- |
-| [ci.yml](.github/workflows/ci.yml) | Push `main` / PR / 手动 | 五路并行 + 缓存：`Lint & Audit`、`MSRV 1.89 Check`、`test`、`Check (macos-15)`、`Check (windows-latest)` |
+| [ci.yml](.github/workflows/ci.yml) | Push `main` / PR / 手动 | `Lint & Audit`、`MSRV 1.89 Check`、`test`、`Check (macos-15)`、`Check (windows-latest)` |
 | [release.yml](.github/workflows/release.yml) | 推送 `v*` 标签 / 手动试编 | 校验通过后并行构建 Linux `x86_64`、macOS `aarch64`、Windows `x86_64` 压缩包，生成 `.sha256`、`SHA256SUMS.txt` 并发布 GitHub Release |
 | [e2e.yml](.github/workflows/e2e.yml) | 每周一 03:00 (CST) / 手动 | 在云端执行 `scripts/test-e2e-log.sh` 及全套或指定 `scripts/e2e*.sh` 回归 |
+
+PR 仅改仓库根目录或 `docs/` 下的 Markdown、`scripts/` 下的顶层 Shell 脚本时，跳过两个跨平台检查。推送到 `main` 或手动运行时保留全部检查。
+`test` 使用 cargo-nextest 和独立的 doctest 步骤。默认不重试，手动运行可选 `retry_failed` 对失败用例单独重试一次。
+
+发版时只复用同一提交在 `main` 上最近一次推送的成功 CI，且要求上述五项检查全部成功。查询失败、结果不完整或手动试编都会执行完整的发版前验证。
+Linux 发行包使用 Ubuntu 24.04 构建。手动试编仅上传构建产物，只有推送 `v*` 标签才发布 Release。
 
 ### 本地按需命令
 

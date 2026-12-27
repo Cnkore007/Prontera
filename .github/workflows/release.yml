@@ -22,6 +22,9 @@ concurrency:
 jobs:
   verify:
     name: Verify Before Release
+    permissions:
+      actions: read
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -30,13 +33,39 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Look for a successful main push of this exact commit
+        id: ci
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Peel annotated tags and check the newest matching run, never a PR or another SHA.
+          sha=$(git rev-parse HEAD)
+          api="repos/$GITHUB_REPOSITORY/actions"
+          if run_id=$(gh api "$api/workflows/ci.yml/runs?event=push&branch=main&head_sha=$sha&per_page=1" \
+              | jq -er --arg sha "$sha" '.workflow_runs[0] | select(
+                  .head_sha == $sha and .head_branch == "main" and .event == "push"
+                  and .status == "completed" and .conclusion == "success") | .id') &&
+             gh api "$api/runs/$run_id/jobs?filter=latest&per_page=100" \
+              | jq -e '["Lint & Audit", "MSRV 1.89 Check", "test", "Check (macos-15)", "Check (windows-latest)"]
+                  - [.jobs[] | select(.conclusion == "success") | .name] == []' >/dev/null; then
+            echo "reuse=true" >> "$GITHUB_OUTPUT"
+            echo "Reusing CI run $run_id for $sha"
+          else
+            echo "No confirmed main CI for $sha. Running release verification."
+          fi
+
       - name: Install stable Rust toolchain
+        if: steps.ci.outputs.reuse != 'true'
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: "stable"
           components: rustfmt, clippy
 
       - name: Rust cache
+        if: steps.ci.outputs.reuse != 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
@@ -49,12 +78,15 @@ jobs:
             ${{ runner.os }}-prontera-release-verify-
 
       - name: Check formatting
+        if: steps.ci.outputs.reuse != 'true'
         run: cargo fmt --all -- --check
 
       - name: Clippy
+        if: steps.ci.outputs.reuse != 'true'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test workspace
+        if: steps.ci.outputs.reuse != 'true'
         env:
           RUST_MIN_STACK: 16777216
         run: cargo test --workspace --locked
@@ -66,7 +98,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Keep release binaries compatible with glibc 2.39 on Ubuntu 24.04.
+          - os: ubuntu-24.04
             target_label: linux-x86_64
             exe_ext: ""
           - os: macos-15
@@ -96,9 +129,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-prontera-release-${{ matrix.target_label }}-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-prontera-release-${{ matrix.os }}-${{ matrix.target_label }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-prontera-release-${{ matrix.target_label }}-
+            ${{ runner.os }}-prontera-release-${{ matrix.os }}-${{ matrix.target_label }}-
 
       - name: Build release binaries
         run: cargo build --release --locked --bin prontera-server --bin prontera-bot
@@ -213,7 +246,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [build]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
