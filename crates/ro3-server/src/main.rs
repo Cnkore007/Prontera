@@ -205,15 +205,128 @@ fn load_config(path: &std::path::Path) -> Result<Config> {
     }
 }
 
+const MAX_UTC_OFFSET_SECONDS: i64 = 14 * 3600;
+
+fn config_warnings(config: &Config) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let walk_check = config.world.walk_check.trim();
+    if !matches!(walk_check, "enforce" | "log" | "off") {
+        warnings.push(format!(
+            "world.walk_check {:?} is unrecognized; falling back to \"log\" (expected \"enforce\", \"log\", or \"off\")",
+            config.world.walk_check
+        ));
+    }
+    let guild_founding = config.world.guild_founding.trim();
+    if !guild_founding.eq_ignore_ascii_case("instant")
+        && !guild_founding.eq_ignore_ascii_case("responders")
+    {
+        warnings.push(format!(
+            "world.guild_founding {:?} is unrecognized; falling back to \"instant\" (expected \"instant\" or \"responders\")",
+            config.world.guild_founding
+        ));
+    }
+    warnings
+}
+
 fn validate_config(config: &Config) -> Result<()> {
+    if config.server.public_host.trim().is_empty() {
+        bail!("server.public_host must not be blank");
+    }
+    if config.server.data_dir.as_os_str().is_empty() {
+        bail!("server.data_dir must not be empty");
+    }
+    for (name, port) in [
+        ("server.http_port", config.server.http_port),
+        ("server.micro_port", config.server.micro_port),
+        ("server.game_port", config.server.game_port),
+    ] {
+        if port == 0 {
+            bail!("{name} must be from 1 to 65535");
+        }
+    }
+    if config.server.http_port == config.server.micro_port {
+        bail!(
+            "server.http_port and server.micro_port must be distinct (both are {})",
+            config.server.http_port
+        );
+    }
+    if config.server.http_port == config.server.game_port {
+        bail!(
+            "server.http_port and server.game_port must be distinct (both are {})",
+            config.server.http_port
+        );
+    }
+    if config.server.micro_port == config.server.game_port {
+        bail!(
+            "server.micro_port and server.game_port must be distinct (both are {})",
+            config.server.micro_port
+        );
+    }
     if !(1..=3600).contains(&config.server.drain_timeout_seconds) {
         bail!("server.drain_timeout_seconds must be from 1 to 3600");
+    }
+    if !(-MAX_UTC_OFFSET_SECONDS..=MAX_UTC_OFFSET_SECONDS)
+        .contains(&config.cluster.utc_offset_seconds)
+    {
+        bail!(
+            "cluster.utc_offset_seconds must be from -{MAX_UTC_OFFSET_SECONDS} to {MAX_UTC_OFFSET_SECONDS} (-14h to +14h)"
+        );
+    }
+    if !(1..=100).contains(&config.accounts.max_roles) {
+        bail!("accounts.max_roles must be from 1 to 100");
+    }
+    if !(1..=10_000).contains(&config.accounts.login_attempts_per_minute) {
+        bail!("accounts.login_attempts_per_minute must be from 1 to 10000");
     }
     // `tokio::time::interval` panics at zero; very long ticks also make a live server unusable.
     if !(1..=1000).contains(&config.world.tick_ms) {
         bail!("world.tick_ms must be from 1 to 1000");
     }
+    if !(1..=3600).contains(&config.world.position_save_seconds) {
+        bail!("world.position_save_seconds must be from 1 to 3600");
+    }
+    // Zero explicitly disables same-role reconnect grace (used by E2E scripts and documented in example config).
+    if config.world.reconnect_grace_seconds > 3600 {
+        bail!("world.reconnect_grace_seconds must be from 0 to 3600 (0 disables grace)");
+    }
+    for warning in config_warnings(config) {
+        warn!("{warning}");
+    }
     Ok(())
+}
+
+fn log_startup_summary(
+    config: &Config,
+    bind: IpAddr,
+    walk_check: ro3_world::WalkCheck,
+    guild_founding: ro3_world::GuildFoundingMode,
+) {
+    let operator_token_configured = config
+        .accounts
+        .operator_token
+        .as_deref()
+        .is_some_and(|token| !token.is_empty());
+    info!(
+        %bind,
+        public_host = %config.server.public_host,
+        http_port = config.server.http_port,
+        micro_port = config.server.micro_port,
+        game_port = config.server.game_port,
+        data_dir = %config.server.data_dir.display(),
+        drain_timeout_seconds = config.server.drain_timeout_seconds,
+        cluster_id = config.cluster.id,
+        utc_offset_seconds = config.cluster.utc_offset_seconds,
+        allow_registration = config.accounts.allow_registration,
+        max_roles = config.accounts.max_roles,
+        login_attempts_per_minute = config.accounts.login_attempts_per_minute,
+        operator_token_configured,
+        tick_ms = config.world.tick_ms,
+        position_save_seconds = config.world.position_save_seconds,
+        reconnect_grace_seconds = config.world.reconnect_grace_seconds,
+        ?walk_check,
+        ?guild_founding,
+        "configuration validated"
+    );
 }
 
 #[tokio::main]
@@ -230,6 +343,9 @@ async fn main() -> Result<()> {
             format!("server.bind {:?} is not an IP address", config.server.bind)
         })?;
     validate_config(&config)?;
+    let walk_check = ro3_world::WalkCheck::from_option(&config.world.walk_check);
+    let guild_founding = ro3_world::GuildFoundingMode::from_option(&config.world.guild_founding);
+    log_startup_summary(&config, bind, walk_check, guild_founding);
 
     ro3_private_files::ensure_private_dir(&config.server.data_dir)?;
     let crypto = Arc::new(GateCrypto::load_or_create(&config.server.data_dir)?);
@@ -274,8 +390,8 @@ async fn main() -> Result<()> {
             server_open_time_secs,
             cluster_id: config.cluster.id,
             utc_offset_seconds: config.cluster.utc_offset_seconds,
-            walk_check: ro3_world::WalkCheck::from_option(&config.world.walk_check),
-            guild_founding: ro3_world::GuildFoundingMode::from_option(&config.world.guild_founding),
+            walk_check,
+            guild_founding,
             guild_blocked_words: config.world.guild_blocked_words.clone(),
             reconnect_grace_seconds: config.world.reconnect_grace_seconds,
             mail: Some(social.mail.clone()),
@@ -449,6 +565,7 @@ mod metrics {
         messages: &ro3_metrics::MessageMetrics,
     ) -> Value {
         let world = world_metrics.snapshot();
+        let tick_duration_ms = world_metrics.tick_duration_snapshot();
         json!({
             "tcp": tcp,
             "world": {
@@ -457,14 +574,30 @@ mod metrics {
                 "role_selects": world.role_selects,
                 "role_creates": world.role_creates,
                 "walk_refused": world.walk_refused,
+                "walk_refused_log_only": world.walk_refused_log_only,
+                "walk_refused_nan": world.walk_refused_nan,
+                "walk_refused_unwalkable": world.walk_refused_unwalkable,
+                "walk_refused_blocked": world.walk_refused_blocked,
+                "walk_refused_detour_too_long": world.walk_refused_detour_too_long,
+                "walk_refused_too_fast": world.walk_refused_too_fast,
                 "ticks_total": world.ticks_total,
                 "slow_ticks_total": world.slow_ticks_total,
                 "max_tick_ms": world.max_tick_ms,
+                "slow_tick_streak": world.slow_tick_streak,
+                "slow_tick_max_streak": world.slow_tick_max_streak,
+                "slow_tick_alerts_total": world.slow_tick_alerts_total,
+                "tick_duration_ms": tick_duration_ms,
                 "checkpoint_async_submitted": world.checkpoint_async_submitted,
                 "checkpoint_async_coalesced": world.checkpoint_async_coalesced,
                 "checkpoint_async_completed": world.checkpoint_async_completed,
                 "checkpoint_async_failed": world.checkpoint_async_failed,
                 "checkpoint_in_flight": world.checkpoint_in_flight,
+            },
+            "alerts": {
+                "slow_tick_streak": world.slow_tick_streak,
+                "slow_tick_alert_active": world.slow_tick_alert_active(),
+                "slow_tick_alerts_total": world.slow_tick_alerts_total,
+                "checkpoint_failures_present": world.checkpoint_async_failed > 0,
             },
             "database": {
                 "jobs_total": db.jobs_total,
@@ -510,16 +643,28 @@ mod metrics {
             assert_eq!(empty["outbound"], json!({}));
             assert!(!empty["inbound"].is_null());
             assert!(!empty["outbound"].is_null());
+            assert_eq!(empty["world"]["walk_refused_log_only"], 0);
+            assert_eq!(empty["world"]["slow_tick_streak"], 0);
+            assert_eq!(empty["world"]["tick_duration_ms"]["count"], 0);
+            assert_eq!(empty["alerts"]["slow_tick_streak"], 0);
+            assert_eq!(empty["alerts"]["slow_tick_alert_active"], false);
+            assert_eq!(empty["alerts"]["slow_tick_alerts_total"], 0);
+            assert_eq!(empty["alerts"]["checkpoint_failures_present"], false);
 
             let world = ro3_world::WorldMetrics::default();
             world.messages.store(21, Ordering::Relaxed);
             world.refused.store(2, Ordering::Relaxed);
             world.role_selects.store(3, Ordering::Relaxed);
             world.role_creates.store(1, Ordering::Relaxed);
-            world.walk_refused.store(4, Ordering::Relaxed);
-            world.ticks_total.store(120, Ordering::Relaxed);
-            world.slow_ticks_total.store(2, Ordering::Relaxed);
-            world.max_tick_ms.store(68, Ordering::Relaxed);
+            world.record_walk_refusal(ro3_world::WalkRefusal::NotANumber, true);
+            world.record_walk_refusal(ro3_world::WalkRefusal::UnwalkableCell, true);
+            world.record_walk_refusal(ro3_world::WalkRefusal::Blocked, true);
+            world.record_walk_refusal(ro3_world::WalkRefusal::DetourTooLong, true);
+            world.record_walk_refusal(ro3_world::WalkRefusal::TooFast, false);
+            // Five consecutive slow ticks activate the slow-tick alert and record the histogram.
+            for ms in [60, 62, 64, 66, 68] {
+                assert!(world.record_tick_duration(ms, 50));
+            }
             world
                 .checkpoint_async_submitted
                 .store(19, Ordering::Relaxed);
@@ -556,14 +701,48 @@ mod metrics {
             assert_eq!(snapshot["world"]["role_selects"], 3);
             assert_eq!(snapshot["world"]["role_creates"], 1);
             assert_eq!(snapshot["world"]["walk_refused"], 4);
-            assert_eq!(snapshot["world"]["ticks_total"], 120);
-            assert_eq!(snapshot["world"]["slow_ticks_total"], 2);
+            assert_eq!(snapshot["world"]["walk_refused_log_only"], 1);
+            assert_eq!(snapshot["world"]["walk_refused_nan"], 1);
+            assert_eq!(snapshot["world"]["walk_refused_unwalkable"], 1);
+            assert_eq!(snapshot["world"]["walk_refused_blocked"], 1);
+            assert_eq!(snapshot["world"]["walk_refused_detour_too_long"], 1);
+            assert_eq!(snapshot["world"]["walk_refused_too_fast"], 1);
+            assert_eq!(snapshot["world"]["ticks_total"], 5);
+            assert_eq!(snapshot["world"]["slow_ticks_total"], 5);
             assert_eq!(snapshot["world"]["max_tick_ms"], 68);
+            assert_eq!(snapshot["world"]["slow_tick_streak"], 5);
+            assert_eq!(snapshot["world"]["slow_tick_max_streak"], 5);
+            assert_eq!(snapshot["world"]["slow_tick_alerts_total"], 1);
             assert_eq!(snapshot["world"]["checkpoint_async_submitted"], 19);
             assert_eq!(snapshot["world"]["checkpoint_async_coalesced"], 5);
             assert_eq!(snapshot["world"]["checkpoint_async_completed"], 17);
             assert_eq!(snapshot["world"]["checkpoint_async_failed"], 1);
             assert_eq!(snapshot["world"]["checkpoint_in_flight"], 1);
+
+            let tick_hist = snapshot["world"]["tick_duration_ms"]
+                .as_object()
+                .expect("world.tick_duration_ms must be JSON object");
+            let tick_hist_keys: BTreeSet<&str> = tick_hist.keys().map(String::as_str).collect();
+            assert_eq!(
+                tick_hist_keys,
+                BTreeSet::from(["bounds", "buckets", "count", "max", "min", "p50", "p99", "sum"])
+            );
+            assert_eq!(tick_hist["count"], 5);
+            assert_eq!(tick_hist["bounds"].as_array().unwrap().len(), 36);
+            assert_eq!(tick_hist["buckets"].as_array().unwrap().len(), 36);
+            assert_eq!(tick_hist["min"], 60.0);
+            assert_eq!(tick_hist["max"], 68.0);
+            assert_eq!(tick_hist["sum"], 320.0);
+
+            assert_eq!(
+                snapshot["alerts"],
+                json!({
+                    "slow_tick_streak": 5,
+                    "slow_tick_alert_active": true,
+                    "slow_tick_alerts_total": 1,
+                    "checkpoint_failures_present": true,
+                })
+            );
 
             assert_eq!(snapshot["database"]["jobs_total"], 17);
             assert_eq!(snapshot["database"]["groups_total"], 5);
@@ -684,6 +863,163 @@ mod tests {
     fn drain_timeout_loads_from_toml() {
         let config: Config = toml::from_str("[server]\ndrain_timeout_seconds = 2").unwrap();
         assert_eq!(config.server.drain_timeout_seconds, 2);
+        validate_config(&config).unwrap();
+    }
+
+    #[test]
+    fn ports_must_be_nonzero_and_pairwise_distinct() {
+        let mut config = Config::default();
+        config.server.http_port = 0;
+        assert!(validate_config(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("server.http_port"));
+
+        let mut config = Config::default();
+        config.server.micro_port = 0;
+        assert!(validate_config(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("server.micro_port"));
+
+        let mut config = Config::default();
+        config.server.game_port = 0;
+        assert!(validate_config(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("server.game_port"));
+
+        let mut config = Config::default();
+        config.server.micro_port = config.server.http_port;
+        assert!(validate_config(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("distinct"));
+
+        let mut config = Config::default();
+        config.server.game_port = config.server.http_port;
+        assert!(validate_config(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("distinct"));
+
+        let mut config = Config::default();
+        config.server.game_port = config.server.micro_port;
+        assert!(validate_config(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("distinct"));
+    }
+
+    #[test]
+    fn public_host_and_data_dir_must_not_be_blank() {
+        let mut config = Config::default();
+        config.server.public_host = "   \t ".into();
+        assert!(validate_config(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("server.public_host"));
+
+        let mut config = Config::default();
+        config.server.data_dir = PathBuf::new();
+        assert!(validate_config(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("server.data_dir"));
+    }
+
+    #[test]
+    fn position_save_and_reconnect_grace_are_bounded() {
+        let mut config = Config::default();
+        config.world.position_save_seconds = 0;
+        assert!(validate_config(&config).is_err());
+        config.world.position_save_seconds = 1;
+        validate_config(&config).unwrap();
+        config.world.position_save_seconds = 3600;
+        validate_config(&config).unwrap();
+        config.world.position_save_seconds = 3601;
+        assert!(validate_config(&config).is_err());
+
+        let mut config = Config::default();
+        // Zero explicitly disables same-role reconnect grace.
+        config.world.reconnect_grace_seconds = 0;
+        validate_config(&config).unwrap();
+        config.world.reconnect_grace_seconds = 3600;
+        validate_config(&config).unwrap();
+        config.world.reconnect_grace_seconds = 3601;
+        assert!(validate_config(&config).is_err());
+    }
+
+    #[test]
+    fn account_limits_are_bounded() {
+        let mut config = Config::default();
+        config.accounts.max_roles = 0;
+        assert!(validate_config(&config).is_err());
+        config.accounts.max_roles = 1;
+        validate_config(&config).unwrap();
+        config.accounts.max_roles = 100;
+        validate_config(&config).unwrap();
+        config.accounts.max_roles = 101;
+        assert!(validate_config(&config).is_err());
+
+        let mut config = Config::default();
+        config.accounts.login_attempts_per_minute = 0;
+        assert!(validate_config(&config).is_err());
+        config.accounts.login_attempts_per_minute = 1;
+        validate_config(&config).unwrap();
+        config.accounts.login_attempts_per_minute = 10_000;
+        validate_config(&config).unwrap();
+        config.accounts.login_attempts_per_minute = 10_001;
+        assert!(validate_config(&config).is_err());
+    }
+
+    #[test]
+    fn utc_offset_is_bounded_to_plus_minus_14_hours() {
+        let mut config = Config::default();
+        config.cluster.utc_offset_seconds = -14 * 3600;
+        validate_config(&config).unwrap();
+        config.cluster.utc_offset_seconds = 14 * 3600;
+        validate_config(&config).unwrap();
+        config.cluster.utc_offset_seconds = -14 * 3600 - 1;
+        assert!(validate_config(&config).is_err());
+        config.cluster.utc_offset_seconds = 14 * 3600 + 1;
+        assert!(validate_config(&config).is_err());
+    }
+
+    #[test]
+    fn unrecognized_mode_options_warn_instead_of_failing() {
+        let config = Config::default();
+        assert!(config_warnings(&config).is_empty());
+
+        let mut config = Config::default();
+        config.world.walk_check = "log".into();
+        config.world.guild_founding = "Responders".into();
+        assert!(config_warnings(&config).is_empty());
+        validate_config(&config).unwrap();
+
+        let mut config = Config::default();
+        config.world.walk_check = "off".into();
+        config.world.guild_founding = "INSTANT".into();
+        assert!(config_warnings(&config).is_empty());
+        validate_config(&config).unwrap();
+
+        let mut config = Config::default();
+        config.world.walk_check = "ENFORCE".into();
+        config.world.guild_founding = "unknown".into();
+        let warnings = config_warnings(&config);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("world.walk_check"));
+        assert!(warnings[0].contains("\"log\""));
+        assert!(warnings[1].contains("world.guild_founding"));
+        assert!(warnings[1].contains("\"instant\""));
+        validate_config(&config).unwrap();
+    }
+
+    #[test]
+    fn example_config_passes_validation_without_warnings() {
+        let text = include_str!("../../../prontera.example.toml");
+        let config: Config = toml::from_str(text).unwrap();
+        assert!(config_warnings(&config).is_empty());
         validate_config(&config).unwrap();
     }
 }

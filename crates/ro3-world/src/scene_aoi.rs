@@ -62,6 +62,8 @@ impl LoopState {
         };
         let new_pos = [pos.x, pos.y, pos.z];
         if !new_pos.iter().all(|value| value.is_finite()) {
+            self.metrics
+                .record_walk_refusal(walk::WalkRefusal::NotANumber, true);
             return;
         }
         let now = self.clock.now_instant();
@@ -100,7 +102,8 @@ impl LoopState {
         })
         .flatten();
         if let Some((role_id, scene, instance_id, previous, face, point)) = prepare_return {
-            self.metrics.walk_refused.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .record_walk_refusal(walk::WalkRefusal::Blocked, true);
             if let Some(role) = self
                 .sessions
                 .get_mut(&session_id)
@@ -194,16 +197,19 @@ impl LoopState {
             let accepted = match checked {
                 Ok(_) => true,
                 Err((refusal, spend)) => {
-                    self.metrics.walk_refused.fetch_add(1, Ordering::Relaxed);
+                    let enforced =
+                        !(mode == WalkCheck::Log && new_pos.iter().all(|value| value.is_finite()));
+                    self.metrics.record_walk_refusal(refusal, enforced);
                     debug!(
                         role = role.row.id,
                         ?refusal,
+                        enforced,
                         from = ?previous,
                         to = ?new_pos,
                         "walk refused"
                     );
                     // Report-only mode lets the walk through but spends what it would cost.
-                    if mode == WalkCheck::Log && new_pos.iter().all(|value| value.is_finite()) {
+                    if !enforced {
                         role.allowance
                             .drain(now, walk::walk_speed(speed_cm), f64::from(spend));
                         true

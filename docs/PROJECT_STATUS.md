@@ -1,16 +1,50 @@
 # 项目进度核对
 
-更新时间：2026-12-26。发布版本为 `v0.0.3`，核对对象为 `main`；v0.0.2 反馈中的公会扣费、队伍标记与 MVP 简报回归已修复。
+更新时间：2026-12-27。当前 `main` 分支最新提交为 `a356ba9`（PR #22，CI/发版流程优化），最新发布版本为 **`v0.0.5`**（`be171a9`，PR #21）；此前 `v0.0.4`（`14c4b8c`）已完成 Schema v70 与跨端自动化，`v0.0.5` 已合入 P0 架构重构（PR #19）与 P1 并发/性能优化（PR #20）。
 
-当前功能分支基于 `v0.0.3`，已补齐脚本化 ride/drive、companions、续关、raid trial 全目录、Tower/Valhalla/Realm/Training 与 Ilmata/ChaosCourt 脚本。
+当前工作分支 `feat/p2-observability` 基于 `a356ba9` 开发 P2 可观测性与启动校验加固（尚未合并、待 CI/远端验证）。
 
-本文件是当前进度快照；各切片的实现细节和审计历史保留在 `PARITY_UPDATE_*.md`、`CONTENT_GAP.md` 与 `SCRIPTED_GAPS.md` 中。
+本文件是当前进度快照；各切片的历史实现细节、v0.0.2–v0.0.4 审计记录保留在下方历史章节以及 `PARITY_UPDATE_*.md`、`CONTENT_GAP.md` 与 `SCRIPTED_GAPS.md` 中。
 
 与当前 ro3emu C# 服务端的逐系统对比见 [RO3EMU_PARITY_2026-12-22.md](RO3EMU_PARITY_2026-12-22.md)。
 
+## v0.0.5 与 CI/发版最新进展（已合并至 `main`）
+
+- **P0 架构止血（PR #19，`f492307`）**：
+  - `crates/ro3-world/src/lib.rs` 拆分瘦身 96.2%（52,825 → 2,008 行），拆出 15 个高内聚子模块（`msg_id`、`session_lifecycle`、`world_dispatch`、`scene_aoi`、`world_tick`、`combat_runtime`、`buff_runtime`、`role_inventory`、`dungeon_runtime`、`dungeon_specials_runtime`、`role_progression`、`combat_helpers`、`inventory_helpers`、`tests`、`metrics`）。
+  - `LoopState` 的 30 个内部字段收拢为 5 个子结构体（`WorldCoreStores`、`LifecycleState`、`WorldTimers`、`DungeonRuntimeState`、`SceneCombatState`），保持外部 API 兼容。
+  - 新增虚拟时钟抽象 `ro3-world/src/clock.rs`（`Clock` trait、`SystemClock`、`ManualClock`），修复 `guild_challenge_tests.rs` 中全部 5 处墙钟抖动断言。
+  - 清除服务端 crate（`ro3-world`、`ro3-data`、`ro3-db`、`ro3-http`、`ro3-micro`）中的 389 处生产 `.unwrap()` 与 150+ 处不安全 map 下标访问，生产 `.unwrap()` 归零。
+- **P1 并发与性能优化（PR #20，`0eb2187`）**：
+  - 在 `ro3-world/src/aoi.rs` 引入 `SpatialGrid` 空间网格索引（`GRID_CELL_SIZE = 68.0`）与 `BinaryHeap` `O(N log N)` 玩家上限重平衡，保留 60m/68m 迟滞、5m 替换阈值、强制远距单位及负/非有限坐标安全处理；`sync_all_aoi` 及进出场景同步改为按 `(scene, instance_id)` 批量刷新并共享零拷贝 `Bytes` 广播信封。
+  - 新增 `AsyncCheckpointQueue`（`ro3-world/src/persistence.rs`），支持按角色保序合并快照、最大 64 并发在途写盘（`MAX_INFLIGHT_CHECKPOINTS = 64`）、无忙轮询空闲以及选角/离场/停机安全排空，消除 50ms 世界循环上的串行 fsync 阻塞。
+  - 通过 `WorldMetricsSnapshot` 与 `/prontera/metrics` 导出 8 项慢 Tick 与异步持久化指标（`ticks_total`、`slow_ticks_total`、`max_tick_ms`、`checkpoint_async_submitted`、`checkpoint_async_coalesced`、`checkpoint_async_completed`、`checkpoint_async_failed`、`checkpoint_in_flight`）。
+  - 新增 8 项单元测试覆盖空间网格等价性/安全性/高密度场景、异步持久化并发/合并/重试/排空及指标快照。
+- **`v0.0.5` 发布（PR #21，`be171a9`）**：
+  - 全部 12 个 `ro3-*` crate 版本从 `0.0.4` 升至 `0.0.5`；数据库 Schema 保持 **v70**（从 `v0.0.4` 升级无迁移成本；从 `v0.0.3` / v58 升级前仍需备份 `prontera.db`）。
+  - 经 GitHub Actions 五路并行检查（`Lint & Audit`、`MSRV 1.89 Check`、`test`、`Check (macos-15)`、`Check (windows-latest)`）验证；`release.yml` 构建并发布 Linux `x86_64`、macOS `aarch64`、Windows `x86_64` 三端发行包。
+- **CI 与发版优化（PR #22，`a356ba9`）**：
+  - PR 仅修改仓库根目录或 `docs/` 下的 Markdown、`scripts/` 下的顶层 Shell 脚本时，跳过两个跨平台检查（推送 `main` 与手动运行仍执行全部检查）。
+  - `test` 任务切换为 `cargo-nextest` 加独立 doctest 步骤，默认不重试，手动运行支持 `retry_failed` 对失败用例单独重试一次。
+  - `release.yml` 仅复用同一提交在 `main` 上最近一次推送且五项检查全部成功的 CI 结果（查询失败、结果不完整或手动试编则执行完整发版前验证）；Linux 发行包使用 Ubuntu 24.04 构建。
+- **P2 分支改动（`feat/p2-observability`，待 CI/远端验证，尚未合入 `main`）**：
+  - **注**：本机未执行 `cargo` 编译或测试；以下改动待独立静态复核并通过 GitHub Actions CI 或远端编译机执行验证后方可计为已验证。
+  - **反作弊行走拒绝细分、Tick 延迟直方图与限流慢 Tick 告警（`ro3-world`）**：
+    - `crates/ro3-world/src/lib.rs`：重导出 `WalkRefusal`；新增 `SLOW_TICK_ALERT_STREAK = 5`、`SLOW_TICK_ALERT_COOLDOWN_TICKS = 60`、`TickDurationOutcome`；`WorldMetrics` / `WorldMetricsSnapshot`（保持 `Copy + Eq + Serialize`）增量添加 `walk_refused_log_only`、`walk_refused_nan`、`walk_refused_unwalkable`、`walk_refused_blocked`、`walk_refused_detour_too_long`、`walk_refused_too_fast`、`slow_tick_streak`、`slow_tick_max_streak`、`slow_tick_alerts_total`，并新增 `tick_duration_ms: ro3_metrics::FixedHistogram`、`tick_duration_snapshot()`、`record_walk_refusal(reason, enforced)`、`record_tick_duration_outcome(elapsed_ms, budget_ms)` 与 `WorldMetricsSnapshot::slow_tick_alert_active()`；保留 `record_tick_duration` 原签名与契约。
+    - `crates/ro3-world/src/scene_aoi.rs`：接入 `record_walk_refusal`（区分强制拦截与 `WalkCheck::Log` 仅记录：`walk_refused` 计强制拦截，`walk_refused_log_only` 计 log-only，分原因计数器两者均计）。
+    - `crates/ro3-world/src/session_lifecycle.rs`：改用 `record_tick_duration_outcome` 进行限流慢 Tick 日志输出（仅在阈值触发及冷却结束时 `warn!`，其余抑制为 `debug!`）。
+    - `crates/ro3-world/src/metrics.rs`：扩展直方图断言，新增 `walk_refusal_counters_separate_enforced_and_log_only` 与 `slow_tick_streak_resets_and_alerts_respect_cooldown` 单元测试。
+  - **启动配置校验加固与 `/prontera/metrics` 增量字段（`ro3-server`）**：
+    - `crates/ro3-server/src/main.rs`：保留 `drain_timeout_seconds`（`1..=3600`）与 `tick_ms`（`1..=1000`）校验，新增 `server.public_host` 非空白、`server.data_dir` 非空、`http_port`/`micro_port`/`game_port` 非零且两两不重复、`cluster.utc_offset_seconds`（`-50_400..=50_400`）、`accounts.max_roles`（`1..=100`）、`accounts.login_attempts_per_minute`（`1..=10_000`）、`world.position_save_seconds`（`1..=3600`）、`world.reconnect_grace_seconds`（`0..=3600`，保留 `0` 禁用宽限期）；未知的 `world.walk_check` / `world.guild_founding` 回退值发出 `tracing::warn!`（不阻断启动）；新增不含 `operator_token` 的启动摘要日志 `log_startup_summary`。
+    - `/prontera/metrics`（`metrics::build_snapshot`）严格增量扩展：`world` 下新增 9 个字段及 36 桶 `tick_duration_ms` 直方图，顶层新增 `alerts`（`slow_tick_streak`、`slow_tick_alert_active`、`slow_tick_alerts_total`、`checkpoint_failures_present`）。新增配置校验测试并更新 `snapshot_is_additive_and_uses_upstream_histogram_shape`。
+  - **重连测试两处调度竞态修复（`ro3-world`）**：
+    - CI run `51944381848` 的实际失败用例为 `reconnect_tests::incoming_close_during_gate_ban_validation_preserves_old_transport_and_auth`（而非 `gate_wrong_auth_and_world_refusals_share_limiter_across_nat`）。两处竞态均在 `crates/ro3-world/src/reconnect_tests.rs` 修复（未改动 `gate.rs`）：
+      - `incoming_close_during_gate_ban_validation_preserves_old_transport_and_auth`：在 `read_pool = 1` 下先等待 `ticks_total != 0` 让首 tick `tick_market() -> refresh_stalls()` 完成，再占用唯一读连接，避免 200ms 超时；并将 `release_rx.recv().unwrap()` 改为 `let _ = release_rx.recv()` 以消除次生 unwind panic。
+      - `reconnect_gate_wire_flow`：后续 `SwitchToAccount` RPC/请求与 `NewConnection` 请求改由 `wire.send(...)` 经 `serve_connection` 串行分发，与生产 `GameGate` 一致，消除在 `gate.rs` 设置 `account = Some(account)` 前绕过 TCP 直接调用 `replacement_handler.handle(...)` 的竞态。
+
 ## 结论
 
-- v0.0.3 发布整理与 Issue #9 修复已合并到 `main`；本轮没有重置或覆盖既有功能改动。
+- `v0.0.5`（含 P0 PR #19、P1 PR #20）与 PR #22 CI/发版优化已合并到 `main`；历史上的 v0.0.3 发布整理与 Issue #9 修复同样保留在主干与下方审计记录中。
 - 当前数据库 Schema 为 **v70**，工作区包含 12 个 crate，输出 `prontera-server` 与 `prontera-bot`。
 - 基础服务端链路、生活职业、Rift 权威运行时、Mock Battle 战场、Survivor 核心流程、Guild Challenge/Whale/Melody 子集和 Boss 轮转均有自动化测试覆盖。
 - 脚本化 guides 路线已接入，`1000401 Maya's nest` 进入目录并通过实际准入测试。
@@ -182,5 +216,6 @@ ride/drive 与首章任务增量没有修改数据库 Schema 或 protobuf 字段
 
 ## 结构债
 
-- P0 重构已完成：`crates/ro3-world/src/lib.rs` 已从 52,825 行拆解至 2,008 行（拆出 15 个高内聚子模块，含独立 `tests.rs` / `metrics.rs`），`LoopState` 内部字段收拢为 5 个子结构体（`WorldCoreStores`、`LifecycleState`、`WorldTimers`、`DungeonRuntimeState`、`SceneCombatState`），引入 `clock::Clock` 抽象（`SystemClock` / `ManualClock`）并消除时间抖动单测，服务端生产代码 `.unwrap()` 全面清零。
+- P0 重构已完成（PR #19，`f492307`）：`crates/ro3-world/src/lib.rs` 已从 52,825 行拆解至 2,008 行（拆出 15 个高内聚子模块，含独立 `tests.rs` / `metrics.rs`），`LoopState` 内部字段收拢为 5 个子结构体（`WorldCoreStores`、`LifecycleState`、`WorldTimers`、`DungeonRuntimeState`、`SceneCombatState`），引入 `clock::Clock` 抽象（`SystemClock` / `ManualClock`）并消除时间抖动单测，服务端生产代码 `.unwrap()` 全面清零。
+- P1 性能与并发改造已完成（PR #20，`0eb2187`）：`SpatialGrid` 空间网格 AOI（68m 单元桶、`BinaryHeap` `O(N log N)` 重平衡、零拷贝 `Bytes` 广播）与 `AsyncCheckpointQueue` 非阻塞按角色保序异步持久化管线（最大 64 并发）已随 `v0.0.5` 发布。
 - 剩余结构债：`crates/ro3-bot/src/main.rs` 仍约 1.1 万行，以及 `LoopState` 仍被兄弟模块直接访问的字段，待后续按需继续拆分与归组。
