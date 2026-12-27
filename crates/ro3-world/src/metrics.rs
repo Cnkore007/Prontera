@@ -164,10 +164,119 @@ mod tests {
         assert_eq!(snap.ticks_total, 4);
         assert_eq!(snap.slow_ticks_total, 2);
         assert_eq!(snap.max_tick_ms, 75);
+        assert_eq!(snap.slow_tick_streak, 2);
+        assert_eq!(snap.slow_tick_max_streak, 2);
+        assert_eq!(snap.slow_tick_alerts_total, 0);
+        assert!(!snap.slow_tick_alert_active());
         assert_eq!(snap.checkpoint_async_submitted, 10);
         assert_eq!(snap.checkpoint_async_coalesced, 3);
         assert_eq!(snap.checkpoint_async_completed, 8);
         assert_eq!(snap.checkpoint_async_failed, 1);
         assert_eq!(snap.checkpoint_in_flight, 1);
+
+        let hist = metrics.tick_duration_snapshot();
+        assert_eq!(hist.count, 4);
+        assert_eq!(hist.min, 12.0);
+        assert_eq!(hist.max, 75.0);
+        assert_eq!(hist.sum, 197.0);
+        assert_eq!(hist.p50, 50.0);
+        assert_eq!(hist.p99, 75.0);
+        assert_eq!(hist.buckets.len(), 36);
+        assert_eq!(hist.buckets.iter().sum::<u64>(), 4);
+    }
+
+    #[test]
+    fn walk_refusal_counters_separate_enforced_and_log_only() {
+        let metrics = WorldMetrics::default();
+        metrics.record_walk_refusal(WalkRefusal::NotANumber, true);
+        metrics.record_walk_refusal(WalkRefusal::UnwalkableCell, true);
+        metrics.record_walk_refusal(WalkRefusal::Blocked, false);
+        metrics.record_walk_refusal(WalkRefusal::DetourTooLong, true);
+        metrics.record_walk_refusal(WalkRefusal::TooFast, false);
+        metrics.record_walk_refusal(WalkRefusal::TooFast, true);
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.walk_refused, 4);
+        assert_eq!(snap.walk_refused_log_only, 2);
+        assert_eq!(snap.walk_refused_nan, 1);
+        assert_eq!(snap.walk_refused_unwalkable, 1);
+        assert_eq!(snap.walk_refused_blocked, 1);
+        assert_eq!(snap.walk_refused_detour_too_long, 1);
+        assert_eq!(snap.walk_refused_too_fast, 2);
+        assert_eq!(
+            snap.walk_refused_nan
+                + snap.walk_refused_unwalkable
+                + snap.walk_refused_blocked
+                + snap.walk_refused_detour_too_long
+                + snap.walk_refused_too_fast,
+            snap.walk_refused + snap.walk_refused_log_only
+        );
+    }
+
+    #[test]
+    fn slow_tick_streak_resets_and_alerts_respect_cooldown() {
+        let metrics = WorldMetrics::default();
+
+        // Below threshold: no alert.
+        for expected_streak in 1..SLOW_TICK_ALERT_STREAK {
+            let outcome = metrics.record_tick_duration_outcome(80, 50);
+            assert!(outcome.slow);
+            assert!(!outcome.alert_triggered);
+            assert_eq!(outcome.slow_streak, expected_streak);
+        }
+        assert!(!metrics.snapshot().slow_tick_alert_active());
+
+        // Threshold crossing triggers the first alert (at tick 5).
+        let crossed = metrics.record_tick_duration_outcome(80, 50);
+        assert_eq!(
+            crossed,
+            TickDurationOutcome {
+                slow: true,
+                alert_triggered: true,
+                slow_streak: SLOW_TICK_ALERT_STREAK,
+            }
+        );
+        assert!(metrics.snapshot().slow_tick_alert_active());
+        assert_eq!(metrics.snapshot().slow_tick_alerts_total, 1);
+
+        // Staying slow during cooldown suppresses duplicate alerts.
+        for _ in 1..SLOW_TICK_ALERT_COOLDOWN_TICKS {
+            let outcome = metrics.record_tick_duration_outcome(90, 50);
+            assert!(outcome.slow);
+            assert!(!outcome.alert_triggered);
+        }
+
+        // Next slow tick after cooldown expires triggers the second alert.
+        let second = metrics.record_tick_duration_outcome(95, 50);
+        assert!(second.slow);
+        assert!(second.alert_triggered);
+        assert_eq!(metrics.snapshot().slow_tick_alerts_total, 2);
+        let peak = second.slow_streak;
+        assert_eq!(metrics.snapshot().slow_tick_max_streak, peak);
+
+        // A healthy tick resets active streak while preserving max streak and total alerts.
+        let recovered = metrics.record_tick_duration_outcome(10, 50);
+        assert_eq!(
+            recovered,
+            TickDurationOutcome {
+                slow: false,
+                alert_triggered: false,
+                slow_streak: 0,
+            }
+        );
+        let snap = metrics.snapshot();
+        assert_eq!(snap.slow_tick_streak, 0);
+        assert_eq!(snap.slow_tick_max_streak, peak);
+        assert_eq!(snap.slow_tick_alerts_total, 2);
+        assert!(!snap.slow_tick_alert_active());
+
+        // Anti-flapping: crossing the streak again inside the cooldown window does not re-alert.
+        for _ in 0..SLOW_TICK_ALERT_STREAK {
+            let outcome = metrics.record_tick_duration_outcome(80, 50);
+            assert!(!outcome.alert_triggered);
+        }
+        assert!(metrics.snapshot().slow_tick_alert_active());
+        assert_eq!(metrics.snapshot().slow_tick_alerts_total, 2);
+        assert_eq!(metrics.snapshot().slow_tick_max_streak, peak);
     }
 }

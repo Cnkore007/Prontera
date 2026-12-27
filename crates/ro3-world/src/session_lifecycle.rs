@@ -2589,13 +2589,27 @@ pub(crate) async fn run_loop(
                             .as_millis(),
                     )
                     .unwrap_or(u64::MAX);
-                    if state
+                    let tick_outcome = state
                         .metrics
-                        .record_tick_duration(elapsed_ms, state.config.tick_ms)
-                    {
+                        .record_tick_duration_outcome(elapsed_ms, state.config.tick_ms);
+                    if tick_outcome.alert_triggered {
                         warn!(
                             elapsed_ms,
                             budget_ms = state.config.tick_ms,
+                            slow_streak = tick_outcome.slow_streak,
+                            slow_tick_alerts_total = state
+                                .metrics
+                                .slow_tick_alerts_total
+                                .load(Ordering::Relaxed),
+                            in_flight = state.persist.in_flight_count(),
+                            queued = state.persist.queued_count(),
+                            "world loop tick exceeded budget alert (rate-limited)"
+                        );
+                    } else if tick_outcome.slow {
+                        debug!(
+                            elapsed_ms,
+                            budget_ms = state.config.tick_ms,
+                            slow_streak = tick_outcome.slow_streak,
                             in_flight = state.persist.in_flight_count(),
                             queued = state.persist.queued_count(),
                             "world loop tick exceeded budget"

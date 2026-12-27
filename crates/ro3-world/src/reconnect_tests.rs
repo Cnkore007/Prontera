@@ -1292,6 +1292,15 @@ async fn incoming_close_during_gate_ban_validation_preserves_old_transport_and_a
         ..Default::default()
     }
     .encode_to_vec();
+    // Wait for the initial world tick (which runs tick_market -> active_stalls on
+    // the shared read pool) before monopolizing the single read connection.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while world.metrics.ticks_total.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("initial world tick did not complete");
     let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let lock_db = db.clone();
@@ -1299,7 +1308,7 @@ async fn incoming_close_during_gate_ban_validation_preserves_old_transport_and_a
         lock_db
             .read(move |_conn| {
                 let _ = locked_tx.send(());
-                release_rx.recv().unwrap();
+                let _ = release_rx.recv();
                 Ok(())
             })
             .await
@@ -3466,19 +3475,15 @@ async fn reconnect_gate_wire_flow(rpc_first: bool, check_admission: bool) {
     assert_eq!(index, 4, "unexpected frame: {body:?}");
     assert_eq!(wire.frame().await.0, 2);
     if rpc_first {
-        replacement_handler
-            .handle(
-                wire.channel.clone(),
-                4,
-                EntityMessage {
-                    method_name: Some(b"SwitchToAccount".to_vec()),
-                    ..Default::default()
-                }
-                .encode_to_vec()
-                .into(),
-            )
-            .await
-            .unwrap();
+        wire.send(
+            4,
+            &EntityMessage {
+                method_name: Some(b"SwitchToAccount".to_vec()),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )
+        .await;
         let (index, body) = wire.frame().await;
         assert_eq!(index, 2);
         assert_eq!(
@@ -3489,14 +3494,8 @@ async fn reconnect_gate_wire_flow(rpc_first: bool, check_admission: bool) {
             Some(b"SwitchToAccountCB".as_slice())
         );
     }
-    replacement_handler
-        .handle(
-            wire.channel.clone(),
-            3,
-            request(connect_server_req::ReqType::SwitchToAccount).into(),
-        )
-        .await
-        .unwrap();
+    wire.send(3, &request(connect_server_req::ReqType::SwitchToAccount))
+        .await;
     let (index, body) = wire.frame().await;
     assert_eq!(index, 1);
     assert_eq!(
@@ -3505,14 +3504,8 @@ async fn reconnect_gate_wire_flow(rpc_first: bool, check_admission: bool) {
     );
     assert_eq!(wire.frame().await.0, 4);
     assert_eq!(wire.frame().await.0, 2);
-    replacement_handler
-        .handle(
-            wire.channel.clone(),
-            3,
-            request(connect_server_req::ReqType::NewConnection).into(),
-        )
-        .await
-        .unwrap();
+    wire.send(3, &request(connect_server_req::ReqType::NewConnection))
+        .await;
     let (index, body) = wire.frame().await;
     assert_eq!(index, 1);
     assert_eq!(

@@ -200,7 +200,7 @@ mod world_dispatch;
 mod world_tick;
 
 pub use gate::{spawn_game_gate, GameConnectionHandler, GameGateState};
-pub use walk::WalkCheck;
+pub use walk::{WalkCheck, WalkRefusal};
 
 pub(crate) use combat_helpers::{
     add_buff, add_skill_buff, advance_walk, attacker_stats, buff_attributes, buff_breaks_on_damage,
@@ -396,6 +396,18 @@ impl Default for WorldConfig {
     }
 }
 
+/// Consecutive slow ticks required before emitting a slow-tick alert.
+pub const SLOW_TICK_ALERT_STREAK: u64 = 5;
+/// Minimum ticks between consecutive slow-tick alerts to suppress flapping.
+pub const SLOW_TICK_ALERT_COOLDOWN_TICKS: u64 = 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TickDurationOutcome {
+    pub slow: bool,
+    pub alert_triggered: bool,
+    pub slow_streak: u64,
+}
+
 #[derive(Default)]
 pub struct WorldMetrics {
     pub messages: AtomicU64,
@@ -405,9 +417,22 @@ pub struct WorldMetrics {
     pub role_creates: AtomicU64,
     /// Walks a refused-walk check snapped back (`CheatMonitor.Walk`).
     pub walk_refused: AtomicU64,
+    /// Walks that violated walk checks in `WalkCheck::Log` mode (allowed through).
+    pub walk_refused_log_only: AtomicU64,
+    /// Per-reason breakdown of walk check refusals (counts both enforced and log-only).
+    pub walk_refused_nan: AtomicU64,
+    pub walk_refused_unwalkable: AtomicU64,
+    pub walk_refused_blocked: AtomicU64,
+    pub walk_refused_detour_too_long: AtomicU64,
+    pub walk_refused_too_fast: AtomicU64,
     pub ticks_total: AtomicU64,
     pub slow_ticks_total: AtomicU64,
     pub max_tick_ms: AtomicU64,
+    pub slow_tick_streak: AtomicU64,
+    pub slow_tick_max_streak: AtomicU64,
+    pub slow_tick_alerts_total: AtomicU64,
+    last_slow_tick_alert_tick: AtomicU64,
+    pub tick_duration_ms: ro3_metrics::FixedHistogram,
     pub checkpoint_async_submitted: AtomicU64,
     pub checkpoint_async_coalesced: AtomicU64,
     pub checkpoint_async_completed: AtomicU64,
@@ -423,14 +448,29 @@ pub struct WorldMetricsSnapshot {
     pub role_selects: u64,
     pub role_creates: u64,
     pub walk_refused: u64,
+    pub walk_refused_log_only: u64,
+    pub walk_refused_nan: u64,
+    pub walk_refused_unwalkable: u64,
+    pub walk_refused_blocked: u64,
+    pub walk_refused_detour_too_long: u64,
+    pub walk_refused_too_fast: u64,
     pub ticks_total: u64,
     pub slow_ticks_total: u64,
     pub max_tick_ms: u64,
+    pub slow_tick_streak: u64,
+    pub slow_tick_max_streak: u64,
+    pub slow_tick_alerts_total: u64,
     pub checkpoint_async_submitted: u64,
     pub checkpoint_async_coalesced: u64,
     pub checkpoint_async_completed: u64,
     pub checkpoint_async_failed: u64,
     pub checkpoint_in_flight: u64,
+}
+
+impl WorldMetricsSnapshot {
+    pub fn slow_tick_alert_active(&self) -> bool {
+        self.slow_tick_streak >= SLOW_TICK_ALERT_STREAK
+    }
 }
 
 impl WorldMetrics {
@@ -442,9 +482,18 @@ impl WorldMetrics {
             role_selects: self.role_selects.load(Ordering::Relaxed),
             role_creates: self.role_creates.load(Ordering::Relaxed),
             walk_refused: self.walk_refused.load(Ordering::Relaxed),
+            walk_refused_log_only: self.walk_refused_log_only.load(Ordering::Relaxed),
+            walk_refused_nan: self.walk_refused_nan.load(Ordering::Relaxed),
+            walk_refused_unwalkable: self.walk_refused_unwalkable.load(Ordering::Relaxed),
+            walk_refused_blocked: self.walk_refused_blocked.load(Ordering::Relaxed),
+            walk_refused_detour_too_long: self.walk_refused_detour_too_long.load(Ordering::Relaxed),
+            walk_refused_too_fast: self.walk_refused_too_fast.load(Ordering::Relaxed),
             ticks_total: self.ticks_total.load(Ordering::Relaxed),
             slow_ticks_total: self.slow_ticks_total.load(Ordering::Relaxed),
             max_tick_ms: self.max_tick_ms.load(Ordering::Relaxed),
+            slow_tick_streak: self.slow_tick_streak.load(Ordering::Relaxed),
+            slow_tick_max_streak: self.slow_tick_max_streak.load(Ordering::Relaxed),
+            slow_tick_alerts_total: self.slow_tick_alerts_total.load(Ordering::Relaxed),
             checkpoint_async_submitted: self.checkpoint_async_submitted.load(Ordering::Relaxed),
             checkpoint_async_coalesced: self.checkpoint_async_coalesced.load(Ordering::Relaxed),
             checkpoint_async_completed: self.checkpoint_async_completed.load(Ordering::Relaxed),
@@ -453,14 +502,82 @@ impl WorldMetrics {
         }
     }
 
+    pub fn tick_duration_snapshot(&self) -> ro3_metrics::HistogramSnapshot {
+        self.tick_duration_ms.snapshot()
+    }
+
+    pub fn record_walk_refusal(&self, reason: WalkRefusal, enforced: bool) {
+        if enforced {
+            self.walk_refused.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.walk_refused_log_only.fetch_add(1, Ordering::Relaxed);
+        }
+        match reason {
+            WalkRefusal::NotANumber => self.walk_refused_nan.fetch_add(1, Ordering::Relaxed),
+            WalkRefusal::UnwalkableCell => {
+                self.walk_refused_unwalkable.fetch_add(1, Ordering::Relaxed)
+            }
+            WalkRefusal::Blocked => self.walk_refused_blocked.fetch_add(1, Ordering::Relaxed),
+            WalkRefusal::DetourTooLong => self
+                .walk_refused_detour_too_long
+                .fetch_add(1, Ordering::Relaxed),
+            WalkRefusal::TooFast => self.walk_refused_too_fast.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
     pub fn record_tick_duration(&self, elapsed_ms: u64, budget_ms: u64) -> bool {
-        self.ticks_total.fetch_add(1, Ordering::Relaxed);
+        self.record_tick_duration_outcome(elapsed_ms, budget_ms)
+            .slow
+    }
+
+    pub fn record_tick_duration_outcome(
+        &self,
+        elapsed_ms: u64,
+        budget_ms: u64,
+    ) -> TickDurationOutcome {
+        let tick = self.ticks_total.fetch_add(1, Ordering::Relaxed) + 1;
         self.max_tick_ms.fetch_max(elapsed_ms, Ordering::Relaxed);
+        let _ = self.tick_duration_ms.record(elapsed_ms as f64);
         if elapsed_ms > budget_ms {
             self.slow_ticks_total.fetch_add(1, Ordering::Relaxed);
-            true
+            let slow_streak = self.slow_tick_streak.fetch_add(1, Ordering::Relaxed) + 1;
+            self.slow_tick_max_streak
+                .fetch_max(slow_streak, Ordering::Relaxed);
+            let alert_triggered =
+                slow_streak >= SLOW_TICK_ALERT_STREAK && self.try_claim_slow_tick_alert(tick);
+            if alert_triggered {
+                self.slow_tick_alerts_total.fetch_add(1, Ordering::Relaxed);
+            }
+            TickDurationOutcome {
+                slow: true,
+                alert_triggered,
+                slow_streak,
+            }
         } else {
-            false
+            self.slow_tick_streak.store(0, Ordering::Relaxed);
+            TickDurationOutcome {
+                slow: false,
+                alert_triggered: false,
+                slow_streak: 0,
+            }
+        }
+    }
+
+    fn try_claim_slow_tick_alert(&self, tick: u64) -> bool {
+        let mut last = self.last_slow_tick_alert_tick.load(Ordering::Relaxed);
+        loop {
+            if last != 0 && tick.saturating_sub(last) < SLOW_TICK_ALERT_COOLDOWN_TICKS {
+                return false;
+            }
+            match self.last_slow_tick_alert_tick.compare_exchange_weak(
+                last,
+                tick,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => last = actual,
+            }
         }
     }
 }

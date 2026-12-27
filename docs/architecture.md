@@ -9,10 +9,10 @@ flowchart LR
   Client["Patched RO3 client"] -->|"HTTP 5380"| HTTP["ro3-http<br/>axum"]
   Client -->|"Phonest 20000"| MICRO["ro3-micro<br/>MicroGate"]
   Client -->|"Phonest 33100"| GAME["ro3-world<br/>GameGate tasks"]
-  HTTP --> DB[("SQLite WAL<br/>prontera.db")]
+  HTTP --> DB[("SQLite WAL<br/>prontera.db (schema v70)")]
   MICRO --> DB
   GAME -->|"commands + oneshot"| LOOP["ro3-game-loop thread<br/>50 ms tick"]
-  LOOP --> DB
+  LOOP -->|"sync writes +<br/>AsyncCheckpointQueue"| DB
   MICRO --> CRYPTO["ro3-crypto<br/>RSA / RC4 / zlib"]
   GAME --> CRYPTO
 ```
@@ -20,7 +20,7 @@ flowchart LR
 | Thread / task | Owns |
 | --- | --- |
 | Tokio runtime | HTTP handlers, gate accept loops, per-connection readers/writers |
-| `ro3-game-loop` (dedicated thread, current-thread runtime) | All world state: sessions, roles in world, scene-loading flags, settings caches |
+| `ro3-game-loop` (dedicated thread, current-thread runtime) | All world state (organized in 15 cohesive submodules and 5 `LoopState` sub-structs: `WorldCoreStores`, `LifecycleState`, `WorldTimers`, `DungeonRuntimeState`, `SceneCombatState`), virtual `Clock` abstraction, `SpatialGrid` AOI (`GRID_CELL_SIZE = 68.0`, `O(N log N)` `BinaryHeap` player-cap rebalancing, zero-copy `Bytes` broadcast envelopes), and `AsyncCheckpointQueue` scheduling |
 | `ro3-db-writer` thread | The single SQLite writer connection and its group commit |
 | DB read pools (4 gameplay + 2 panel) | `query_only` connections for HTTP/MicroGate reads |
 
@@ -28,6 +28,9 @@ Gameplay state is not behind a mutex. Gates submit a `Command` with a `oneshot::
 the loop handles it to completion, then answers. This serializes a connection's messages
 and makes every state transition run on one thread, matching the original server's
 single-threaded game loop.
+
+Time-dependent logic inside `LoopState` routes through `ro3-world::clock::Clock`
+(`SystemClock` in production, `ManualClock` in deterministic unit tests).
 
 ## A login, step by step
 
@@ -101,8 +104,15 @@ transaction, runs each under a savepoint, commits, and only then resolves the jo
 * readers on other connections never see uncommitted rows;
 * a failed job rolls back to its savepoint without discarding its neighbors.
 
-`PRAGMA synchronous=FULL` and WAL are configured on the writer. Tokens carry a 24 h
-`expired_at` and are checked on every resolve. Bans are checked there too.
+`PRAGMA synchronous=FULL` and WAL are configured on the writer (currently **schema v70**).
+Tokens carry a 24 h `expired_at` and are checked on every resolve. Bans are checked there too.
+
+Periodic role position/state checkpoints use `ro3-world::persistence::AsyncCheckpointQueue`,
+which keeps the 50 ms world tick loop non-blocking while still feeding the single
+`ro3-db-writer` group commit: writes are ordered per role with in-place snapshot
+coalescing, bounded at `MAX_INFLIGHT_CHECKPOINTS = 64` concurrent in-flight writes,
+retried on transient failure, and explicitly drained across role switch, detach, final
+cleanup, and graceful shutdown.
 
 ## Security boundaries
 
@@ -114,9 +124,13 @@ transaction, runs each under a savepoint, commits, and only then resolves the jo
 * **Private files**: the data directory is owner-only (0700 on Unix); RSA keys, the SQLite
   database and its WAL/SHM/journal sidecars are 0600. Existing loose modes are repaired at
   startup. Windows uses a protected DACL for the current user, SYSTEM and Administrators.
-* **Operator endpoints** (`/prontera/online`, `/prontera/metrics`) require loopback peer,
+* **Operator endpoints** (`/prontera/online`, `/prontera/metrics`, and loopback `POST /prontera/mail/system`) require loopback peer,
   no forwarded headers, and a constant-time match of `x-prontera-operator` against a
-  configured token. With no token configured they are effectively absent.
+  configured token. With no token configured they are effectively absent. `/prontera/metrics`
+  includes TCP, world message, slow-tick, and async checkpoint observability counters
+  (`feat/p2-observability`, pending CI/remote verification, additively extends it with
+  per-reason `walk_refused_*` counters, 36-bucket `world.tick_duration_ms` histogram,
+  rate-limited `slow_tick_*` alert counters, and a top-level `alerts` summary).
 * **Client-authoritative fields are narrowed**: role sex is normalized to 1/2, career is
   always Novice, hair comes from the appearance slot, names are length-checked in the DB
   layer, and role ownership is re-checked at selection.
@@ -129,14 +143,22 @@ transaction, runs each under a savepoint, commits, and only then resolves the jo
 
 | Section | Keys | Default |
 | --- | --- | --- |
-| `server` | `bind`, `public_host`, `http_port`, `micro_port`, `game_port`, `data_dir` | `0.0.0.0`, `127.0.0.1`, 5380/20000/33100, `data` |
+| `server` | `bind`, `public_host`, `http_port`, `micro_port`, `game_port`, `data_dir`, `game_data_dir`, `drain_timeout_seconds` | `0.0.0.0`, `127.0.0.1`, 5380/20000/33100, `data`, `data_dir`, 120 |
 | `cluster` | `id`, `name`, `area`, `area_name`, `big_area`, `utc_offset_seconds`, `tz` | 1, `Prontera`, 1, `Prontera`, 168, +8h, `Asia/Shanghai` |
 | `accounts` | `allow_registration`, `max_roles`, `operator_token`, `login_attempts_per_minute` | true, 6, none, 20 |
-| `world` | `tick_ms`, `position_save_seconds` | 50, 5 |
+| `world` | `reconnect_grace_seconds`, `tick_ms`, `position_save_seconds`, `walk_check`, `guild_founding`, `guild_blocked_words` | 60, 50, 5, `"enforce"`, `"instant"`, `[]` |
+| `localization` | `locale`, `dir` | `"zh-CN"`, `"localization"` |
 
 `data_dir` holds `prontera.db`, `gate_rsa_private.pem` and `gate_rsa_public.pem`.
 The public key is served at `/prontera/gate-key.pem`; the patched client pins the private
 half on the server side only.
+
+On `feat/p2-observability` (pending CI/remote verification), `ro3-server` expands startup
+config validation (non-blank `public_host`, non-empty `data_dir`, non-zero pairwise-distinct
+ports, UTC offset ±14h, `max_roles` `1..=100`, `login_attempts_per_minute` `1..=10_000`,
+`position_save_seconds` `1..=3600`, `reconnect_grace_seconds` `0..=3600`, warning on
+unrecognized `walk_check`/`guild_founding` fallbacks) and logs a secret-free startup summary
+(never logging `operator_token`).
 
 ## Why this shape
 
