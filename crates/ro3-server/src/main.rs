@@ -768,9 +768,13 @@ mod metrics {
             // Superset of gate_reconnect_rate_limited (4 rate-limited + 2 other refusals).
             world.gate_reconnect_refused.store(6, Ordering::Relaxed);
             world.gate_ip_conn_limited.store(5, Ordering::Relaxed);
-            world.skill_cast_cooldown_refused.store(7, Ordering::Relaxed);
+            world
+                .skill_cast_cooldown_refused
+                .store(7, Ordering::Relaxed);
             world.ride_invalid_face_refused.store(4, Ordering::Relaxed);
-            world.vehicle_out_of_range_refused.store(9, Ordering::Relaxed);
+            world
+                .vehicle_out_of_range_refused
+                .store(9, Ordering::Relaxed);
             // Five consecutive slow ticks activate the slow-tick alert and record the histogram.
             for ms in [60, 62, 64, 66, 68] {
                 assert!(world.record_tick_duration(ms, 50));
