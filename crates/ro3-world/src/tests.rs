@@ -1296,10 +1296,14 @@ mod suite {
     async fn checkpoint_retries_without_movement_and_rejects_stale_captures() {
         let (_root, roles, data) = checkpoint_fixture();
         let (mut state, writer) = checkpoint_state(roles, data).await;
+        let clock = Arc::new(crate::clock::ManualClock::from_system());
+        state.clock = clock.clone();
         let interval = Duration::from_millis(20);
         state.config.position_save_interval = interval;
+        let now = state.now_instant();
         let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
         let role_id = role.row.id;
+        role.last_save = now - Duration::from_secs(10);
         role.pos = [7.0, 8.0, 9.0];
         role.face = 123.0;
         mark_checkpoint_dirty(role);
@@ -1309,7 +1313,7 @@ mod suite {
         assert_eq!(writer.writes.load(Ordering::Relaxed), 1);
         state.tick().await;
         assert_eq!(writer.writes.load(Ordering::Relaxed), 1);
-        tokio::time::sleep(interval + Duration::from_millis(5)).await;
+        clock.advance(interval);
         let saved = state.roles.get(role_id).await.unwrap().unwrap();
         assert_eq!(
             (
@@ -1345,6 +1349,7 @@ mod suite {
         state.save_checkpoint(captured).await.unwrap();
         assert_eq!(writer.writes.load(Ordering::Relaxed), writes);
         assert!(state.sessions[&1].role.as_ref().unwrap().dirty);
+        let now = state.now_instant();
         state
             .sessions
             .get_mut(&1)
@@ -1352,7 +1357,7 @@ mod suite {
             .role
             .as_mut()
             .unwrap()
-            .last_save = std::time::Instant::now() - Duration::from_secs(10);
+            .last_save = now - Duration::from_secs(10);
         state.tick().await;
         let saved = state.roles.get(role_id).await.unwrap().unwrap();
         assert_eq!(
@@ -1365,10 +1370,14 @@ mod suite {
     async fn failed_periodic_checkpoint_retries_at_interval_without_blocking_ticks() {
         let (_root, roles, data) = checkpoint_fixture();
         let (mut state, writer) = checkpoint_state(roles, data).await;
+        let clock = Arc::new(crate::clock::ManualClock::from_system());
+        state.clock = clock.clone();
         let interval = Duration::from_millis(20);
         state.config.position_save_interval = interval;
+        let now = state.now_instant();
         let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
         let role_id = role.row.id;
+        role.last_save = now - Duration::from_secs(10);
         role.pos = [7.0, 8.0, 9.0];
         mark_checkpoint_dirty(role);
         writer.persistent_failure.store(true, Ordering::Relaxed);
@@ -1377,7 +1386,7 @@ mod suite {
         assert_eq!(writer.writes.load(Ordering::Relaxed), 1);
         let last_save = state.sessions[&1].role.as_ref().unwrap().last_save;
         for _ in 0..3 {
-            tokio::time::sleep(interval + Duration::from_millis(5)).await;
+            clock.advance(interval);
             tokio::time::timeout(Duration::from_millis(100), state.tick())
                 .await
                 .expect("checkpoint failure must not stall the game tick");
@@ -1388,7 +1397,7 @@ mod suite {
         assert_eq!(role.last_save, last_save);
 
         writer.persistent_failure.store(false, Ordering::Relaxed);
-        tokio::time::sleep(interval + Duration::from_millis(5)).await;
+        clock.advance(interval);
         state.tick().await;
         assert_eq!(writer.writes.load(Ordering::Relaxed), 5);
         let role = state.sessions[&1].role.as_ref().unwrap();
@@ -1401,6 +1410,8 @@ mod suite {
     async fn assert_final_checkpoint_survives_removal(removal: &str) {
         let (_root, roles, data) = checkpoint_fixture();
         let (mut state, writer) = checkpoint_state(roles.clone(), data).await;
+        let clock = Arc::new(crate::clock::ManualClock::from_system());
+        state.clock = clock.clone();
         let interval = Duration::from_millis(20);
         state.config.position_save_interval = interval;
         let role = state.sessions.get_mut(&1).unwrap().role.as_mut().unwrap();
@@ -1465,23 +1476,19 @@ mod suite {
 
         let writes = writer.writes.load(Ordering::Relaxed);
         state.tick().await;
-        let after_first_tick = writer.writes.load(Ordering::Relaxed);
-        // A loaded test runner can schedule this tick after the retry deadline. Either a
-        // retry or no retry is valid here; the following tick must perform exactly one.
-        assert!(after_first_tick == writes || after_first_tick == writes + 1);
+        assert_eq!(writer.writes.load(Ordering::Relaxed), writes);
         assert!(state.pending_final_checkpoints.contains_key(&role_id));
-        tokio::time::sleep(interval + Duration::from_millis(5)).await;
+        clock.advance(interval);
         state.tick().await;
-        let after_second_tick = writer.writes.load(Ordering::Relaxed);
-        assert_eq!(after_second_tick, after_first_tick + 1);
+        assert_eq!(writer.writes.load(Ordering::Relaxed), writes + 1);
         assert!(state.pending_final_checkpoints.contains_key(&role_id));
         state.tick().await;
-        assert_eq!(writer.writes.load(Ordering::Relaxed), after_second_tick);
+        assert_eq!(writer.writes.load(Ordering::Relaxed), writes + 1);
         writer.persistent_failure.store(false, Ordering::Relaxed);
-        tokio::time::sleep(interval + Duration::from_millis(5)).await;
+        clock.advance(interval);
         state.tick().await;
         assert!(!state.pending_final_checkpoints.contains_key(&role_id));
-        assert_eq!(writer.writes.load(Ordering::Relaxed), after_second_tick + 1);
+        assert_eq!(writer.writes.load(Ordering::Relaxed), writes + 2);
         let saved = roles.get(role_id).await.unwrap().unwrap();
         assert_eq!(
             (
