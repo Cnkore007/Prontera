@@ -32,7 +32,7 @@
 | **副本与大型竞技** | 脚本化副本 **12/12** 全目录接入（含同伴 AI、骑乘/驾驶与续关）；**Tower**（楼层与宠物编队）、**Valhalla**、**Realm**、**Training** 闭环；新增 **Mock Battle 40v40 战场**与 **Survivor 百人逃杀** |
 | **经济与社交成长** | 玩家市场、摆摊、礼物码、普通副本与公会联赛拍卖生产链、外观与职业专精、通用宠物/图腾/Emblem/Paragon、酒馆、冒险团与语音消息 |
 | **战斗与技能净化** | 支持 `Cleanse` / `Cleanse2`、`Antidote`、`Detoxify` 净化与毒免疫规则；10 槽队伍标记、公会创建展示材料扣费与野外 MVP 简报完整同步 |
-| **跨端云端工程** | GitHub Actions 五路并行 CI（含 `macos-15` / `windows-latest` 跨端编译检查）、推送 `v*` 标签自动发布 **Linux `x86_64` / macOS `aarch64` / Windows `x86_64`** 三端发行包、每周定时云端 E2E 回归 |
+| **跨端云端工程** | GitHub Actions 五路并行 CI（含 `macos-15-intel` / `windows-latest` 跨端编译检查）、推送 `v*` 标签自动发布 **Linux `x86_64` / macOS `aarch64` / Windows `x86_64`** 三端发行包、每周定时云端 E2E 回归 |
 
 > 完整变更与验证边界见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)。
 
@@ -171,15 +171,15 @@ cargo run -p ro3-data --bin l10n -- \
 
 | 工作流 | 触发方式 | 职责 |
 | --- | --- | --- |
-| [ci.yml](.github/workflows/ci.yml) | Push `main` / PR / 手动 | `Lint & Audit`、`MSRV 1.89 Check`、`test`、`Check (macos-15)`、`Check (windows-latest)` |
+| [ci.yml](.github/workflows/ci.yml) | Push `main` / PR / 手动 | `Lint & Audit`、`MSRV 1.89 Check`、`test`、`Check (macos)`（`macos-15-intel`）、`Check (windows-latest)` |
 | [release.yml](.github/workflows/release.yml) | 推送 `v*` 标签 / 手动试编 | 校验通过后并行构建 Linux `x86_64`、macOS `aarch64`、Windows `x86_64` 压缩包，生成 `.sha256`、`SHA256SUMS.txt` 并发布 GitHub Release |
 | [e2e.yml](.github/workflows/e2e.yml) | 每周一 03:00 (CST) / 手动 | 在云端执行 `scripts/test-e2e-log.sh` 及全套或指定 `scripts/e2e*.sh` 回归 |
 
-PR 仅改仓库根目录或 `docs/` 下的 Markdown、`scripts/` 下的顶层 Shell 脚本时，跳过两个跨平台检查。推送到 `main` 或手动运行时保留全部检查。
+PR 路径门禁分两级：`Check (windows-latest)` 在仅改根目录/ `docs/` 下 Markdown 或 `scripts/` 顶层 Shell 脚本时跳过；`Check (macos)`（运行于独立的 `macos-15-intel` 池，规避 Apple Silicon 池排队超时）在 PR 仅改与 macOS 无关的代码时跳过，涉及 `Cargo.toml` / `Cargo.lock` / `build.rs` / `ro3-private-files` / `ro3-data` / CI 工作流或 `target_os` 等系统相关 diff 时必跑。推送到 `main` 或手动运行时保留全部检查。
 `test` 使用 cargo-nextest 和独立的 doctest 步骤。默认不重试，手动运行可选 `retry_failed` 对失败用例单独重试一次。
 
-发版时只复用同一提交在 `main` 上最近一次推送的成功 CI，且要求上述五项检查全部成功。查询失败、结果不完整或手动试编都会执行完整的发版前验证。
-Linux 发行包使用 Ubuntu 24.04 构建。手动试编仅上传构建产物，只有推送 `v*` 标签才发布 Release。
+发版时只复用同一提交在 `main` 上最近一次推送的成功 CI，且要求上述五项检查全部成功（兼容旧检查名 `Check (macos-15)`）。查询失败、结果不完整或手动试编都会执行完整的发版前验证。
+Linux 发行包使用 Ubuntu 24.04 构建，macOS Apple Silicon 发行包仍在 `macos-15` 上原生构建。手动试编仅上传构建产物，只有推送 `v*` 标签才发布 Release。
 
 ### 本地按需命令
 

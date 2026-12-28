@@ -49,11 +49,17 @@
   - `ro3-server` 补全启动配置边界/端口唯一性校验、回退模式告警与脱敏启动摘要（不记录 `operator_token`）。
   - 修复 `reconnect_tests.rs` 两处调度竞态（未改动 `gate.rs`）。
 
+- **异常移动与反作弊计数器扩展（PR #24，`b567b42`，`main` 6/6 CI 通过）**：
+  - `ro3-http` 新增无锁 `HttpMetrics` / `HttpMetricsSnapshot`（8 项登录/礼品码/运维拒绝计数，`operator_denied` 独立于 `.world`/`.inbound`/`.outbound`）。
+  - `ro3-world` 新增 8 项异常移动与网关滥用计数（`walk_dropped_*`、`gate_*`）。
+  - `ro3-server` 在 `/prontera/metrics` 增量导出顶层 `http` 与 `anticheat` 汇总（`gate_abuse_total` 排除 `gate_reconnect_rate_limited` 避免双重计数）；`scripts/e2e-metrics.sh` 修复 50ms tick 推进误报并补齐代数恒等式断言。
+
 ## 后续里程碑
 
 ### 稳定性与可观测性
 
-- 扩展 `/prontera/metrics` 中的异常移动、网关滥用与 HTTP 反作弊计数器及顶层 `anticheat` 汇总（`feat/anticheat-metrics-expansion` 进行中，待 CI 验证、尚未合入 `main`）；后续候选埋点见只读审计：`combat_runtime.rs:377`（技能冷却拒绝）、`scripted_rides.rs:316,843`（骑乘/朝向 `.is_finite()`）、`war_vehicles.rs:1534`（超距错误 804）。
+- 补齐剩余 3 个反作弊候选埋点（`skill_cast_cooldown_refused`、`ride_invalid_face_refused`、`vehicle_out_of_range_refused` 与 `anticheat.action_abuse_total`）、加固 `scripts/e2e-mail.sh` 校验、升级 `actions/checkout` `v7.0.1` / `actions/cache` `v6.1.0`（Node 24），并将 CI `Check (macos)` 迁至 `macos-15-intel` 加两级 PR 路径门禁（`fix/p0-p1-e2e-observability` 进行中，待 CI 验证、尚未合入 `main`）。
+- 后续 E2E 与工作流审计项（暂未改动）：其他脚本运行中可写 SQLite 连接（`e2e-private-chat.sh`、`e2e-dungeons.sh`、`e2e-guild.sh`、`e2e-shop.sh`）、GNU `sed -i -e`（`e2e-shutdown.sh:80`），以及 `release.yml` 中 `actions/upload-artifact` / `actions/download-artifact` 的 Node 24 升级。
 - 细化关键协议路径的延迟分位监控（世界 Tick 直方图与限流慢 Tick 告警已随 PR #23 合入）。
 - 完善 `prontera-bot` 长稳压测与断线重连回归矩阵。
 
@@ -66,4 +72,4 @@
 ### 工程化与发布
 
 - 持续完善配置校验与启动自检错误信息（基础边界与端口冲突校验已随 PR #23 合入）。
-- 完善运维文档、备份恢复流程与数据库迁移回归测试。
+- 运维监控、备份恢复与发版操作手册已新增 [docs/OPERATIONS.md](docs/OPERATIONS.md)；后续持续补充数据库迁移回归测试。

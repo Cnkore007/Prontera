@@ -371,10 +371,16 @@ impl LoopState {
         let mode = ro3_data::int(row, "_iMode") as i32;
         if normal {
             if now < role.next_swing_ms {
+                self.metrics
+                    .skill_cast_cooldown_refused
+                    .fetch_add(1, Ordering::Relaxed);
                 // `ErrorCodes.SkillCooldown`.
                 return refuse(self, 3012);
             }
         } else if now < Self::skill_cooldown_end(role, group, mode) {
+            self.metrics
+                .skill_cast_cooldown_refused
+                .fetch_add(1, Ordering::Relaxed);
             // `ErrorCodes.SkillCooldown`.
             return refuse(self, 3012);
         }

@@ -576,7 +576,11 @@ mod metrics {
             .saturating_add(world.walk_refused_log_only);
         let abnormal_movement_total = walk_refused_total
             .saturating_add(world.walk_dropped_dead_or_frozen)
-            .saturating_add(world.walk_dropped_carry_predated);
+            .saturating_add(world.walk_dropped_carry_predated)
+            .saturating_add(world.ride_invalid_face_refused);
+        let action_abuse_total = world
+            .skill_cast_cooldown_refused
+            .saturating_add(world.vehicle_out_of_range_refused);
         // `gate_reconnect_refused` is a superset of `gate_reconnect_rate_limited`,
         // so only count `gate_reconnect_refused` here to avoid double-counting.
         let gate_abuse_total = world
@@ -616,6 +620,9 @@ mod metrics {
                 "gate_reconnect_rate_limited": world.gate_reconnect_rate_limited,
                 "gate_reconnect_refused": world.gate_reconnect_refused,
                 "gate_ip_conn_limited": world.gate_ip_conn_limited,
+                "skill_cast_cooldown_refused": world.skill_cast_cooldown_refused,
+                "ride_invalid_face_refused": world.ride_invalid_face_refused,
+                "vehicle_out_of_range_refused": world.vehicle_out_of_range_refused,
                 "ticks_total": world.ticks_total,
                 "slow_ticks_total": world.slow_ticks_total,
                 "max_tick_ms": world.max_tick_ms,
@@ -632,6 +639,7 @@ mod metrics {
             "http": http,
             "anticheat": {
                 "abnormal_movement_total": abnormal_movement_total,
+                "action_abuse_total": action_abuse_total,
                 "gate_abuse_total": gate_abuse_total,
                 "http_abuse_total": http_abuse_total,
                 "walk_refused_total": walk_refused_total,
@@ -697,6 +705,9 @@ mod metrics {
             assert_eq!(empty["world"]["gate_reconnect_rate_limited"], 0);
             assert_eq!(empty["world"]["gate_reconnect_refused"], 0);
             assert_eq!(empty["world"]["gate_ip_conn_limited"], 0);
+            assert_eq!(empty["world"]["skill_cast_cooldown_refused"], 0);
+            assert_eq!(empty["world"]["ride_invalid_face_refused"], 0);
+            assert_eq!(empty["world"]["vehicle_out_of_range_refused"], 0);
             assert_eq!(empty["world"]["slow_tick_streak"], 0);
             assert_eq!(empty["world"]["tick_duration_ms"]["count"], 0);
             assert_eq!(
@@ -716,6 +727,7 @@ mod metrics {
                 empty["anticheat"],
                 json!({
                     "abnormal_movement_total": 0,
+                    "action_abuse_total": 0,
                     "gate_abuse_total": 0,
                     "http_abuse_total": 0,
                     "walk_refused_total": 0,
@@ -756,6 +768,13 @@ mod metrics {
             // Superset of gate_reconnect_rate_limited (4 rate-limited + 2 other refusals).
             world.gate_reconnect_refused.store(6, Ordering::Relaxed);
             world.gate_ip_conn_limited.store(5, Ordering::Relaxed);
+            world
+                .skill_cast_cooldown_refused
+                .store(7, Ordering::Relaxed);
+            world.ride_invalid_face_refused.store(4, Ordering::Relaxed);
+            world
+                .vehicle_out_of_range_refused
+                .store(9, Ordering::Relaxed);
             // Five consecutive slow ticks activate the slow-tick alert and record the histogram.
             for ms in [60, 62, 64, 66, 68] {
                 assert!(world.record_tick_duration(ms, 50));
@@ -821,6 +840,9 @@ mod metrics {
             assert_eq!(snapshot["world"]["gate_reconnect_rate_limited"], 4);
             assert_eq!(snapshot["world"]["gate_reconnect_refused"], 6);
             assert_eq!(snapshot["world"]["gate_ip_conn_limited"], 5);
+            assert_eq!(snapshot["world"]["skill_cast_cooldown_refused"], 7);
+            assert_eq!(snapshot["world"]["ride_invalid_face_refused"], 4);
+            assert_eq!(snapshot["world"]["vehicle_out_of_range_refused"], 9);
             assert_eq!(snapshot["world"]["ticks_total"], 5);
             assert_eq!(snapshot["world"]["slow_ticks_total"], 5);
             assert_eq!(snapshot["world"]["max_tick_ms"], 68);
@@ -846,13 +868,15 @@ mod metrics {
                     "operator_denied": 8,
                 })
             );
-            // walk_refused_total = 4 + 1 = 5; abnormal_movement_total = 5 + 2 + 3 = 10.
+            // walk_refused_total = 4 + 1 = 5; abnormal_movement_total = 5 + 2 + 3 + 4 = 14.
+            // action_abuse_total = 7 + 9 = 16.
             // gate_abuse_total = 1 + 2 + 3 + 6 + 5 = 17 (excludes rate_limited subset 4).
             // http_abuse_total = 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 = 36.
             assert_eq!(
                 snapshot["anticheat"],
                 json!({
-                    "abnormal_movement_total": 10,
+                    "abnormal_movement_total": 14,
+                    "action_abuse_total": 16,
                     "gate_abuse_total": 17,
                     "http_abuse_total": 36,
                     "walk_refused_total": 5,

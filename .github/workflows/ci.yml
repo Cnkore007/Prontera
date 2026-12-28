@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
@@ -36,7 +36,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: Rust cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry/index/
@@ -73,7 +73,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
@@ -83,7 +83,7 @@ jobs:
           toolchain: "1.89"
 
       - name: Rust cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry/index/
@@ -105,7 +105,7 @@ jobs:
     timeout-minutes: 35
     steps:
       - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
@@ -116,7 +116,7 @@ jobs:
           toolchain: "stable"
 
       - name: Rust cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry/index/
@@ -145,9 +145,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      skip_cross: ${{ steps.diff.outputs.skip_cross }}
+      skip_windows: ${{ steps.diff.outputs.skip_windows }}
+      skip_macos: ${{ steps.diff.outputs.skip_macos }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
           fetch-depth: 2
@@ -157,27 +158,34 @@ jobs:
         shell: bash
         run: |
           # The first parent is the PR base. Treat renames as delete + add.
-          if git rev-parse --verify --quiet 'HEAD^2' >/dev/null &&
-             git diff --quiet --no-renames HEAD^1 HEAD -- . \
-               ':(top,glob,exclude)*.md' ':(top,glob,exclude)docs/**/*.md' \
-               ':(top,glob,exclude)scripts/*.sh'; then
-            echo "skip_cross=true" >> "$GITHUB_OUTPUT"
+          if git rev-parse --verify --quiet 'HEAD^2' >/dev/null; then
+            if git diff --quiet --no-renames HEAD^1 HEAD -- . \
+              ':(top,glob,exclude)*.md' ':(top,glob,exclude)docs/**/*.md' \
+              ':(top,glob,exclude)scripts/*.sh'; then
+              echo "skip_windows=true" >> "$GITHUB_OUTPUT"
+            fi
+            if git diff --quiet --no-renames HEAD^1 HEAD -- \
+              ':(top)Cargo.toml' ':(top)Cargo.lock' ':(top,glob)**/Cargo.toml' \
+              ':(top,glob)**/build.rs' \
+              ':(top)crates/ro3-private-files' ':(top)crates/ro3-data' \
+              ':(top).github/workflows/ci.yml' ':(top).github/workflows/release.yml' &&
+              git diff --no-renames --quiet \
+                -G'(target_os|macos|darwin|std::os::|extern "C"|libc)' \
+                HEAD^1 HEAD -- ':(top)crates'; then
+              echo "skip_macos=true" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
-  cross-check:
+  check-windows:
     needs: paths
     # A skipped or failed classifier must never suppress main/manual or code checks.
-    if: ${{ !cancelled() && needs.paths.outputs.skip_cross != 'true' }}
-    name: Check (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, windows-latest]
-    runs-on: ${{ matrix.os }}
+    if: ${{ !cancelled() && needs.paths.outputs.skip_windows != 'true' }}
+    name: Check (windows-latest)
+    runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
@@ -187,16 +195,51 @@ jobs:
           toolchain: "stable"
 
       - name: Rust cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-prontera-check-${{ matrix.os }}-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-prontera-check-windows-latest-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-prontera-check-${{ matrix.os }}-
+            ${{ runner.os }}-prontera-check-windows-latest-
+
+      - name: Check workspace
+        run: cargo check --workspace --locked
+
+  check-macos:
+    needs: paths
+    # A skipped or failed classifier must never suppress main/manual or macOS-relevant checks.
+    if: ${{ !cancelled() && needs.paths.outputs.skip_macos != 'true' }}
+    name: Check (macos)
+    # Use the separate Intel macOS pool for `cargo check` (zero target_arch cfg in workspace)
+    # to avoid GitHub's congested macOS arm64 queue; release.yml still builds macos-aarch64 on macos-15.
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: "stable"
+
+      - name: Rust cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-prontera-check-macos-15-intel-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-prontera-check-macos-15-intel-
 
       - name: Check workspace
         run: cargo check --workspace --locked

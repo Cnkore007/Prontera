@@ -511,6 +511,11 @@ impl LoopState {
             i64::from(req.interaction_id),
         );
         if outcome.result != 0 {
+            if outcome.result == crate::npc::ERROR_NPC_TOO_FAR {
+                self.metrics
+                    .vehicle_out_of_range_refused
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             self.send_game(session_id, crate::npc::INTERACTION, &echo(outcome.result));
             return Ok(true);
         }

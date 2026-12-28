@@ -316,4 +316,23 @@ mod tests {
         assert_eq!(snap.gate_reconnect_refused, 7);
         assert_eq!(snap.gate_ip_conn_limited, 8);
     }
+
+    #[test]
+    fn action_and_ride_refusal_counters_snapshot() {
+        let metrics = WorldMetrics::default();
+        metrics
+            .skill_cast_cooldown_refused
+            .fetch_add(2, Ordering::Relaxed);
+        metrics
+            .ride_invalid_face_refused
+            .fetch_add(3, Ordering::Relaxed);
+        metrics
+            .vehicle_out_of_range_refused
+            .fetch_add(4, Ordering::Relaxed);
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.skill_cast_cooldown_refused, 2);
+        assert_eq!(snap.ride_invalid_face_refused, 3);
+        assert_eq!(snap.vehicle_out_of_range_refused, 4);
+    }
 }

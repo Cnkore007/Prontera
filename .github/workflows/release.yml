@@ -29,7 +29,7 @@ jobs:
     timeout-minutes: 35
     steps:
       - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
@@ -49,8 +49,9 @@ jobs:
                   .head_sha == $sha and .head_branch == "main" and .event == "push"
                   and .status == "completed" and .conclusion == "success") | .id') &&
              gh api "$api/runs/$run_id/jobs?filter=latest&per_page=100" \
-              | jq -e '["Lint & Audit", "MSRV 1.89 Check", "test", "Check (macos-15)", "Check (windows-latest)"]
-                  - [.jobs[] | select(.conclusion == "success") | .name] == []' >/dev/null; then
+              | jq -e '(["Lint & Audit", "MSRV 1.89 Check", "test", "Check (windows-latest)"]
+                  - [.jobs[] | select(.conclusion == "success") | .name] == [])
+                  and any(.jobs[]; .conclusion == "success" and (.name == "Check (macos)" or .name == "Check (macos-15)"))' >/dev/null; then
             echo "reuse=true" >> "$GITHUB_OUTPUT"
             echo "Reusing CI run $run_id for $sha"
           else
@@ -66,7 +67,7 @@ jobs:
 
       - name: Rust cache
         if: steps.ci.outputs.reuse != 'true'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry/index/
@@ -112,7 +113,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
@@ -122,7 +123,7 @@ jobs:
           toolchain: "stable"
 
       - name: Rust cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry/index/
