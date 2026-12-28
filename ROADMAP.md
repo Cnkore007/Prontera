@@ -58,8 +58,8 @@
 
 ### 稳定性与可观测性
 
-- 补齐剩余 3 个反作弊候选埋点（`skill_cast_cooldown_refused`、`ride_invalid_face_refused`、`vehicle_out_of_range_refused` 与 `anticheat.action_abuse_total`）并加固 `scripts/e2e-mail.sh` 校验（`fix/p0-p1-e2e-observability` 进行中，待 CI 验证、尚未合入 `main`）。
-- 后续 E2E 与工作流审计项（暂未改动）：其他脚本运行中可写 SQLite 连接（`e2e-private-chat.sh`、`e2e-dungeons.sh`、`e2e-guild.sh`、`e2e-shop.sh`）、GNU `sed -i -e`（`e2e-shutdown.sh:80`），以及 `actions/checkout` `v7.0.1` / `actions/cache` `v6.1.0` Node 24 升级。
+- 补齐剩余 3 个反作弊候选埋点（`skill_cast_cooldown_refused`、`ride_invalid_face_refused`、`vehicle_out_of_range_refused` 与 `anticheat.action_abuse_total`）、加固 `scripts/e2e-mail.sh` 校验、升级 `actions/checkout` `v7.0.1` / `actions/cache` `v6.1.0`（Node 24），并将 CI `Check (macos)` 迁至 `macos-15-intel` 加两级 PR 路径门禁（`fix/p0-p1-e2e-observability` 进行中，待 CI 验证、尚未合入 `main`）。
+- 后续 E2E 与工作流审计项（暂未改动）：其他脚本运行中可写 SQLite 连接（`e2e-private-chat.sh`、`e2e-dungeons.sh`、`e2e-guild.sh`、`e2e-shop.sh`）、GNU `sed -i -e`（`e2e-shutdown.sh:80`），以及 `release.yml` 中 `actions/upload-artifact` / `actions/download-artifact` 的 Node 24 升级。
 - 细化关键协议路径的延迟分位监控（世界 Tick 直方图与限流慢 Tick 告警已随 PR #23 合入）。
 - 完善 `prontera-bot` 长稳压测与断线重连回归矩阵。
 

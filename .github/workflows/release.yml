@@ -49,8 +49,9 @@ jobs:
                   .head_sha == $sha and .head_branch == "main" and .event == "push"
                   and .status == "completed" and .conclusion == "success") | .id') &&
              gh api "$api/runs/$run_id/jobs?filter=latest&per_page=100" \
-              | jq -e '["Lint & Audit", "MSRV 1.89 Check", "test", "Check (macos-15)", "Check (windows-latest)"]
-                  - [.jobs[] | select(.conclusion == "success") | .name] == []' >/dev/null; then
+              | jq -e '(["Lint & Audit", "MSRV 1.89 Check", "test", "Check (windows-latest)"]
+                  - [.jobs[] | select(.conclusion == "success") | .name] == [])
+                  and any(.jobs[]; .conclusion == "success" and (.name == "Check (macos)" or .name == "Check (macos-15)"))' >/dev/null; then
             echo "reuse=true" >> "$GITHUB_OUTPUT"
             echo "Reusing CI run $run_id for $sha"
           else

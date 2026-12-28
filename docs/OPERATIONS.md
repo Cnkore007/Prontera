@@ -94,7 +94,7 @@ Releases are built and published by `.github/workflows/release.yml`:
    - `Lint & Audit`
    - `MSRV 1.89 Check`
    - `test`
-   - `Check (macos-15)`
+   - `Check (macos)` (runs on `macos-15-intel`; `release.yml` also accepts legacy `Check (macos-15)`)
    - `Check (windows-latest)`
    (`release.yml` automatically reuses that `main` CI run only when the exact SHA matches and all 5 checks passed; otherwise it runs full release verification before building.)
 2. Verify `Cargo.toml` workspace version, `CHANGELOG.md`, and `docs/PROJECT_STATUS.md` are aligned, and note any schema version changes.
