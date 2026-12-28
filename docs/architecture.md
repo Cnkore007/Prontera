@@ -130,12 +130,16 @@ cleanup, and graceful shutdown.
   includes TCP, world message, slow-tick, async checkpoint observability counters,
   per-reason `walk_refused_*` counters, 36-bucket `world.tick_duration_ms` histogram,
   rate-limited `slow_tick_*` alert counters, and a top-level `alerts` summary (merged in
-  PR #23, `67f1904`). `feat/anticheat-metrics-expansion` (in progress, pending CI
-  verification) additively extends `/prontera/metrics` with 8 `ro3-world`
-  abnormal-movement/gate-abuse counters (`walk_dropped_*`, `gate_*`), a top-level `http`
-  object (`ro3_http::HttpMetricsSnapshot`, including `operator_denied` kept separate from
-  `.world`/`.inbound`/`.outbound`), and a top-level `anticheat` summary (`gate_abuse_total`
-  excludes the `gate_reconnect_rate_limited` subset to avoid double-counting).
+  PR #23, `67f1904`), plus 8 `ro3-world` abnormal-movement/gate-abuse counters
+  (`walk_dropped_*`, `gate_*`), a top-level `http` object (`ro3_http::HttpMetricsSnapshot`,
+  including `operator_denied` kept separate from `.world`/`.inbound`/`.outbound`), and a
+  top-level `anticheat` summary (`gate_abuse_total` excludes the
+  `gate_reconnect_rate_limited` subset to avoid double-counting; merged in PR #24,
+  `b567b42`). `fix/p0-p1-e2e-observability` (in progress, pending CI verification)
+  additively adds `skill_cast_cooldown_refused`, `ride_invalid_face_refused`, and
+  `vehicle_out_of_range_refused` under `world`, exposes `anticheat.action_abuse_total`, and
+  includes `ride_invalid_face_refused` in `anticheat.abnormal_movement_total`. See
+  [OPERATIONS.md](OPERATIONS.md) for monitoring and backup/restore runbooks.
 * **Client-authoritative fields are narrowed**: role sex is normalized to 1/2, career is
   always Novice, hair comes from the appearance slot, names are length-checked in the DB
   layer, and role ownership is re-checked at selection.

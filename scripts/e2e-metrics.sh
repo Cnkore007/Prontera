@@ -97,12 +97,13 @@ jq -e --argjson base "$baseline_json" '
   (.world.role_creates >= 1) and
   (.world.role_selects >= 1) and
   (.world.walk_refused >= 1) and
-  (.world | has("walk_dropped_dead_or_frozen") and has("walk_dropped_carry_predated") and has("gate_unencrypted_connect_refused") and has("gate_invalid_sign_refused") and has("gate_switch_account_mismatch") and has("gate_reconnect_rate_limited") and has("gate_reconnect_refused") and has("gate_ip_conn_limited")) and
+  (.world | has("walk_dropped_dead_or_frozen") and has("walk_dropped_carry_predated") and has("gate_unencrypted_connect_refused") and has("gate_invalid_sign_refused") and has("gate_switch_account_mismatch") and has("gate_reconnect_rate_limited") and has("gate_reconnect_refused") and has("gate_ip_conn_limited") and has("skill_cast_cooldown_refused") and has("ride_invalid_face_refused") and has("vehicle_out_of_range_refused")) and
   (.http | has("login_rate_limited") and has("login_refused") and has("gift_rate_limited_ip") and has("gift_rate_limited_account") and has("gift_auth_refused") and has("gift_role_mismatch") and has("gift_invalid_code") and has("operator_denied")) and
   (.http.operator_denied >= 2) and
   (.anticheat.walk_refused_total == (.world.walk_refused + .world.walk_refused_log_only)) and
   (.anticheat.walk_refused_log_only == .world.walk_refused_log_only) and
-  (.anticheat.abnormal_movement_total == (.anticheat.walk_refused_total + .world.walk_dropped_dead_or_frozen + .world.walk_dropped_carry_predated)) and
+  (.anticheat.abnormal_movement_total == (.anticheat.walk_refused_total + .world.walk_dropped_dead_or_frozen + .world.walk_dropped_carry_predated + .world.ride_invalid_face_refused)) and
+  (.anticheat.action_abuse_total == (.world.skill_cast_cooldown_refused + .world.vehicle_out_of_range_refused)) and
   (.anticheat.gate_abuse_total == (.world.gate_unencrypted_connect_refused + .world.gate_invalid_sign_refused + .world.gate_switch_account_mismatch + .world.gate_reconnect_refused + .world.gate_ip_conn_limited)) and
   (.anticheat.http_abuse_total == (.http.login_rate_limited + .http.login_refused + .http.gift_rate_limited_ip + .http.gift_rate_limited_account + .http.gift_auth_refused + .http.gift_role_mismatch + .http.gift_invalid_code + .http.operator_denied)) and
   (.database.jobs_total > $base.database.jobs_total) and
@@ -158,6 +159,7 @@ jq -e --argjson prev "$after_json" '
   (.http.operator_denied == ($prev.http.operator_denied + 6)) and
   (.anticheat.http_abuse_total == ($prev.anticheat.http_abuse_total + 6)) and
   (.anticheat.abnormal_movement_total == $prev.anticheat.abnormal_movement_total) and
+  (.anticheat.action_abuse_total == $prev.anticheat.action_abuse_total) and
   (.anticheat.gate_abuse_total == $prev.anticheat.gate_abuse_total)
 ' <<<"$final_json" >/dev/null || {
   echo "unauthorized probes changed metrics snapshot" >&2

@@ -840,8 +840,6 @@ impl LoopState {
             return true;
         };
         if seat.seat_index != 0
-            || !request.face.is_finite()
-            || !(0.0..=360.0).contains(&request.face)
             || self
                 .scripted_rides
                 .get(&seat.instance_id)
@@ -852,6 +850,12 @@ impl LoopState {
                 .and_then(|session| session.role.as_ref())
                 .is_none_or(|role| role.instance_id != seat.instance_id || role.scene_loading)
         {
+            return true;
+        }
+        if !request.face.is_finite() || !(0.0..=360.0).contains(&request.face) {
+            self.metrics
+                .ride_invalid_face_refused
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return true;
         }
         let Some(role) = self
