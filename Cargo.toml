@@ -33,7 +33,7 @@ flate2 = "1"
 getrandom = { version = "0.4", features = ["sys_rng"] }
 hex = "0.4"
 parking_lot = "0.12"
-pbkdf2 = "0.12"
+pbkdf2 = "0.13"
 prost = "0.13"
 prost-types = "0.13"
 rand = "0.8"
